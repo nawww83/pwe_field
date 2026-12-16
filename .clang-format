@@ -1,0 +1,100 @@
+---
+# Стиль проекта pwe_field (C++20, Qt).
+# Описывает существующее оформление кода: отступ 4 пробела, фигурная скобка
+# функции — с новой строки, у управляющих конструкций/классов/namespace —
+# на той же строке, указатели и ссылки «прилипают» к типу.
+Language: Cpp
+Standard: c++20
+BasedOnStyle: LLVM
+
+# --- Отступы ---------------------------------------------------------------
+IndentWidth: 4
+TabWidth: 4
+UseTab: Never
+AccessModifierOffset: -4
+ContinuationIndentWidth: 4
+ConstructorInitializerIndentWidth: 4
+IndentCaseLabels: false
+IndentPPDirectives: None
+NamespaceIndentation: None
+
+# Держим строки компактными: в проекте практически нет кода длиннее 100
+# символов (за исключением неразрывных строковых литералов).
+ColumnLimit: 100
+
+# --- Скобки ----------------------------------------------------------------
+# Функции оформляются в стиле Allman, всё остальное — «прилипшими» скобками.
+BreakBeforeBraces: Custom
+BraceWrapping:
+  AfterCaseLabel: false
+  AfterClass: false
+  AfterControlStatement: Never
+  AfterEnum: false
+  AfterFunction: true
+  AfterNamespace: false
+  AfterStruct: false
+  AfterUnion: false
+  AfterExternBlock: false
+  BeforeCatch: false
+  BeforeElse: false
+  BeforeLambdaBody: false
+  BeforeWhile: false
+  IndentBraces: false
+  SplitEmptyFunction: false
+  SplitEmptyRecord: false
+  SplitEmptyNamespace: false
+
+# --- Пробелы и указатели ---------------------------------------------------
+PointerAlignment: Left
+DerivePointerAlignment: false
+ReferenceAlignment: Left
+SpaceAfterCStyleCast: false
+SpaceBeforeParens: ControlStatements
+Cpp11BracedListStyle: true
+
+# --- Короткие блоки --------------------------------------------------------
+# Геттеры/сеттеры в заголовках остаются в одну строку, но короткие if/for
+# тело на новой строке сохраняют (без переноса в ту же строку).
+AllowShortEnumsOnASingleLine: false
+AllowShortFunctionsOnASingleLine: Inline
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLoopsOnASingleLine: false
+AllowShortCaseLabelsOnASingleLine: false
+AllowShortBlocksOnASingleLine: Never
+AllowShortLambdasOnASingleLine: Inline
+AlwaysBreakAfterReturnType: None
+AlwaysBreakTemplateDeclarations: No
+
+# --- Переносы и выравнивание ----------------------------------------------
+AlignAfterOpenBracket: Align
+AlignConsecutiveAssignments: None
+AlignConsecutiveDeclarations: None
+AlignEscapedNewlines: Left
+AlignOperands: Align
+AlignTrailingComments: true
+BreakBeforeBinaryOperators: None
+BreakBeforeTernaryOperators: true
+PackConstructorInitializers: Never
+BinPackArguments: true
+BinPackParameters: true
+PenaltyReturnTypeOnItsOwnLine: 60
+
+# --- Пустые строки ---------------------------------------------------------
+MaxEmptyLinesToKeep: 1
+KeepEmptyLinesAtTheStartOfBlocks: false
+
+# --- Include-блоки ---------------------------------------------------------
+# Порядок групп: заголовок текущего файла, локальные "…", Qt (<Q…>),
+# стандартная библиотека (<…>).
+IncludeBlocks: Regroup
+SortIncludes: CaseSensitive
+IncludeCategories:
+  - Regex: '^"'
+    Priority: 1
+  - Regex: '^<Q'
+    Priority: 2
+  - Regex: '^<'
+    Priority: 3
+  - Regex: '.*'
+    Priority: 4
+...

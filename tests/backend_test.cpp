@@ -1,0 +1,1935 @@
+// Интеграционная проверка слоя FieldBackend без графического интерфейса:
+// разбор параметров -> расчёт -> срезы -> QImage -> переключение срезов.
+//
+// Режимы:
+//   pwe_backend_test            — быстрый тест на сетке 64x64;
+//   pwe_backend_test defaults   — прогон с параметрами интерфейса по умолчанию
+//                                 и сохранение срезов в PNG (для визуальной
+//                                 проверки).
+#include "fieldbackend.h"
+#include "terrainfile.h"
+#include "terrainparams.h"
+
+#include <QCoreApplication>
+#include <QDir>
+#include <QEventLoop>
+#include <QFile>
+#include <QImage>
+#include <QTextStream>
+#include <QTimer>
+#include <QVariantList>
+#include <QVariantMap>
+
+#include <algorithm>
+#include <cmath>
+#include <iostream>
+#include <vector>
+
+// Синхронный прогон маленькой конфигурации: нужен проверкам, которые должны
+// получить готовый результат до продолжения основного сценария.
+static bool runBackend(FieldBackend& backend, const QVariantMap& params, int timeoutMs = 60000)
+{
+    if (backend.running())
+        return false;
+    QEventLoop loop;
+    QObject::connect(&backend, &FieldBackend::runningChanged, &loop, [&]() {
+        if (!backend.running())
+            loop.quit();
+    });
+    QTimer::singleShot(timeoutMs, &loop, [&]() { loop.quit(); });
+    backend.start(params);
+    if (backend.running())
+        loop.exec();
+    return !backend.running() && backend.errorText().isEmpty();
+}
+
+int main(int argc, char* argv[])
+{
+    QCoreApplication app(argc, argv);
+
+    const QString modeArg = (argc > 1) ? QString::fromLocal8Bit(argv[1]) : QString();
+    const bool defaults = (modeArg == QStringLiteral("defaults"));
+
+    FieldBackend backend;
+    int failures = 0;
+
+    // Пауза и продолжение.
+    if (modeArg == QStringLiteral("pause")) {
+        // Пауза: марш должен остановиться, прогресс — не меняться, а
+        // «Продолжить» — довести расчёт до конца с тем же результатом.
+        QVariantMap pp;
+        // Сетка подобрана так, чтобы марш заведомо длился дольше таймеров
+        // паузы (150 / 400 / 900 мс) даже при OMP_NUM_THREADS=2 из CTest, но
+        // не тратил на себя лишние секунды: 45 м / 0.25 м = 180 шагов.
+        pp[QStringLiteral("ny")] = 256;
+        pp[QStringLiteral("nz")] = 128;
+        pp[QStringLiteral("dy")] = 0.15;
+        pp[QStringLiteral("dz")] = 0.15;
+        pp[QStringLiteral("frequencyMHz")] = 1000.0;
+        pp[QStringLiteral("xMax")] = 45.0;
+        pp[QStringLiteral("dx")] = 0.25;
+        pp[QStringLiteral("antennaHeight")] = 5.0;
+        pp[QStringLiteral("beamWidthYDeg")] = 8.0;
+        pp[QStringLiteral("beamWidthZDeg")] = 8.0;
+        pp[QStringLiteral("terrainKind")] = QStringLiteral("flat");
+        pp[QStringLiteral("pmlWidth")] = 8;
+        pp[QStringLiteral("slices")] = QStringLiteral("45");
+        pp[QStringLiteral("mode")] = QStringLiteral("field");
+
+        double pausedProgress = -1.0;
+        bool pausedOk = false, finished = false;
+        bool profileOk = false;
+        bool runSwitchSeen = false, runSwitchOk = false;
+        bool pausedSwitchOk = false;
+        bool pauseOnce = false;
+
+        // Ждём первый живой кадр, проверяем переключение величины и оси прямо
+        // во время счёта (кадр должен пересобраться сразу, без ожидания
+        // следующего), затем ставим паузу на этом же видимом кадре.
+        QObject::connect(&backend, &FieldBackend::sliceDataChanged, &app, [&]() {
+            if (pauseOnce || !backend.running() || backend.paused())
+                return;
+            const QVariantMap before = backend.sliceData();
+            if (!before.value(QStringLiteral("preview")).toBool())
+                return;
+            pauseOnce = true;
+            runSwitchSeen = true;
+            backend.setDisplayMode(QStringLiteral("loss"));
+            backend.setZAbsolute(true);
+            const QVariantMap after = backend.sliceData();
+            runSwitchOk = after.value(QStringLiteral("preview")).toBool() &&
+                          after.value(QStringLiteral("loss")).toBool() &&
+                          after.value(QStringLiteral("zAbsolute")).toBool() &&
+                          backend.zAbsolute() &&
+                          backend.valueName() == QStringLiteral("Потери") &&
+                          after.value(QStringLiteral("modeTitle")).toString() ==
+                              QStringLiteral("Потери, дБ") &&
+                          !after.value(QStringLiteral("image")).value<QImage>().isNull() &&
+                          std::abs(after.value(QStringLiteral("x")).toDouble() -
+                                   before.value(QStringLiteral("x")).toDouble()) < 1.0e-9;
+            backend.pause();
+
+            QTimer::singleShot(250, &app, [&]() {
+                pausedProgress = backend.progress();
+                pausedOk = backend.paused() && backend.status() == QStringLiteral("Пауза");
+                // На паузе 1D-профиль строится по последнему живому кадру —
+                // тому, что виден на карте. Его координаты должны быть в
+                // пределах среза, а признак preview — выставлен.
+                const QVariantMap data = backend.sliceData();
+                if (data.value(QStringLiteral("preview")).toBool()) {
+                    // На паузе тоже переключаем величину и ось: кадр должен
+                    // пересобраться, а профиль — построиться уже в новом режиме.
+                    backend.setDisplayMode(QStringLiteral("attenuation"));
+                    backend.setZAbsolute(false);
+                    const QVariantMap switched = backend.sliceData();
+                    const QVariantMap prof = backend.profile(QStringLiteral("vertical"), 0.0);
+                    const QVariantList vals = prof.value(QStringLiteral("values")).toList();
+                    bool finite = !vals.isEmpty();
+                    for (const QVariant& v : vals)
+                        finite = finite && std::isfinite(v.toDouble());
+                    pausedSwitchOk = switched.value(QStringLiteral("preview")).toBool() &&
+                                     switched.value(QStringLiteral("attenuation")).toBool() &&
+                                     !switched.value(QStringLiteral("zAbsolute")).toBool() &&
+                                     backend.valueName() == QStringLiteral("F") &&
+                                     !switched.value(QStringLiteral("image"))
+                                          .value<QImage>()
+                                          .isNull() &&
+                                     prof.value(QStringLiteral("preview")).toBool() &&
+                                     prof.value(QStringLiteral("attenuation")).toBool() &&
+                                     prof.value(QStringLiteral("axis")).toList().size() > 1 &&
+                                     prof.value(QStringLiteral("axis")).toList().size() == vals.size() &&
+                                     finite;
+                    profileOk = pausedSwitchOk;
+                } else {
+                    // Кадр ещё не дошёл — это не ошибка профиля.
+                    profileOk = true;
+                }
+            });
+            QTimer::singleShot(750, &app, [&]() {
+                pausedOk = pausedOk && backend.paused() &&
+                           std::abs(backend.progress() - pausedProgress) < 1.0e-9;
+                backend.resume();
+            });
+        });
+
+        QObject::connect(&backend, &FieldBackend::runningChanged, &app, [&]() {
+            if (!backend.running()) {
+                finished = true;
+                app.quit();
+            }
+        });
+        QTimer::singleShot(120000, &app, [&]() {
+            std::cout << "pause:   timeout\n";
+            app.exit(2);
+        });
+        backend.start(pp);
+        app.exec();
+        const bool ok = pausedOk && finished && !backend.paused() && profileOk &&
+                        runSwitchSeen && runSwitchOk && pausedSwitchOk &&
+                        std::abs(backend.progress() - 1.0) < 1.0e-9 &&
+                        backend.sliceLabels().size() == 1;
+        std::cout << "pause:   "
+                  << (ok ? "остановка, ожидание, переключение режимов и профиль на паузе работают"
+                         : "ОШИБКА ПАУЗЫ")
+                  << " (progress=" << backend.progress() << ", status='"
+                  << backend.status().toStdString()
+                  << "', профиль на паузе=" << (profileOk ? "да" : "нет")
+                  << ", переключение на ходу=" << (runSwitchOk ? "да" : "нет")
+                  << ", переключение на паузе=" << (pausedSwitchOk ? "да" : "нет") << ")\n";
+        return ok ? 0 : 1;
+    }
+
+    // Живая карта отключена: кадры не приходят, но итоговые срезы считаются.
+    if (modeArg == QStringLiteral("nolive")) {
+        QVariantMap pp;
+        pp[QStringLiteral("ny")] = 128;
+        pp[QStringLiteral("nz")] = 128;
+        pp[QStringLiteral("dy")] = 0.15;
+        pp[QStringLiteral("dz")] = 0.15;
+        pp[QStringLiteral("frequencyMHz")] = 1000.0;
+        pp[QStringLiteral("xMax")] = 40.0;
+        pp[QStringLiteral("dx")] = 0.25;
+        pp[QStringLiteral("antennaHeight")] = 5.0;
+        pp[QStringLiteral("beamWidthYDeg")] = 8.0;
+        pp[QStringLiteral("beamWidthZDeg")] = 8.0;
+        pp[QStringLiteral("terrainKind")] = QStringLiteral("flat");
+        pp[QStringLiteral("pmlWidth")] = 8;
+        pp[QStringLiteral("slices")] = QStringLiteral("40");
+        pp[QStringLiteral("mode")] = QStringLiteral("field");
+        pp[QStringLiteral("liveMap")] = 0;
+
+        int liveFrames = 0;
+        bool finished = false;
+        QObject::connect(&backend, &FieldBackend::sliceDataChanged, &app, [&]() {
+            // Кадры живой карты помечены preview = true; готовые срезы — нет.
+            if (backend.sliceData().value(QStringLiteral("preview")).toBool())
+                ++liveFrames;
+        });
+        QObject::connect(&backend, &FieldBackend::runningChanged, &app, [&]() {
+            if (!backend.running()) {
+                finished = true;
+                app.quit();
+            }
+        });
+        QTimer::singleShot(120000, &app, [&]() { app.exit(2); });
+        backend.start(pp);
+        app.exec();
+        const bool ok = finished && liveFrames == 0 && backend.sliceLabels().size() == 1 &&
+                        backend.runInfo().contains(QStringLiteral("без анимации расчёта"));
+        std::cout << "nolive:  " << (ok ? "кадров нет, срезы есть" : "ОШИБКА ЖИВОЙ КАРТЫ")
+                  << " (кадров " << liveFrames << ", срезов " << backend.sliceLabels().size()
+                  << ", runInfo '" << backend.runInfo().toStdString() << "')\n";
+        return ok ? 0 : 1;
+    }
+
+    // Диагностика готового сеанса: pwe_backend_test session <файл.pwe.json>.
+    // Сеанс прогоняется так же, как из интерфейса (авто-сетка пересчитывается),
+    // срезы сохраняются в PNG, а по верхней части карты печатается статистика:
+    // именно там раньше всего видны паразитные отражения от спектральных
+    // операций.
+    if (modeArg == QStringLiteral("session") && argc > 2) {
+        const QString path = QString::fromLocal8Bit(argv[2]);
+        const QVariantMap loaded = backend.loadSession(path);
+        if (!loaded.value(QStringLiteral("ok")).toBool()) {
+            std::cout << "session: "
+                      << loaded.value(QStringLiteral("error")).toString().toStdString() << '\n';
+            return 1;
+        }
+        const QVariantMap session = loaded.value(QStringLiteral("session")).toMap();
+        QVariantMap params = session.value(QStringLiteral("params")).toMap();
+        const QVariantMap grid = session.value(QStringLiteral("grid")).toMap();
+        const QStringList qualities = {QStringLiteral("draft"), QStringLiteral("normal"),
+                                       QStringLiteral("fine")};
+        const int quality = grid.value(QStringLiteral("quality")).toInt();
+        params[QStringLiteral("quality")] =
+            qualities.value(std::clamp(quality, 0, 2), QStringLiteral("draft"));
+
+        const QVariantMap g = backend.suggestGrid(params);
+        if (grid.value(QStringLiteral("auto")).toBool()) {
+            params[QStringLiteral("ny")] = g.value(QStringLiteral("ny"));
+            params[QStringLiteral("nz")] = g.value(QStringLiteral("nz"));
+            params[QStringLiteral("dy")] = g.value(QStringLiteral("dy"));
+            params[QStringLiteral("dz")] = g.value(QStringLiteral("dz"));
+            params[QStringLiteral("dx")] = g.value(QStringLiteral("dx"));
+        }
+        std::cout << "session: " << path.toStdString() << '\n';
+        std::cout << "grid:    " << g.value(QStringLiteral("note")).toString().toStdString()
+                  << '\n';
+
+        QObject::connect(&backend, &FieldBackend::runningChanged, &app, [&]() {
+            if (backend.running())
+                return;
+            std::cout << "runInfo: " << backend.runInfo().toStdString() << '\n';
+            std::cout << "summary: " << backend.summary().toStdString() << '\n';
+
+            const QString dir = QDir::temp().filePath(QStringLiteral("pwe_session"));
+            QDir().mkpath(dir);
+            const QStringList labels = backend.sliceLabels();
+            for (int i = 0; i < labels.size(); ++i) {
+                backend.selectSlice(i);
+                const QImage img =
+                    backend.sliceData().value(QStringLiteral("image")).value<QImage>();
+                const QString png = QStringLiteral("%1/%2.png").arg(dir).arg(i);
+                if (!img.isNull())
+                    img.save(png);
+                std::cout << "slice:   " << labels[i].toStdString() << " -> " << png.toStdString()
+                          << '\n';
+
+                // Сводка даёт только минимум/максимум, а по ним не видно, где
+                // именно провал. Печатаем положение минимума и максимума
+                // (Y, Z′) через тот же valueAt, которым пользуется подпись под
+                // курсором: если число из сводки нельзя найти мышью, это сразу
+                // видно по несовпадению.
+                const QVariantMap sd = backend.sliceData();
+                std::cout << "  summary: " << backend.summary().toStdString()
+                          << " (dataMin=" << sd.value(QStringLiteral("dataMin")).toDouble()
+                          << ", p0.1=" << sd.value(QStringLiteral("dataP001")).toDouble()
+                          << ", p99.9=" << sd.value(QStringLiteral("dataP999")).toDouble()
+                          << ", dataMax=" << sd.value(QStringLiteral("dataMax")).toDouble()
+                          << ")\n";
+                const int ny = sd.value(QStringLiteral("ny")).toInt();
+                const int nz = sd.value(QStringLiteral("nz")).toInt();
+                const double dy = sd.value(QStringLiteral("dy")).toDouble();
+                const double dz = sd.value(QStringLiteral("dz")).toDouble();
+                const double yMin = sd.value(QStringLiteral("yMin")).toDouble();
+                const double zMin = sd.value(QStringLiteral("zMin")).toDouble();
+                double mn = 1.0e300, mx = -1.0e300;
+                double mnY = 0, mnZ = 0, mxY = 0, mxZ = 0;
+                int below80 = 0;
+                for (int j = 0; j < ny; ++j) {
+                    for (int m = 0; m < nz; ++m) {
+                        const double y = yMin + j * dy;
+                        const double z = zMin + m * dz;
+                        const double v = backend.valueAt(y, z);
+                        if (!std::isfinite(v))
+                            continue;
+                        if (v < mn) {
+                            mn = v;
+                            mnY = y;
+                            mnZ = z;
+                        }
+                        if (v > mx) {
+                            mx = v;
+                            mxY = y;
+                            mxZ = z;
+                        }
+                        if (v < -80.0)
+                            ++below80;
+                    }
+                }
+                std::cout << "  поле " << ny << "×" << nz << ", Y " << yMin << "…"
+                          << (yMin + (ny - 1) * dy) << ", Z′ " << zMin << "…"
+                          << (zMin + (nz - 1) * dz) << '\n';
+                std::cout << "  min " << mn << " дБ в (Y=" << mnY << ", Z′=" << mnZ << "), max "
+                          << mx << " дБ в (Y=" << mxY << ", Z′=" << mxZ
+                          << "), ниже −80 дБ: " << below80 << " ячеек\n";
+
+                // Окрестность минимума: если провал — одиночная ячейка среди
+                // заметно более сильного поля, это численный ноль, а не
+                // физический лепесток.
+                std::cout << "  окрестность минимума (шаг 0.5 м по Y и Z′):\n";
+                for (double dzOff = -2.0; dzOff <= 2.01; dzOff += 0.5) {
+                    std::cout << "    Z′=" << std::setw(6) << (mnZ + dzOff) << ':';
+                    for (double dyOff = -4.0; dyOff <= 4.01; dyOff += 0.5) {
+                        const double v = backend.valueAt(mnY + dyOff, mnZ + dzOff);
+                        std::cout << std::setw(8)
+                                  << (std::isfinite(v) ? QString::number(v, 'f', 1).toStdString()
+                                                       : std::string("—"));
+                    }
+                    std::cout << '\n';
+                }
+
+                // Верхняя часть видимой области: там паразитные отражения
+                // наиболее заметны. Печатаем максимум выше 20 м и его
+                // положение, отдельно по y.
+                for (double y : {0.0, 6.0}) {
+                    const QVariantMap vp = backend.profile(QStringLiteral("vertical"), y);
+                    const QVariantList axis = vp.value(QStringLiteral("axis")).toList();
+                    const QVariantList vals = vp.value(QStringLiteral("values")).toList();
+                    double top = -1.0e300, zTop = 0.0;
+                    double all = -1.0e300, zAll = 0.0;
+                    for (int k = 0; k < axis.size() && k < vals.size(); ++k) {
+                        const double z = axis[k].toDouble();
+                        const double v = vals[k].toDouble();
+                        if (!std::isfinite(v))
+                            continue;
+                        if (v > all) {
+                            all = v;
+                            zAll = z;
+                        }
+                        if (z > 20.0 && v > top) {
+                            top = v;
+                            zTop = z;
+                        }
+                    }
+                    std::cout << "  y=" << y << ": max " << all << " дБ (z=" << zAll
+                              << "), выше 20 м: " << top << " дБ (z=" << zTop << ")\n";
+                }
+            }
+            app.quit();
+        });
+        QTimer::singleShot(3600000, &app, [&]() {
+            std::cout << "timeout\n";
+            app.exit(2);
+        });
+        backend.start(params);
+        app.exec();
+        return 0;
+    }
+    // 0 — основной прогон; 1 — прогон с рельефом из файла высот.
+    int phase = 0;
+    bool fieldTested = false;
+
+    // Сеанс: запись и чтение JSON-файла с параметрами и настройками вида.
+    {
+        const QString path = QDir::temp().filePath(QStringLiteral("pwe_session_test.pwe.json"));
+
+        QVariantMap session;
+        session[QStringLiteral("params")] =
+            QVariantMap{{QStringLiteral("frequencyMHz"), 2400.0},
+                        {QStringLiteral("terrainKind"), QStringLiteral("ridge")},
+                        {QStringLiteral("earthRefraction"), true},
+                        {QStringLiteral("slices"), QStringLiteral("50, 120")}};
+        session[QStringLiteral("display")] = QVariantMap{{QStringLiteral("autoRange"), false},
+                                                         {QStringLiteral("rangeMin"), -55.0},
+                                                         {QStringLiteral("rangeMax"), 5.0}};
+
+        const QVariantMap saved = backend.saveSession(path, session);
+        const QVariantMap loaded = backend.loadSession(path);
+        const QVariantMap loadedSession = loaded.value(QStringLiteral("session")).toMap();
+        const QVariantMap loadedParams = loadedSession.value(QStringLiteral("params")).toMap();
+        const QVariantMap loadedDisplay = loadedSession.value(QStringLiteral("display")).toMap();
+
+        const bool roundTrip =
+            saved.value(QStringLiteral("ok")).toBool() &&
+            loaded.value(QStringLiteral("ok")).toBool() &&
+            loadedParams.value(QStringLiteral("frequencyMHz")).toDouble() == 2400.0 &&
+            loadedParams.value(QStringLiteral("terrainKind")).toString() ==
+                QStringLiteral("ridge") &&
+            loadedParams.value(QStringLiteral("earthRefraction")).toBool() &&
+            loadedParams.value(QStringLiteral("slices")).toString() == QStringLiteral("50, 120") &&
+            loadedDisplay.value(QStringLiteral("rangeMin")).toDouble() == -55.0;
+        if (!roundTrip)
+            ++failures;
+        std::cout << "session: " << (roundTrip ? "запись и чтение совпадают" : "ОШИБКА ЧТЕНИЯ")
+                  << '\n';
+        if (!roundTrip) {
+            std::cout << "  save: ok=" << saved.value(QStringLiteral("ok")).toBool()
+                      << " err=" << saved.value(QStringLiteral("error")).toString().toStdString()
+                      << '\n'
+                      << "  load: ok=" << loaded.value(QStringLiteral("ok")).toBool()
+                      << " err=" << loaded.value(QStringLiteral("error")).toString().toStdString()
+                      << '\n'
+                      << "  freq=" << loadedParams.value(QStringLiteral("frequencyMHz")).toDouble()
+                      << " kind="
+                      << loadedParams.value(QStringLiteral("terrainKind")).toString().toStdString()
+                      << " refl=" << loadedParams.value(QStringLiteral("earthRefraction")).toBool()
+                      << " slices="
+                      << loadedParams.value(QStringLiteral("slices")).toString().toStdString()
+                      << " lo=" << loadedDisplay.value(QStringLiteral("rangeMin")).toDouble()
+                      << '\n';
+        }
+
+        // Имя без расширения должно сохраниться с расширением формата:
+        // FileDialog.defaultSuffix нативные диалоги Linux могут не применить.
+        const QString noExtPath = QDir::temp().filePath(QStringLiteral("pwe_session_test_noext"));
+        const QString noExtExpected = noExtPath + QStringLiteral(".pwe.json");
+        const QVariantMap missingTarget =
+            backend.checkSaveTarget(noExtPath, QStringLiteral("pwe.json"));
+        const QVariantMap savedNoExt = backend.saveSession(noExtPath, session);
+        const QVariantMap existingTarget =
+            backend.checkSaveTarget(noExtPath, QStringLiteral("pwe.json"));
+        const QVariantMap loadedNoExt = backend.loadSession(noExtExpected);
+        const bool autoSuffixOk =
+            missingTarget.value(QStringLiteral("path")).toString() == noExtExpected &&
+            missingTarget.value(QStringLiteral("addedSuffix")).toBool() &&
+            !missingTarget.value(QStringLiteral("exists")).toBool() &&
+            savedNoExt.value(QStringLiteral("ok")).toBool() &&
+            savedNoExt.value(QStringLiteral("path")).toString() == noExtExpected &&
+            existingTarget.value(QStringLiteral("path")).toString() == noExtExpected &&
+            existingTarget.value(QStringLiteral("addedSuffix")).toBool() &&
+            existingTarget.value(QStringLiteral("exists")).toBool() &&
+            QFile::exists(noExtExpected) && loadedNoExt.value(QStringLiteral("ok")).toBool();
+        // Явно заданное расширение (в том числе не наше) не переписываем.
+        const QString customPath =
+            QDir::temp().filePath(QStringLiteral("pwe_session_test_custom.json"));
+        const QVariantMap savedCustom = backend.saveSession(customPath, session);
+        const QVariantMap customTarget =
+            backend.checkSaveTarget(customPath, QStringLiteral("pwe.json"));
+        const bool customSuffixOk =
+            savedCustom.value(QStringLiteral("ok")).toBool() &&
+            savedCustom.value(QStringLiteral("path")).toString() == customPath &&
+            !customTarget.value(QStringLiteral("addedSuffix")).toBool() &&
+            customTarget.value(QStringLiteral("exists")).toBool() && QFile::exists(customPath);
+        if (!autoSuffixOk || !customSuffixOk)
+            ++failures;
+        std::cout << "session: "
+                  << (autoSuffixOk && customSuffixOk ? "имя без расширения дополняется .pwe.json"
+                                                     : "ОШИБКА РАСШИРЕНИЯ")
+                  << '\n';
+
+        // Посторонний JSON и файл «из будущего» должны отвергаться с текстом,
+        // а не молча применяться наполовину.
+        const QString alienPath = path + QStringLiteral(".alien");
+        const QString futurePath = path + QStringLiteral(".future");
+        QFile alien(alienPath);
+        if (alien.open(QIODevice::WriteOnly)) {
+            alien.write("{\"hello\": 1}");
+            alien.close();
+        }
+        QFile future(futurePath);
+        if (future.open(QIODevice::WriteOnly)) {
+            future.write("{\"type\": \"pwe-session\", \"version\": 99, "
+                         "\"params\": {\"xMax\": 10}}");
+            future.close();
+        }
+        const QVariantMap alienResult = backend.loadSession(alienPath);
+        const QVariantMap futureResult = backend.loadSession(futurePath);
+        const bool rejects = !alienResult.value(QStringLiteral("ok")).toBool() &&
+                             !alienResult.value(QStringLiteral("error")).toString().isEmpty() &&
+                             !futureResult.value(QStringLiteral("ok")).toBool() &&
+                             !futureResult.value(QStringLiteral("error")).toString().isEmpty();
+        if (!rejects)
+            ++failures;
+        std::cout << "session: " << (rejects ? "чужие форматы отвергаются" : "ОШИБКА ВАЛИДАЦИИ")
+                  << '\n';
+
+        QFile::remove(path);
+        QFile::remove(alienPath);
+        QFile::remove(futurePath);
+        QFile::remove(noExtExpected);
+        QFile::remove(customPath);
+    }
+
+    // Проверка строки срезов: значения за концом трассы и мусор должны быть
+    // видны до запуска, а не пропадать молча после уменьшения дальности.
+    {
+        const QVariantMap part = backend.checkSlices(QStringLiteral("40, 90, 180"), 100.0);
+        const QVariantMap onlyFar = backend.checkSlices(QStringLiteral("180"), 100.0);
+        const QVariantMap empty = backend.checkSlices(QString(), 100.0);
+        const QVariantMap bad = backend.checkSlices(QStringLiteral("40, abc, 90"), 100.0);
+
+        const bool ok =
+            part.value(QStringLiteral("validCount")).toInt() == 2 &&
+            !part.value(QStringLiteral("fallback")).toBool() &&
+            part.value(QStringLiteral("outOfRange")).toList().size() == 1 &&
+            part.value(QStringLiteral("warning")).toString().contains(QStringLiteral("180")) &&
+            onlyFar.value(QStringLiteral("fallback")).toBool() &&
+            onlyFar.value(QStringLiteral("warning"))
+                .toString()
+                .contains(QStringLiteral("только")) &&
+            empty.value(QStringLiteral("fallback")).toBool() &&
+            empty.value(QStringLiteral("warning")).toString().isEmpty() &&
+            bad.value(QStringLiteral("validCount")).toInt() == 2 &&
+            bad.value(QStringLiteral("invalid")).toStringList().contains(QStringLiteral("abc")) &&
+            bad.value(QStringLiteral("warning")).toString().contains(QStringLiteral("abc"));
+        if (!ok)
+            ++failures;
+        std::cout << "slices:  "
+                  << (ok ? "вне дальности и мусор помечаются" : "ОШИБКА ПРОВЕРКИ СПИСКА СРЕЗОВ")
+                  << '\n';
+    }
+
+    // Повторы и слишком длинный список не должны раздувать память: каждый
+    // срез — копия поля, поэтому дубликаты схлопываются, а число срезов
+    // ограничено.
+    {
+        const QVariantMap dup = backend.checkSlices(QStringLiteral("40, 40, 90"), 100.0);
+        QStringList many;
+        for (int i = 1; i <= 40; ++i)
+            many << QString::number(i);
+        const QVariantMap capped = backend.checkSlices(many.join(QStringLiteral(", ")), 100.0);
+
+        const bool ok = dup.value(QStringLiteral("validCount")).toInt() == 2 &&
+                        dup.value(QStringLiteral("warning"))
+                            .toString()
+                            .contains(QStringLiteral("Повторяющиеся")) &&
+                        capped.value(QStringLiteral("validCount")).toInt() == 32 &&
+                        capped.value(QStringLiteral("warning"))
+                            .toString()
+                            .contains(QStringLiteral("больше 32"));
+        if (!ok)
+            ++failures;
+        std::cout << "slices:  "
+                  << (ok ? "повторы схлопываются, длина ограничена"
+                         : "ОШИБКА ПРОВЕРКИ ДУБЛИКАТОВ И ПРЕДЕЛА СРЕЗОВ")
+                  << '\n';
+    }
+
+    // Авто-подбор сетки: шаги от λ, размеры — из геометрии луча.
+    {
+        QVariantMap g;
+        g[QStringLiteral("frequencyMHz")] = 1000.0;
+        g[QStringLiteral("xMax")] = 180.0;
+        g[QStringLiteral("beamWidthYDeg")] = 6.0;
+        g[QStringLiteral("beamWidthZDeg")] = 4.0;
+        g[QStringLiteral("antennaHeight")] = 10.0;
+        g[QStringLiteral("terrainAmplitude")] = 15.0;
+        // Плоский рельеф: этот блок проверяет геометрию луча, а не наклон.
+        g[QStringLiteral("terrainKind")] = QStringLiteral("flat");
+        g[QStringLiteral("pmlWidth")] = 16;
+        g[QStringLiteral("quality")] = QStringLiteral("normal");
+
+        const QVariantMap sg = backend.suggestGrid(g);
+        const double lambda = sg.value(QStringLiteral("lambda")).toDouble();
+        const double sdy = sg.value(QStringLiteral("dy")).toDouble();
+        const double sdz = sg.value(QStringLiteral("dz")).toDouble();
+        const double sdx = sg.value(QStringLiteral("dx")).toDouble();
+        const int sny = sg.value(QStringLiteral("ny")).toInt();
+        const int snz = sg.value(QStringLiteral("nz")).toInt();
+
+        const bool ok = lambda > 0.29 && lambda < 0.31 && sdy > 0.0 &&
+                        sdy <= lambda / 6.0 + 1.0e-9 && sdz > 0.0 && sdz <= lambda / 6.0 + 1.0e-9 &&
+                        sdx > 0.0 && sdx <= lambda / 4.0 + 1.0e-9 && sny >= 64 && snz >= 32 &&
+                        !sg.value(QStringLiteral("note")).toString().isEmpty();
+        if (!ok)
+            ++failures;
+
+        std::cout << "grid:    " << sg.value(QStringLiteral("note")).toString().toStdString()
+                  << '\n';
+
+        // gridInfo должен воспроизвести те же шаги и размеры, что выбрала
+        // авто-сетка: цель равна фактической ширине/высоте области.
+        const QVariantMap gi = backend.gridInfo(
+            sg.value(QStringLiteral("targetSpanY")).toDouble(),
+            sg.value(QStringLiteral("targetHeightZ")).toDouble(), sdy, sdz, 16, false);
+        const int gny = gi.value(QStringLiteral("ny")).toInt();
+        const int gnz = gi.value(QStringLiteral("nz")).toInt();
+        if (gny != sny || gnz != snz) {
+            std::cout << "grid:    FAIL gridInfo дал " << gny << "x" << gnz << " вместо " << sny
+                      << "x" << snz << '\n';
+            ++failures;
+        }
+
+        // Косинусная ДН: ширина луча берётся из q (F = cos^q θ), а не из
+        // полей «Ширина луча». В размер области идёт полуширина по уровню
+        // 1/e: arccos(e^(−1/q)) — при q = 2 это 52.7°, а не 32.8° по −3 дБ.
+        QVariantMap cosWide = g;
+        cosWide[QStringLiteral("antennaPattern")] = QStringLiteral("cosine");
+        cosWide[QStringLiteral("cosinePower")] = 2.0;
+        cosWide[QStringLiteral("beamWidthYDeg")] = 1.0; // должно игнорироваться
+        cosWide[QStringLiteral("beamWidthZDeg")] = 1.0;
+        QVariantMap cosNarrow = cosWide;
+        cosNarrow[QStringLiteral("cosinePower")] = 10.0;
+
+        const double cosSpanWide =
+            backend.suggestGrid(cosWide).value(QStringLiteral("targetSpanY")).toDouble();
+        const double cosSpanNarrow =
+            backend.suggestGrid(cosNarrow).value(QStringLiteral("targetSpanY")).toDouble();
+        const double cosSpanGauss = sg.value(QStringLiteral("targetSpanY")).toDouble();
+
+        constexpr double kPiTest = 3.14159265358979323846;
+        const double halfWideDeg = std::acos(std::exp(-1.0 / 2.0)) * 180.0 / kPiTest;
+        const double halfWideMinus3Deg = std::acos(std::pow(2.0, -0.25)) * 180.0 / kPiTest;
+        const double cosFresnel = 0.5 * std::sqrt(lambda * 180.0);
+        const double cosSpanExpected =
+            2.0 * (180.0 * std::tan(halfWideDeg * kPiTest / 180.0) + cosFresnel) +
+            2.0 * 16.0 * (lambda / 6.0);
+        const double cosSpanMinus3 =
+            2.0 * (180.0 * std::tan(halfWideMinus3Deg * kPiTest / 180.0) + cosFresnel) +
+            2.0 * 16.0 * (lambda / 6.0);
+        if (!(std::abs(cosSpanWide - cosSpanExpected) < 1.0 && cosSpanWide > cosSpanMinus3 + 1.0 &&
+              cosSpanWide > cosSpanNarrow && cosSpanNarrow > cosSpanGauss)) {
+            std::cout << "grid:    FAIL ширина по q: " << cosSpanWide << " / " << cosSpanNarrow
+                      << " / " << cosSpanGauss << " (ожидалось ~" << cosSpanExpected << ")\n";
+            ++failures;
+        }
+
+        // Узкая ДН: главной становится перетяжка источника w0 = λ/(π·θ).
+        // При 0.5° на 1 ГГц w0 ≈ 10.9 м, поэтому область 25.6 м уже мала,
+        // и авто-сетка должна расширить её «по апертуре источника».
+        QVariantMap narrow = g;
+        narrow[QStringLiteral("beamWidthYDeg")] = 0.5;
+        narrow[QStringLiteral("beamWidthZDeg")] = 0.5;
+        narrow[QStringLiteral("targetSpanY")] = 25.6;
+        narrow[QStringLiteral("targetHeightZ")] = 25.6;
+        const QVariantMap narrowGrid = backend.suggestGrid(narrow);
+        const double narrowSpanY = narrowGrid.value(QStringLiteral("targetSpanY")).toDouble();
+        const double thetaRad = 0.5 * kPiTest / 180.0;
+        const double narrowW0 = lambda / (kPiTest * thetaRad);
+        const double narrowNeeded = 2.0 * 2.0 * narrowW0 + 2.0 * 16.0 * (lambda / 6.0);
+        const bool narrowOk =
+            narrowSpanY > narrowNeeded - 1.0 &&
+            narrowGrid.value(QStringLiteral("note")).toString().contains(QStringLiteral("апертур"));
+        if (!narrowOk) {
+            std::cout << "grid:    FAIL перетяжка источника: spanY = " << narrowSpanY
+                      << " м, нужно ≈ " << narrowNeeded << " м, w0 = " << narrowW0 << " м\n";
+            ++failures;
+        }
+
+        // «Черновик» на типовом холме должен оставаться черновым и быстрым:
+        // он не уплотняется под наклон рельефа, поперечный шаг — λ/2, а шаг
+        // по X — крупный (3λ). Иначе пресет дробится до 2048×512 при 1201
+        // шаге и становится дороже ручной сетки.
+        QVariantMap draft;
+        draft[QStringLiteral("frequencyMHz")] = 1000.0;
+        draft[QStringLiteral("xMax")] = 180.0;
+        draft[QStringLiteral("beamWidthYDeg")] = 6.0;
+        draft[QStringLiteral("beamWidthZDeg")] = 4.0;
+        draft[QStringLiteral("antennaHeight")] = 10.0;
+        draft[QStringLiteral("terrainKind")] = QStringLiteral("hill");
+        draft[QStringLiteral("terrainAmplitude")] = 5.0;
+        draft[QStringLiteral("hillWidth")] = 6.0;
+        draft[QStringLiteral("hillWidthX")] = 45.0;
+        draft[QStringLiteral("targetSpanY")] = 64.0;
+        draft[QStringLiteral("targetHeightZ")] = 32.0;
+        draft[QStringLiteral("autoPml")] = 1;
+        draft[QStringLiteral("pmlWidth")] = 24;
+        draft[QStringLiteral("pmlTargetDb")] = -60.0;
+        draft[QStringLiteral("quality")] = QStringLiteral("draft");
+        const QVariantMap dg = backend.suggestGrid(draft);
+        const double ddy = dg.value(QStringLiteral("dy")).toDouble();
+        const double ddz = dg.value(QStringLiteral("dz")).toDouble();
+        const double ddx = dg.value(QStringLiteral("dx")).toDouble();
+        const int dny = dg.value(QStringLiteral("ny")).toInt();
+        const int dnz = dg.value(QStringLiteral("nz")).toInt();
+        const int dsteps = dg.value(QStringLiteral("steps")).toInt();
+        const QString dnote = dg.value(QStringLiteral("note")).toString();
+        const bool draftOk = ddy > lambda / 3.0 && ddz > lambda / 4.0 &&
+                             ddx > 2.0 * lambda && dny <= 512 && dnz <= 512 &&
+                             dsteps <= 220 && !dnote.contains(QStringLiteral("уплотнён")) &&
+                             dnote.contains(QStringLiteral("3.0λ"));
+        if (!draftOk) {
+            std::cout << "grid:    FAIL «Черновик» на холме не быстрый: dy=" << ddy
+                      << ", dz=" << ddz << ", dx=" << ddx << ", " << dny << "x" << dnz
+                      << ", шагов=" << dsteps << ", note=" << dnote.toStdString() << '\n';
+            ++failures;
+        }
+
+        // Крутая пирамида: авто-сетка должна уплотнить шаг под наклон.
+        // Без этого шаг задаётся только лучом и высотой, и крутая грань
+        // считается на слишком грубой сетке.
+        QVariantMap steep;
+        steep[QStringLiteral("frequencyMHz")] = 1000.0;
+        steep[QStringLiteral("xMax")] = 180.0;
+        steep[QStringLiteral("beamWidthYDeg")] = 6.0;
+        steep[QStringLiteral("beamWidthZDeg")] = 4.0;
+        steep[QStringLiteral("antennaHeight")] = 10.0;
+        steep[QStringLiteral("terrainKind")] = QStringLiteral("pyramid");
+        steep[QStringLiteral("terrainAmplitude")] = 15.0;
+        steep[QStringLiteral("hillWidthX")] = 10.0;
+        steep[QStringLiteral("hillWidth")] = 5.0;
+        steep[QStringLiteral("pyramidTruncation")] = 0.0;
+        steep[QStringLiteral("pmlWidth")] = 16;
+        steep[QStringLiteral("quality")] = QStringLiteral("normal");
+        const QVariantMap steepGrid = backend.suggestGrid(steep);
+        const double steepDy = steepGrid.value(QStringLiteral("dy")).toDouble();
+        const double steepDx = steepGrid.value(QStringLiteral("dx")).toDouble();
+        const bool steepNote =
+            steepGrid.value(QStringLiteral("note")).toString().contains(QStringLiteral("уплотнён"));
+        if (!(steepDy < lambda / 6.0 && steepDx < lambda / 4.0 && steepNote)) {
+            std::cout << "grid:    FAIL крутая пирамида не уплотнена: dy=" << steepDy
+                      << ", dx=" << steepDx << ", note="
+                      << steepGrid.value(QStringLiteral("note")).toString().toStdString() << '\n';
+            ++failures;
+        }
+
+        // Авто-сетка резервирует слой по тем же настройкам, что уйдут в
+        // расчёт: широкоугольная коррекция требует запас 1.5 по неперам.
+        // Если его не учесть, advise/решатель выберут слой в 1.5 раза толще,
+        // съедят рабочую область и предупредят об обрезке луча — при
+        // включённой авто-сетке это выглядит как её отказ.
+        QVariantMap wide;
+        wide[QStringLiteral("frequencyMHz")] = 1000.0;
+        wide[QStringLiteral("xMax")] = 180.0;
+        wide[QStringLiteral("beamWidthYDeg")] = 6.0;
+        wide[QStringLiteral("beamWidthZDeg")] = 4.0;
+        wide[QStringLiteral("elevationDeg")] = 0.0;
+        wide[QStringLiteral("antennaHeight")] = 10.0;
+        wide[QStringLiteral("terrainKind")] = QStringLiteral("hill");
+        wide[QStringLiteral("terrainAmplitude")] = 5.0;
+        wide[QStringLiteral("hillWidth")] = 6.0;
+        wide[QStringLiteral("wideAngle")] = 1;
+        wide[QStringLiteral("autoPml")] = 1;
+        wide[QStringLiteral("pmlWidth")] = 24;
+        wide[QStringLiteral("pmlTargetDb")] = -60.0;
+        wide[QStringLiteral("targetSpanY")] = 25.6;
+        wide[QStringLiteral("targetHeightZ")] = 25.6;
+        wide[QStringLiteral("quality")] = QStringLiteral("normal");
+
+        QVariantMap noWide = wide;
+        noWide[QStringLiteral("wideAngle")] = 0;
+        const double spanZWide =
+            backend.suggestGrid(wide).value(QStringLiteral("targetHeightZ")).toDouble();
+        const double spanZPlain =
+            backend.suggestGrid(noWide).value(QStringLiteral("targetHeightZ")).toDouble();
+
+        const QVariantMap wg = backend.suggestGrid(wide);
+        QVariantMap wideAdvice = wide;
+        wideAdvice[QStringLiteral("ny")] = wg.value(QStringLiteral("ny"));
+        wideAdvice[QStringLiteral("nz")] = wg.value(QStringLiteral("nz"));
+        wideAdvice[QStringLiteral("dy")] = wg.value(QStringLiteral("dy"));
+        wideAdvice[QStringLiteral("dz")] = wg.value(QStringLiteral("dz"));
+        wideAdvice[QStringLiteral("wideAngle")] = 1;
+        wideAdvice[QStringLiteral("pmlStrength")] = 3.0;
+        wideAdvice[QStringLiteral("slices")] = QStringLiteral("40, 90, 180");
+        const QString wideNote =
+            backend.advise(wideAdvice).value(QStringLiteral("note")).toString();
+        const bool wideOk = spanZWide > spanZPlain + 1.0e-6 &&
+                            !wideNote.contains(QStringLiteral("Луч на конце трассы"));
+        if (!wideOk) {
+            std::cout << "grid:    FAIL широкоугольный слой не зарезервирован: Z " << spanZWide
+                      << " / " << spanZPlain << ", " << wideNote.toStdString() << '\n';
+            ++failures;
+        }
+
+        // Ручная сетка 25.6 м при 0.5°: видимая полуширина 11.2 м меньше
+        // перетяжки 10.9 м с запасом 2·w0 — advise должен предупредить.
+        QVariantMap narrowManual = narrow;
+        narrowManual[QStringLiteral("ny")] = 256;
+        narrowManual[QStringLiteral("nz")] = 128;
+        narrowManual[QStringLiteral("dy")] = 0.1;
+        narrowManual[QStringLiteral("dz")] = 0.1;
+        const QVariantMap narrowAdvice = backend.advise(narrowManual);
+        if (!narrowAdvice.value(QStringLiteral("note"))
+                 .toString()
+                 .contains(QStringLiteral("Апертура источника"))) {
+            std::cout << "grid:    FAIL перетяжка источника не отмечена в advise\n";
+            ++failures;
+        }
+
+        // Ручной режим: цель 40 м при dy = 0.1 → Ny = 512, ширина 51.2 м.
+        // Округление узлов вверх гарантирует «не меньше целевой».
+        const QVariantMap manual = backend.gridInfo(40.0, 25.6, 0.1, 0.1, 16, false);
+        const bool manualOk = manual.value(QStringLiteral("ny")).toInt() == 512 &&
+                              manual.value(QStringLiteral("nz")).toInt() == 256 &&
+                              manual.value(QStringLiteral("spanY")).toDouble() > 40.0 &&
+                              manual.value(QStringLiteral("warning")).toString().isEmpty();
+        if (!manualOk) {
+            std::cout << "grid:    FAIL ручная цель 40 м -> "
+                      << manual.value(QStringLiteral("summary")).toString().toStdString() << '\n';
+            ++failures;
+        }
+
+        // Авто-PML может занять до 24 узлов: видимая часть должна считаться
+        // по этой границе, а не по ручным 16. На маленькой сетке верхняя
+        // граница упирается в её геометрию, поэтому ложного «PML занимает всё»
+        // быть не должно.
+        const QVariantMap autoGrid = backend.gridInfo(40.0, 25.6, 0.1, 0.1, 16, true);
+        const QVariantMap tinyAuto = backend.gridInfo(1.0, 1.0, 0.1, 0.1, 16, true);
+        const bool autoVisibleOk = autoGrid.value(QStringLiteral("visibleY")).toDouble() + 1.0e-9 <
+                                       manual.value(QStringLiteral("visibleY")).toDouble() &&
+                                   autoGrid.value(QStringLiteral("visibleY")).toDouble() > 0.0 &&
+                                   autoGrid.value(QStringLiteral("warning")).toString().isEmpty();
+        const bool tinyAutoOk = tinyAuto.value(QStringLiteral("ny")).toInt() == 16 &&
+                                tinyAuto.value(QStringLiteral("nz")).toInt() == 16 &&
+                                tinyAuto.value(QStringLiteral("visibleY")).toDouble() > 0.0 &&
+                                tinyAuto.value(QStringLiteral("visibleZ")).toDouble() > 0.0 &&
+                                tinyAuto.value(QStringLiteral("warning")).toString().isEmpty();
+        if (!autoVisibleOk || !tinyAutoOk) {
+            std::cout << "grid:    FAIL авто-PML в gridInfo: auto " << autoVisibleOk << ", tiny "
+                      << tinyAutoOk << " -> "
+                      << tinyAuto.value(QStringLiteral("summary")).toString().toStdString() << '\n';
+            ++failures;
+        }
+
+        // Цель 40 м при dy = 0.01 требует 4096 узлов, предел — 2048:
+        // фактическая ширина 20.48 м, значит должно быть предупреждение.
+        const QVariantMap capped = backend.gridInfo(40.0, 25.6, 0.01, 0.1, 16, false);
+        const bool cappedOk = capped.value(QStringLiteral("ny")).toInt() == backend.maxNy() &&
+                              capped.value(QStringLiteral("spanY")).toDouble() < 40.0 &&
+                              !capped.value(QStringLiteral("warning")).toString().isEmpty();
+        if (!cappedOk) {
+            std::cout << "grid:    FAIL предел Ny не отмечен предупреждением: "
+                      << capped.value(QStringLiteral("summary")).toString().toStdString() << '\n';
+            ++failures;
+        }
+
+        // Пределы сетки по памяти: степени двойки, не меньше 16 и не выше
+        // аппаратных 2048/1024; gridInfo их не превышает.
+        auto isPow2 = [](int v) {
+            return v > 0 && (v & (v - 1)) == 0;
+        };
+        const int mny = backend.maxNy();
+        const int mnz = backend.maxNz();
+        const QVariantMap atCap = backend.gridInfo(1.0e6, 1.0e6, 1.0e-4, 1.0e-4, 16, false);
+        const bool limitsOk = isPow2(mny) && isPow2(mnz) && mny >= 16 && mnz >= 16 && mny <= 2048 &&
+                              mnz <= 1024 && gi.value(QStringLiteral("maxNy")).toInt() == mny &&
+                              gi.value(QStringLiteral("maxNz")).toInt() == mnz &&
+                              atCap.value(QStringLiteral("ny")).toInt() == mny &&
+                              atCap.value(QStringLiteral("nz")).toInt() == mnz &&
+                              !backend.memoryNote().isEmpty();
+        if (!limitsOk) {
+            std::cout << "grid:    FAIL пределы по памяти: Ny <= " << mny << ", Nz <= " << mnz
+                      << ", gridInfo дал " << atCap.value(QStringLiteral("ny")).toInt() << 'x'
+                      << atCap.value(QStringLiteral("nz")).toInt() << '\n';
+            ++failures;
+        }
+        std::cout << "memory:  " << backend.memoryNote().toStdString() << '\n';
+
+        // Предел должен реально следовать за бюджетом, а не быть константой:
+        // 64 МБ / ~256 Б на ячейку → сторона ≈ 512 → 512×512.
+        qputenv("PWE_MEMORY_BUDGET_MB", "64");
+        FieldBackend small;
+        qunsetenv("PWE_MEMORY_BUDGET_MB");
+        const QVariantMap smallAtCap = small.gridInfo(1.0e6, 1.0e6, 1.0e-4, 1.0e-4, 16, false);
+        if (small.maxNy() != 512 || small.maxNz() != 512 ||
+            smallAtCap.value(QStringLiteral("ny")).toInt() != 512 ||
+            smallAtCap.value(QStringLiteral("nz")).toInt() != 512 ||
+            !small.memoryNote().contains(QStringLiteral("512 × 512"))) {
+            std::cout << "grid:    FAIL бюджет 64 МБ дал " << small.maxNy() << 'x' << small.maxNz()
+                      << ", gridInfo — " << smallAtCap.value(QStringLiteral("ny")).toInt() << 'x'
+                      << smallAtCap.value(QStringLiteral("nz")).toInt() << '\n';
+            ++failures;
+        }
+        std::cout << "memory:  " << small.memoryNote().toStdString() << '\n';
+
+        // Сетка сверх бюджета памяти не должна запускаться: сразу ошибка,
+        // без выделения массивов и без перехода в состояние «выполняется».
+        FieldBackend probe;
+        QVariantMap huge;
+        huge[QStringLiteral("ny")] = 4096;
+        huge[QStringLiteral("nz")] = 2048;
+        huge[QStringLiteral("xMax")] = 10.0;
+        huge[QStringLiteral("slices")] = QStringLiteral("10");
+        probe.start(huge);
+        if (probe.running() || probe.errorText().isEmpty() ||
+            !probe.errorText().contains(QStringLiteral("предел по памяти"))) {
+            std::cout << "grid:    FAIL запуск сверх бюджета памяти: running=" << probe.running()
+                      << ", error='" << probe.errorText().toStdString() << "'\n";
+            ++failures;
+        }
+
+        // Срезы входят в тот же бюджет: 512×256 помещается в 64 МБ по
+        // ячейкам, но 32 среза по ~12 Б/ячейку уже выводят за бюджет.
+        QVariantMap manySlices;
+        manySlices[QStringLiteral("ny")] = 512;
+        manySlices[QStringLiteral("nz")] = 256;
+        manySlices[QStringLiteral("xMax")] = 100.0;
+        QStringList ranges;
+        for (int i = 0; i < 32; ++i)
+            ranges << QString::number(i);
+        manySlices[QStringLiteral("slices")] = ranges.join(QStringLiteral(", "));
+        small.start(manySlices);
+        if (small.running() || small.errorText().isEmpty() ||
+            !small.errorText().contains(QStringLiteral("бюджет"))) {
+            std::cout << "grid:    FAIL срезы не учтены в бюджете: running=" << small.running()
+                      << ", error='" << small.errorText().toStdString() << "'\n";
+            ++failures;
+        }
+
+        // Таблицы, которые backend отдаёт QML: типы рельефа и величины среза.
+        // Ключи не повторяются, у каждого есть подпись, а разбор ключа даёт
+        // тот же тип, что и строка таблицы, — иначе список в интерфейсе и
+        // расчёт разошлись бы молча.
+        const QVariantList kinds = backend.terrainKinds();
+        const QVariantList modes = backend.displayModes();
+        auto tableOk = [](const QVariantList& table, int expected) {
+            if (table.size() != expected)
+                return false;
+            QStringList keys;
+            for (const QVariant& v : table) {
+                const QVariantMap m = v.toMap();
+                const QString key = m.value(QStringLiteral("key")).toString();
+                if (key.isEmpty() || m.value(QStringLiteral("title")).toString().isEmpty() ||
+                    keys.contains(key))
+                    return false;
+                keys << key;
+            }
+            return true;
+        };
+        std::vector<int> kindValues;
+        for (const QVariant& v : kinds)
+            kindValues.push_back(static_cast<int>(
+                terrainparams::kindFromKey(v.toMap().value(QStringLiteral("key")).toString())));
+        bool kindsDistinct = true;
+        for (size_t i = 0; i < kindValues.size(); ++i) {
+            for (size_t j = i + 1; j < kindValues.size(); ++j)
+                kindsDistinct = kindsDistinct && kindValues[i] != kindValues[j];
+        }
+        const bool kindsOk =
+            tableOk(kinds, 12) && kindsDistinct &&
+            kindValues.size() == static_cast<size_t>(pwe::TerrainKind::HeightFile) + 1;
+        // Каждый ключ величины должен включать свой режим: «Поле» и «Потери»
+        // не сваливаются в «Множитель F».
+        QStringList modeNames;
+        for (const QVariant& v : modes) {
+            backend.setDisplayMode(v.toMap().value(QStringLiteral("key")).toString());
+            modeNames << backend.valueName();
+        }
+        backend.setDisplayMode(QStringLiteral("attenuation"));
+        const bool modesOk = tableOk(modes, 3) &&
+                             modeNames == QStringList{QStringLiteral("F"), QStringLiteral("Поле"),
+                                                      QStringLiteral("Потери")};
+        if (!kindsOk || !modesOk) {
+            std::cout << "kinds:   FAIL таблицы типов рельефа и величин: " << kinds.size() << " / "
+                      << modes.size()
+                      << ", режимы: " << modeNames.join(QStringLiteral(", ")).toStdString() << '\n';
+            ++failures;
+        }
+        std::cout << "kinds:   " << kinds.size() << " типов рельефа, " << modes.size()
+                  << " величины среза\n";
+    }
+
+    // Подсказка о настройках: необходимость широкоугольной коррекции и
+    // точного наклона, качество PML — до запуска расчёта, по тем же
+    // параметрам, что уходят в start().
+    {
+        QVariantMap a;
+        a[QStringLiteral("frequencyMHz")] = 1000.0;
+        a[QStringLiteral("xMax")] = 180.0;
+        a[QStringLiteral("ny")] = 256;
+        // 256 по Z: физический верх 23.9 м вмещает апертуру 3° на высоте
+        // 10 м; при 128 узлах верх 11.1 м, и новая проверка перетяжки
+        // источника справедливо предупредила бы об обрезке.
+        a[QStringLiteral("nz")] = 256;
+        a[QStringLiteral("dy")] = 0.10;
+        a[QStringLiteral("dz")] = 0.10;
+        a[QStringLiteral("elevationDeg")] = 0.0;
+        a[QStringLiteral("beamWidthYDeg")] = 3.0;
+        a[QStringLiteral("beamWidthZDeg")] = 3.0;
+        a[QStringLiteral("terrainKind")] = QStringLiteral("flat");
+        a[QStringLiteral("pmlWidth")] = 16;
+        a[QStringLiteral("pmlStrength")] = 8.0;
+
+        const QVariantMap flat = backend.advise(a);
+        // Тонкий слой 16 узлов на скользящем угле 3° даёт лишь единицы дБ:
+        // оценка считается по Im(1/s) = a/(1+a²), и подсказка обязана это
+        // сказать вместо прежних «−60 дБ» по формуле «∫a».
+        const bool flatOk = flat.value(QStringLiteral("ok")).toBool() &&
+                            !flat.value(QStringLiteral("spectralSlopeNeeded")).toBool() &&
+                            !flat.value(QStringLiteral("wideAngleNeeded")).toBool() &&
+                            flat.value(QStringLiteral("pmlWeak")).toBool();
+        if (!flatOk) {
+            std::cout << "advice:  FAIL плоская земля: "
+                      << flat.value(QStringLiteral("note")).toString().toStdString() << '\n';
+            ++failures;
+        }
+
+        // Толстый слой предупреждение снимает.
+        QVariantMap flatWide = a;
+        flatWide[QStringLiteral("pmlWidth")] = 64;
+        flatWide[QStringLiteral("pmlStrength")] = 3.0;
+        const QVariantMap fw = backend.advise(flatWide);
+        if (fw.value(QStringLiteral("pmlWeak")).toBool()) {
+            std::cout << "advice:  FAIL толстый PML: "
+                      << fw.value(QStringLiteral("note")).toString().toStdString() << '\n';
+            ++failures;
+        }
+
+        QVariantMap wedge = a;
+        wedge[QStringLiteral("terrainKind")] = QStringLiteral("wedge");
+        wedge[QStringLiteral("terrainAmplitude")] = 12.6;
+        wedge[QStringLiteral("wedgeBaseHalf")] = 15.0;
+        wedge[QStringLiteral("wedgeTopHalf")] = 0.0;
+        wedge[QStringLiteral("wedgeAngleDeg")] = 90.0;
+        const QVariantMap w = backend.advise(wedge);
+        const QString wNote = w.value(QStringLiteral("note")).toString();
+        const bool wedgeOk =
+            w.value(QStringLiteral("spectralSlopeNeeded")).toBool() &&
+            w.value(QStringLiteral("spectralSlopeCritical")).toBool() &&
+            w.value(QStringLiteral("wideAngleNeeded")).toBool() &&
+            w.contains(QStringLiteral("maxSlopeYDeg")) &&
+            std::abs(w.value(QStringLiteral("maxSlopeYDeg")).toDouble()) < 1.0e-9 &&
+            wNote.contains(QStringLiteral("Широкоугольную"));
+        if (!wedgeOk) {
+            std::cout << "advice:  FAIL клин 40°: " << wNote.toStdString() << '\n';
+            ++failures;
+        }
+
+        QVariantMap weak = a;
+        weak[QStringLiteral("pmlWidth")] = 8;
+        weak[QStringLiteral("pmlStrength")] = 2.0;
+        const QVariantMap wp = backend.advise(weak);
+        const bool weakOk =
+            wp.value(QStringLiteral("pmlWeak")).toBool() &&
+            wp.value(QStringLiteral("pmlCritical")).toBool() &&
+            wp.value(QStringLiteral("note")).toString().contains(QStringLiteral("PML"));
+        if (!weakOk) {
+            std::cout << "advice:  FAIL слабый PML: "
+                      << wp.value(QStringLiteral("note")).toString().toStdString() << '\n';
+            ++failures;
+        }
+
+        // Узкий луч 1° на 180 м: перетяжка λ/(π·θ) ≈ 5.5 м, дальняя зона —
+        // от ≈ 313 м. Обрезки апертуры нет (видимая полуширина 11.2 м), но
+        // подсказка должна объяснить, почему луч на карте выглядит колонной.
+        QVariantMap near = a;
+        near[QStringLiteral("beamWidthYDeg")] = 1.0;
+        near[QStringLiteral("beamWidthZDeg")] = 1.0;
+        const QVariantMap np = backend.advise(near);
+        const QString nearInfo = np.value(QStringLiteral("info")).toString();
+        // Это пояснение, а не рекомендация: значок «не оптимально» не должен
+        // загораться, поэтому в note его быть не должно.
+        const bool nearOk =
+            np.value(QStringLiteral("ok")).toBool() &&
+            nearInfo.contains(QStringLiteral("ближней зоне")) &&
+            !np.value(QStringLiteral("note")).toString().contains(QStringLiteral("ближней зоне"));
+        if (!nearOk) {
+            std::cout << "advice:  FAIL ближняя зона не отмечена: " << nearInfo.toStdString()
+                      << '\n';
+            ++failures;
+        }
+
+        std::cout << "advice:  "
+                  << (flatOk && wedgeOk && weakOk && nearOk
+                          ? "рекомендации по опциям и PML считаются"
+                          : "ОШИБКА РЕКОМЕНДАЦИЙ")
+                  << '\n';
+    }
+
+    // Файл высот: матрица 8×6, первая строка — верх. Значения от −2 до 12,
+    // то есть загрузчик должен поднять рельеф так, чтобы минимум стал нулём.
+    QString heightFile;
+    if (!defaults) {
+        heightFile = QDir::temp().filePath(QStringLiteral("pwe_height_test.txt"));
+        QFile file(heightFile);
+        if (file.open(QIODevice::WriteOnly | QIODevice::Text)) {
+            QTextStream out(&file);
+            for (int row = 0; row < 6; ++row) {
+                for (int col = 0; col < 8; ++col)
+                    out << (row + col - 2) << (col + 1 < 8 ? ' ' : '\n');
+            }
+            file.close();
+        }
+
+        const QVariantMap info = backend.terrainFileInfo(heightFile);
+        const bool infoOk =
+            info.value(QStringLiteral("ok")).toBool() &&
+            info.value(QStringLiteral("nx")).toInt() == 8 &&
+            info.value(QStringLiteral("ny")).toInt() == 6 &&
+            std::abs(info.value(QStringLiteral("minHeight")).toDouble()) < 1.0e-9 &&
+            std::abs(info.value(QStringLiteral("range")).toDouble() - 12.0) < 1.0e-9 &&
+            info.value(QStringLiteral("summary"))
+                .toString()
+                .contains(QStringLiteral("матрица высот")) &&
+            info.value(QStringLiteral("notes")).toString().contains(QStringLiteral("подняты"));
+        if (!infoOk)
+            ++failures;
+        std::cout << "height:  " << info.value(QStringLiteral("summary")).toString().toStdString()
+                  << '\n';
+
+        // Таблица x,y,h: шапка задаёт порядок столбцов, точки раскладываются
+        // в регулярную сетку 4 × 3.
+        const QString tableFile = QDir::temp().filePath(QStringLiteral("pwe_height_table.csv"));
+        QFile table(tableFile);
+        if (table.open(QIODevice::WriteOnly | QIODevice::Text)) {
+            QTextStream out(&table);
+            out << "x,y,h\n";
+            for (int row = 0; row < 3; ++row) {
+                for (int col = 0; col < 4; ++col)
+                    out << col << ',' << row << ',' << (col + 10 * row) << '\n';
+            }
+            table.close();
+        }
+        const QVariantMap tableInfo = backend.terrainFileInfo(tableFile);
+        const bool tableOk =
+            tableInfo.value(QStringLiteral("ok")).toBool() &&
+            tableInfo.value(QStringLiteral("nx")).toInt() == 4 &&
+            tableInfo.value(QStringLiteral("ny")).toInt() == 3 &&
+            std::abs(tableInfo.value(QStringLiteral("maxHeight")).toDouble() - 23.0) < 1.0e-9 &&
+            tableInfo.value(QStringLiteral("format"))
+                .toString()
+                .contains(QStringLiteral("таблица"));
+        if (!tableOk)
+            ++failures;
+        std::cout << "height:  "
+                  << tableInfo.value(QStringLiteral("summary")).toString().toStdString() << '\n';
+        // Файл нужен был только этой проверке: не оставляем его в %TEMP%.
+        QFile::remove(tableFile);
+
+        // Нерегулярная таблица с дубликатом: загрузчик должен предупредить,
+        // а не молча усреднить и растянуть на регулярную сетку.
+        const QString irregularFile =
+            QDir::temp().filePath(QStringLiteral("pwe_height_irregular.csv"));
+        QFile irregular(irregularFile);
+        if (irregular.open(QIODevice::WriteOnly | QIODevice::Text)) {
+            QTextStream out(&irregular);
+            out << "x,y,h\n";
+            const double xs[] = {0.0, 1.0, 3.0};
+            const double ys[] = {0.0, 1.0, 2.0};
+            for (const double y : ys) {
+                for (const double x : xs)
+                    out << x << ',' << y << ',' << (x + 10.0 * y) << '\n';
+            }
+            // Дубликат (0,0) с другой высотой: усреднится с первой точкой.
+            out << "0,0,100\n";
+            irregular.close();
+        }
+        const QVariantMap irregularInfo = backend.terrainFileInfo(irregularFile);
+        const QString irregularNotes = irregularInfo.value(QStringLiteral("notes")).toString();
+        const bool irregularOk = irregularInfo.value(QStringLiteral("ok")).toBool() &&
+                                 irregularInfo.value(QStringLiteral("nx")).toInt() == 3 &&
+                                 irregularInfo.value(QStringLiteral("ny")).toInt() == 3 &&
+                                 irregularNotes.contains(QStringLiteral("повторяющиеся")) &&
+                                 irregularNotes.contains(QStringLiteral("неравномерный шаг по X"));
+        if (!irregularOk)
+            ++failures;
+        std::cout << "height:  "
+                  << irregularInfo.value(QStringLiteral("summary")).toString().toStdString()
+                  << '\n';
+        // Нерегулярная таблица тоже нужна только этой проверке.
+        QFile::remove(irregularFile);
+
+        // Кэш разобранного файла высот (advise и сведения о файле): повторный
+        // запрос тех же данных согласован, а правка файла на диске
+        // подхватывается — иначе на экране осталась бы старая поверхность.
+        const QVariantMap cachedAgain = backend.terrainFileInfo(heightFile);
+        const bool cacheStable = cachedAgain.value(QStringLiteral("ok")).toBool() &&
+                                 cachedAgain.value(QStringLiteral("summary")).toString() ==
+                                     info.value(QStringLiteral("summary")).toString();
+
+        const QString cacheFile = QDir::temp().filePath(QStringLiteral("pwe_height_cache.txt"));
+        auto writeMatrix = [&cacheFile](int rows, int cols) {
+            QFile outFile(cacheFile);
+            if (!outFile.open(QIODevice::WriteOnly | QIODevice::Text))
+                return false;
+            QTextStream out(&outFile);
+            for (int row = 0; row < rows; ++row) {
+                for (int col = 0; col < cols; ++col)
+                    out << (row + col) << (col + 1 < cols ? ' ' : '\n');
+            }
+            return true;
+        };
+        const bool wroteFirst = writeMatrix(6, 8);
+        const QVariantMap cacheFirst = backend.terrainFileInfo(cacheFile);
+        // Размер файла другой (16 чисел вместо 48): ключ кэша обязан
+        // измениться, и сведения должны показать новую сетку.
+        const bool wroteSecond = writeMatrix(4, 4);
+        const QVariantMap cacheSecond = backend.terrainFileInfo(cacheFile);
+        QFile::remove(cacheFile);
+        const bool cacheRefreshed = wroteFirst && wroteSecond &&
+                                    cacheFirst.value(QStringLiteral("ok")).toBool() &&
+                                    cacheFirst.value(QStringLiteral("nx")).toInt() == 8 &&
+                                    cacheSecond.value(QStringLiteral("ok")).toBool() &&
+                                    cacheSecond.value(QStringLiteral("nx")).toInt() == 4;
+        if (!cacheStable || !cacheRefreshed)
+            ++failures;
+        std::cout << "height:  кэш: повтор " << (cacheStable ? "совпадает" : "ОШИБКА")
+                  << ", правка " << (cacheRefreshed ? "подхвачена" : "ОШИБКА") << '\n';
+
+        // Загрузчик: ошибочный заголовок и кодировка должны давать явную
+        // ошибку, а не матрицу с координатами вместо высот.
+        auto writeRaw = [](const QString& path, const QByteArray& bytes) {
+            QFile outFile(path);
+            if (!outFile.open(QIODevice::WriteOnly))
+                return false;
+            return outFile.write(bytes) == bytes.size();
+        };
+
+        const QString ncolsFile = QDir::temp().filePath(QStringLiteral("pwe_height_ncols.asc"));
+        const bool ncolsWritten =
+            writeRaw(ncolsFile, QByteArray("ncols 0\nnrows 2\n1 2\n3 4\n"));
+        const terrainfile::Result ncolsResult =
+            terrainfile::load(ncolsFile, 10.0, 10.0, 100000);
+        QFile::remove(ncolsFile);
+        const bool ncolsRejected =
+            ncolsWritten && !ncolsResult.ok && ncolsResult.error.contains(QStringLiteral("ncols"));
+        if (!ncolsRejected)
+            ++failures;
+        std::cout << "height:  ncols=0: "
+                  << (ncolsRejected ? "отвергнут" : "ОШИБКА: " + ncolsResult.error.toStdString())
+                  << '\n';
+
+        // Шапка в cp1251 («X;Y;Высота») — не UTF-8: должна быть подсказка о
+        // кодировке, иначе таблица разобралась бы как матрица 3 столбцов.
+        const QString cpFile = QDir::temp().filePath(QStringLiteral("pwe_height_cp1251.csv"));
+        QByteArray cpBytes = QByteArray("X;Y;") + QByteArray::fromHex("c2fbf1eef2e0") +
+                             QByteArray("\n0;0;1\n1;0;2\n0;1;3\n1;1;4\n");
+        const bool cpWritten = writeRaw(cpFile, cpBytes);
+        const terrainfile::Result cpResult = terrainfile::load(cpFile, 10.0, 10.0, 100000);
+        QFile::remove(cpFile);
+        const bool cpRejected =
+            cpWritten && !cpResult.ok && cpResult.error.contains(QStringLiteral("UTF-8"));
+        if (!cpRejected)
+            ++failures;
+        std::cout << "height:  cp1251: "
+                  << (cpRejected ? "отвергнут" : "ОШИБКА: " + cpResult.error.toStdString()) << '\n';
+
+        // Файл с явными физическими размерами: ESRI cellsize и координаты
+        // таблицы x,y,h. Сетка всегда раскладывается по области расчёта,
+        // поэтому о смене масштаба больше чем на 1 % нужно предупредить.
+        const QString esriFile = QDir::temp().filePath(QStringLiteral("pwe_height_scale.asc"));
+        const bool esriWritten =
+            writeRaw(esriFile, QByteArray("ncols 4\nnrows 3\nxllcorner 0\nyllcorner 0\n"
+                                          "cellsize 5\n"
+                                          "1 2 3 4\n5 6 7 8\n9 10 11 12\n"));
+        // Шаг 5 м на 4×3 узлах — это 15×10 м; в области 30×20 м масштаб
+        // меняется вдвое, а в 15×10 м — совпадает.
+        const terrainfile::Result esriScaled = terrainfile::load(esriFile, 30.0, 20.0, 100000);
+        const terrainfile::Result esriExact = terrainfile::load(esriFile, 15.0, 10.0, 100000);
+        // Предпросмотр грузит файл в условную область 1×1 м и примечание о
+        // масштабировании не показывает — иначе оно было бы всегда ложным.
+        const QVariantMap esriInfo = backend.terrainFileInfo(esriFile);
+        QFile::remove(esriFile);
+        const QString esriNotes = esriScaled.notes.join(QStringLiteral("; "));
+        const bool esriScaleOk =
+            esriWritten && esriScaled.ok && esriExact.ok &&
+            esriNotes.contains(QStringLiteral("масштабирована")) &&
+            esriNotes.contains(QStringLiteral("15 × 10")) &&
+            !esriExact.notes.join(QStringLiteral("; "))
+                 .contains(QStringLiteral("масштабирована")) &&
+            esriInfo.value(QStringLiteral("ok")).toBool() &&
+            !esriInfo.value(QStringLiteral("notes"))
+                 .toString()
+                 .contains(QStringLiteral("масштабирована"));
+        if (!esriScaleOk)
+            ++failures;
+        std::cout << "height:  ESRI cellsize: "
+                  << (esriScaleOk ? "масштаб отмечен" : "ОШИБКА: " + esriNotes.toStdString())
+                  << '\n';
+
+        // Та же проверка для таблицы x,y,h: координаты 0…3 × 0…2 м в области
+        // 10×10 м — снова предупреждение о масштабировании.
+        const QString scaleTable = QDir::temp().filePath(QStringLiteral("pwe_height_scale.csv"));
+        const bool scaleTableWritten =
+            writeRaw(scaleTable, QByteArray("x,y,h\n0,0,1\n1,0,2\n2,0,3\n3,0,4\n"
+                                            "0,1,5\n1,1,6\n2,1,7\n3,1,8\n"
+                                            "0,2,9\n1,2,10\n2,2,11\n3,2,12\n"));
+        const terrainfile::Result tableScaled =
+            terrainfile::load(scaleTable, 10.0, 10.0, 100000);
+        QFile::remove(scaleTable);
+        const QString tableNotes = tableScaled.notes.join(QStringLiteral("; "));
+        const bool tableScaleOk = scaleTableWritten && tableScaled.ok &&
+                                  tableNotes.contains(QStringLiteral("масштабирована")) &&
+                                  tableNotes.contains(QStringLiteral("3 × 2"));
+        if (!tableScaleOk)
+            ++failures;
+        std::cout << "height:  таблица x,y,h: "
+                  << (tableScaleOk ? "масштаб отмечен" : "ОШИБКА: " + tableNotes.toStdString())
+                  << '\n';
+
+        // Частично опознанная шапка: есть x и y, нет высоты.
+        const QString partialFile = QDir::temp().filePath(QStringLiteral("pwe_height_partial.csv"));
+        const bool partialWritten =
+            writeRaw(partialFile, QByteArray("x;y;value\n0;0;1\n1;0;2\n0;1;3\n1;1;4\n"));
+        const terrainfile::Result partialResult =
+            terrainfile::load(partialFile, 10.0, 10.0, 100000);
+        QFile::remove(partialFile);
+        const bool partialRejected = partialWritten && !partialResult.ok &&
+                                     partialResult.error.contains(QStringLiteral("столбцы"));
+        if (!partialRejected)
+            ++failures;
+        std::cout << "height:  шапка x,y,value: "
+                  << (partialRejected ? "отвергнута"
+                                      : "ОШИБКА: " + partialResult.error.toStdString())
+                  << '\n';
+
+        // Русская шапка в UTF-8 должна работать: «х», «у», «высота».
+        const QString ruFile = QDir::temp().filePath(QStringLiteral("pwe_height_ru.csv"));
+        const bool ruWritten =
+            writeRaw(ruFile, QByteArray("х;у;высота\n0;0;1\n1;0;2\n0;1;3\n1;1;4\n"));
+        const terrainfile::Result ruResult = terrainfile::load(ruFile, 10.0, 10.0, 100000);
+        QFile::remove(ruFile);
+        const bool ruOk = ruWritten && ruResult.ok && ruResult.field &&
+                          ruResult.field->nx == 2 && ruResult.field->ny == 2 &&
+                          ruResult.format.contains(QStringLiteral("таблица"));
+        if (!ruOk)
+            ++failures;
+        std::cout << "height:  шапка «х;у;высота»: "
+                  << (ruOk ? "прочитана" : "ОШИБКА: " + ruResult.error.toStdString()) << '\n';
+    }
+
+    QVariantMap p;
+    if (!defaults) {
+        p[QStringLiteral("ny")] = 64;
+        p[QStringLiteral("nz")] = 64;
+        p[QStringLiteral("dy")] = 0.5;
+        p[QStringLiteral("dz")] = 0.5;
+        p[QStringLiteral("frequencyMHz")] = 1000.0;
+        p[QStringLiteral("xMax")] = 20.0;
+        p[QStringLiteral("dx")] = 1.0;
+        p[QStringLiteral("antennaHeight")] = 5.0;
+        p[QStringLiteral("elevationDeg")] = 0.0;
+        p[QStringLiteral("beamWidthYDeg")] = 10.0;
+        p[QStringLiteral("beamWidthZDeg")] = 10.0;
+        p[QStringLiteral("terrainKind")] = QStringLiteral("bump");
+        p[QStringLiteral("terrainAmplitude")] = 3.0;
+        p[QStringLiteral("hillCenterX")] = 10.0;
+        p[QStringLiteral("hillCenterY")] = 0.0;
+        p[QStringLiteral("hillWidthX")] = 5.0;
+        p[QStringLiteral("hillWidth")] = 5.0;
+        p[QStringLiteral("ridgeAngleDeg")] = 20.0;
+        p[QStringLiteral("terrainPeriodX")] = 20.0;
+        p[QStringLiteral("slopeX")] = 0.0;
+        p[QStringLiteral("slopeY")] = 0.0;
+        p[QStringLiteral("pmlWidth")] = 8;
+        p[QStringLiteral("slices")] = QStringLiteral("10, 20");
+        p[QStringLiteral("mode")] = QStringLiteral("attenuation");
+        p[QStringLiteral("sorMaxIter")] = 40;
+        p[QStringLiteral("sorTol")] = 1.0e-4;
+        // Рефракция должна доходить до решателя и попадать в сведения.
+        p[QStringLiteral("earthRadiusFactor")] = 4.0 / 3.0;
+        // M0 — уровень модифицированной рефракции у поверхности.
+        p[QStringLiteral("refractivityM0")] = 315.0;
+    }
+
+    // Список срезов заполняется сразу при запуске: во время счёта он не
+    // пустой, а подписи соответствуют запланированным дальностям.
+    QObject::connect(&backend, &FieldBackend::runningChanged, &app, [&]() {
+        if (!backend.running())
+            return;
+        const int expected = defaults ? 3 : 2;
+        if (backend.sliceLabels().size() != expected) {
+            std::cout << "slices:  FAIL во время счёта в списке " << backend.sliceLabels().size()
+                      << " записей вместо " << expected << '\n';
+            ++failures;
+        }
+    });
+
+    QObject::connect(&backend, &FieldBackend::runningChanged, &app, [&]() {
+        if (backend.running())
+            return;
+
+        const QStringList labels = backend.sliceLabels();
+        const QVariantMap data = backend.sliceData();
+        const QImage image = data.value(QStringLiteral("image")).value<QImage>();
+
+        std::cout << "runInfo: " << backend.runInfo().toStdString() << '\n';
+        std::cout << "elapsed: " << backend.elapsedText().toStdString() << '\n';
+        // Счётчик прошедшего времени после прогона показывает итог.
+        if (!backend.elapsedText().startsWith(QStringLiteral("Прошло")))
+            ++failures;
+        if (!defaults && !backend.runInfo().contains(QStringLiteral("рефракция")))
+            ++failures;
+        if (!defaults && !backend.runInfo().contains(QStringLiteral("M₀ = 315")))
+            ++failures;
+        std::cout << "range:   " << backend.rangeMin() << " .. " << backend.rangeMax() << " дБ\n";
+        std::cout << "slices:  " << labels.size() << '\n';
+        std::cout << "image:   " << image.width() << 'x' << image.height() << '\n';
+        std::cout << "summary: " << backend.summary().toStdString() << '\n';
+
+        const QVariantList terrain = data.value(QStringLiteral("terrain")).toList();
+        double terrainMax = 0.0;
+        for (const QVariant& v : terrain) {
+            const double hv = v.toDouble();
+            if (hv > terrainMax)
+                terrainMax = hv;
+        }
+        if (terrain.isEmpty() || terrainMax <= 0.0)
+            ++failures;
+
+        // Полоса рельефа под картой масштабируется по всей 2D-поверхности,
+        // поэтому её максимум не меньше локального максимума любого среза.
+        const double globalMax = data.value(QStringLiteral("terrainGlobalMax")).toDouble();
+        const double globalMin = data.value(QStringLiteral("terrainGlobalMin")).toDouble();
+        if (!(globalMax >= terrainMax - 1.0e-6) || globalMin > globalMax + 1.0e-9)
+            ++failures;
+        if (phase == 1 && (std::abs(globalMax - 12.0) > 1.0e-6 || std::abs(globalMin) > 1.0e-9))
+            ++failures;
+        std::cout << "terrain: max " << terrainMax << " м, общая шкала " << globalMin << "…"
+                  << globalMax << " м\n";
+
+        // Профили по текущему срезу: вертикальный (вдоль Z′) и
+        // горизонтальный (вдоль Y).
+        const QVariantMap vp = backend.profile(QStringLiteral("vertical"), 0.0);
+        const QVariantList vAxis = vp.value(QStringLiteral("axis")).toList();
+        const QVariantList vValues = vp.value(QStringLiteral("values")).toList();
+        if (vAxis.size() < 2 || vAxis.size() != vValues.size())
+            ++failures;
+        std::cout << "profile: " << vp.value(QStringLiteral("title")).toString().toStdString()
+                  << " · " << vAxis.size() << " точек\n";
+
+        const QVariantMap hp = backend.profile(QStringLiteral("horizontal"), 1.0);
+        const QVariantList hAxis = hp.value(QStringLiteral("axis")).toList();
+        const QVariantList hValues = hp.value(QStringLiteral("values")).toList();
+        if (hAxis.size() < 2 || hAxis.size() != hValues.size())
+            ++failures;
+
+        if (!defaults) {
+            if (labels.size() != 2)
+                ++failures;
+            if (image.isNull() || image.width() != 48 || image.height() != 56)
+                ++failures;
+        } else {
+            if (labels.size() != 3)
+                ++failures;
+            if (image.isNull())
+                ++failures;
+
+            const QString dir = QDir::temp().filePath(QStringLiteral("pwe_slices"));
+            QDir().mkpath(dir);
+            for (int i = 0; i < labels.size(); ++i) {
+                backend.selectSlice(i);
+                const QImage img =
+                    backend.sliceData().value(QStringLiteral("image")).value<QImage>();
+                const QString path = QStringLiteral("%1/slice_%2.png").arg(dir).arg(i);
+                if (!img.save(path))
+                    ++failures;
+                std::cout << "saved:   " << path.toStdString() << '\n';
+            }
+        }
+
+        // Режим «Потери»: L = 20·lg(4πx/λ) + (refMaxDb − поле).
+        // Пересчёт не нужен — проверяем, что карта и профиль строятся.
+        backend.setDisplayMode(QStringLiteral("loss"));
+        const QVariantMap lossData = backend.sliceData();
+        if (!lossData.value(QStringLiteral("loss")).toBool())
+            ++failures;
+        if (lossData.value(QStringLiteral("title")).toString() != QStringLiteral("Потери"))
+            ++failures;
+        // Подпись у легенды на карте: короткое имя величины, а не просто «дБ».
+        if (lossData.value(QStringLiteral("modeTitle")).toString() != QStringLiteral("Потери, дБ"))
+            ++failures;
+        const QVariantMap lossProfile = backend.profile(QStringLiteral("vertical"), 0.0);
+        if (!lossProfile.value(QStringLiteral("loss")).toBool())
+            ++failures;
+        const QVariantList lossValues = lossProfile.value(QStringLiteral("values")).toList();
+        for (const QVariant& v : lossValues) {
+            if (!std::isfinite(v.toDouble()))
+                ++failures;
+        }
+        std::cout << "loss:    " << backend.summary().toStdString() << '\n';
+
+        // Величина поля под курсором на карте: в точке профиля она должна
+        // совпадать со значением профиля, а до первого среза — быть NaN.
+        {
+            const QVariantMap vp2 = backend.profile(QStringLiteral("vertical"), 0.0);
+            const QVariantList axis = vp2.value(QStringLiteral("axis")).toList();
+            const QVariantList vals = vp2.value(QStringLiteral("values")).toList();
+            const double y = vp2.value(QStringLiteral("fixed")).toDouble();
+            int at = -1;
+            for (int i = 0; i < vals.size(); ++i) {
+                if (vals[i].toDouble() > -1.0e29) {
+                    at = i;
+                    break;
+                }
+            }
+            const double z = axis.value(at).toDouble();
+            const double fromProfile = vals.value(at).toDouble();
+            const double fromMap = backend.valueAt(y, z);
+            if (at < 0 || !std::isfinite(fromMap) || std::abs(fromMap - fromProfile) > 1.0e-9)
+                ++failures;
+            if (backend.valueName() != QStringLiteral("Потери"))
+                ++failures;
+            FieldBackend fresh;
+            if (std::isfinite(fresh.valueAt(0.0, 0.0)))
+                ++failures;
+            std::cout << "hover:   " << backend.valueName().toStdString() << " = " << fromMap
+                      << " дБ в y = " << y << ", z' = " << z << '\n';
+        }
+
+        // Сводка: края подписи — 0.1-й и 99.9-й процентили (одиночная ячейка
+        // в нуле не должна задавать весь минимум), а координаты абсолютных
+        // экстремумов из строки под картой должны воспроизводиться подписью
+        // под курсором. Иначе число из сводки нельзя проверить мышью — именно
+        // так «минимум −85 дБ» выглядел ошибкой: он сидел в одной ячейке у
+        // верхней кромки, мимо всех профилей.
+        {
+            const QVariantMap sd = backend.sliceData();
+            const double dataMin = sd.value(QStringLiteral("dataMin")).toDouble();
+            const double dataMax = sd.value(QStringLiteral("dataMax")).toDouble();
+            const double p001 = sd.value(QStringLiteral("dataP001")).toDouble();
+            const double p999 = sd.value(QStringLiteral("dataP999")).toDouble();
+            const double minAtY = sd.value(QStringLiteral("minAtY")).toDouble();
+            const double minAtZ = sd.value(QStringLiteral("minAtZ")).toDouble();
+            const double maxAtY = sd.value(QStringLiteral("maxAtY")).toDouble();
+            const double maxAtZ = sd.value(QStringLiteral("maxAtZ")).toDouble();
+            const double atMin = backend.valueAt(minAtY, minAtZ);
+            const double atMax = backend.valueAt(maxAtY, maxAtZ);
+            const bool percentileOrder =
+                dataMin <= p001 + 1.0e-9 && p001 <= p999 + 1.0e-9 && p999 <= dataMax + 1.0e-9;
+            const bool ok = std::isfinite(atMin) && std::isfinite(atMax) &&
+                            std::abs(atMin - dataMin) < 1.0e-6 &&
+                            std::abs(atMax - dataMax) < 1.0e-6 && percentileOrder &&
+                            backend.summary().contains(QStringLiteral("0.1/99.9%")) &&
+                            backend.summaryDetail().contains(QStringLiteral("мин")) &&
+                            backend.summaryDetail().contains(QStringLiteral("макс"));
+            if (!ok)
+                ++failures;
+            std::cout << "extremes:" << (ok ? " " : " FAIL ") << "p0.1 = " << p001
+                      << ", p99.9 = " << p999 << " | "
+                      << backend.summaryDetail()
+                             .replace(QStringLiteral("\n"), QStringLiteral(" | "))
+                             .toStdString()
+                      << '\n';
+        }
+
+        // Вертикальная координата Z: абсолютная высота от минимума рельефа.
+        // В этой оси точка z′ = 0 в столбце y стоит на Z = h(y) − h_min,
+        // профиль сдвинут на ту же величину, а ниже поверхности поля нет.
+        {
+            const QVariantMap sd = backend.sliceData();
+            const double datum = sd.value(QStringLiteral("zDatum")).toDouble();
+            const QVariantList terrain = sd.value(QStringLiteral("terrain")).toList();
+            const int ny = sd.value(QStringLiteral("ny")).toInt();
+            const double dy = sd.value(QStringLiteral("dy")).toDouble();
+            const double yMin = sd.value(QStringLiteral("yMin")).toDouble();
+            int j = static_cast<int>(std::lround((0.0 - yMin) / dy));
+            j = std::clamp(j, 0, ny - 1);
+            const double y = yMin + j * dy;
+            const double ground = terrain.value(j).toDouble() - datum;
+            const auto znear = [](double a, double b) {
+                return std::abs(a - b) < 1.0e-9;
+            };
+
+            backend.setZAbsolute(false);
+            if (backend.zAbsolute())
+                ++failures;
+            if (!backend.summaryDetail().contains(QStringLiteral("Z′ =")))
+                ++failures;
+            const double valueZprime = backend.valueAt(y, 0.0);
+
+            backend.setZAbsolute(true);
+            const QVariantMap zd = backend.sliceData();
+            const QVariantMap zvp = backend.profile(QStringLiteral("vertical"), y);
+            const double axis0 = zvp.value(QStringLiteral("axis")).toList().value(0).toDouble();
+            const QVariantMap zhp = backend.profile(QStringLiteral("horizontal"), ground + 1.0);
+
+            // Горизонтальный профиль в Z между строками сетки должен читать
+            // линейную интерполяцию двух соседних строк, а не ближайшую —
+            // иначе на каждом переходе через узел (рельеф вдоль Y поднимает
+            // Z′ на следующую строку) в кривой появлялась ступенька.
+            const double dz = sd.value(QStringLiteral("dz")).toDouble();
+            const QVariantList zvals = zvp.value(QStringLiteral("values")).toList();
+            int mPeak = 0;
+            for (int i = 1; i < zvals.size(); ++i) {
+                if (zvals.at(i).toDouble() > zvals.at(mPeak).toDouble())
+                    mPeak = i;
+            }
+            mPeak = std::clamp(mPeak, 0, zvals.size() > 1 ? static_cast<int>(zvals.size()) - 2 : 0);
+            const double vRow0 = zvals.value(mPeak).toDouble();
+            const double vRow1 = zvals.value(mPeak + 1).toDouble();
+            const double vBetween =
+                backend.profile(QStringLiteral("horizontal"), ground + (mPeak + 0.25) * dz)
+                    .value(QStringLiteral("values"))
+                    .toList()
+                    .value(j)
+                    .toDouble();
+            const bool interpOk = vRow0 > -1.0e29 && vRow1 > -1.0e29 &&
+                                  std::abs(vBetween - (0.75 * vRow0 + 0.25 * vRow1)) < 1.0e-6;
+            if (!interpOk)
+                ++failures;
+
+            // Ниже поверхности: та же точка, но на 2 м глубже земли.
+            const double below = backend.valueAt(y, ground - 2.0);
+            const bool ok =
+                backend.zAbsolute() && zd.value(QStringLiteral("zAbsolute")).toBool() &&
+                znear(zd.value(QStringLiteral("zDatum")).toDouble(), datum) &&
+                znear(backend.valueAt(y, ground), valueZprime) && znear(axis0, ground) &&
+                zvp.value(QStringLiteral("axisLabel"))
+                    .toString()
+                    .startsWith(QStringLiteral("Z,")) &&
+                zhp.value(QStringLiteral("fixedLabel")).toString() == QStringLiteral("Z") &&
+                zhp.value(QStringLiteral("axis")).toList().size() == ny && !std::isfinite(below) &&
+                interpOk && backend.summaryDetail().contains(QStringLiteral("Z ="));
+            if (!ok)
+                ++failures;
+            std::cout << "z-axis: " << (ok ? " " : "FAIL ") << "h_min = " << datum
+                      << " м, земля у y = " << y << ": Z = " << ground << " м, поле по Z "
+                      << backend.valueAt(y, ground) << " дБ, ниже земли "
+                      << (std::isfinite(below) ? "ЕСТЬ ЗНАЧЕНИЕ" : "нет данных")
+                      << ", интерполяция строк " << (interpOk ? "ok" : "FAIL") << '\n';
+            backend.setZAbsolute(false);
+        }
+
+        // Поле: сохранение всех срезов в самодостаточный файл и загрузка
+        // без расчёта. После загрузки карта, список срезов и профили должны
+        // совпадать с исходными, а режим величины — восстановиться.
+        if (!fieldTested) {
+            fieldTested = true;
+            // Заодно проверяем, что настройка вертикальной координаты — часть
+            // файла поля: сохраняем в Z и ждём Z после загрузки.
+            backend.setZAbsolute(true);
+            // Имя без расширения: backend должен дописать .pwefield сам.
+            const QString fieldPath = QDir::temp().filePath(QStringLiteral("pwe_field_test"));
+            const QVariantMap savedField = backend.saveField(fieldPath);
+            const QString fieldFilePath = savedField.value(QStringLiteral("path")).toString();
+
+            FieldBackend restored;
+            const QVariantMap loadedField = restored.loadField(fieldFilePath);
+            const QVariantMap before = backend.profile(QStringLiteral("vertical"), 0.0);
+            const QVariantMap after = restored.profile(QStringLiteral("vertical"), 0.0);
+            const QVariantList beforeValues = before.value(QStringLiteral("values")).toList();
+            const QVariantList afterValues = after.value(QStringLiteral("values")).toList();
+
+            bool sameValues = beforeValues.size() == afterValues.size() && beforeValues.size() > 0;
+            for (int i = 0; sameValues && i < beforeValues.size(); ++i) {
+                const double a = beforeValues[i].toDouble();
+                const double b = afterValues[i].toDouble();
+                if (!(std::abs(a - b) <= 1.0e-6 * std::max(1.0, std::abs(a))))
+                    sameValues = false;
+            }
+
+            const QImage restoredImage =
+                restored.sliceData().value(QStringLiteral("image")).value<QImage>();
+            const QImage originalImage =
+                backend.sliceData().value(QStringLiteral("image")).value<QImage>();
+
+            const bool fieldOk =
+                savedField.value(QStringLiteral("ok")).toBool() &&
+                fieldFilePath == fieldPath + QStringLiteral(".pwefield") &&
+                QFile::exists(fieldFilePath) && loadedField.value(QStringLiteral("ok")).toBool() &&
+                loadedField.value(QStringLiteral("slices")).toInt() == labels.size() &&
+                restored.sliceLabels() == labels &&
+                restored.sliceData().value(QStringLiteral("loss")).toBool() &&
+                restored.sliceData().value(QStringLiteral("modeTitle")).toString() ==
+                    QStringLiteral("Потери, дБ") &&
+                restored.zAbsolute() &&
+                restored.sliceData().value(QStringLiteral("zAbsolute")).toBool() && sameValues &&
+                !restoredImage.isNull() && restoredImage.size() == originalImage.size() &&
+                !restored.runInfo().isEmpty() && restored.errorText().isEmpty();
+            if (!fieldOk) {
+                std::cout << "field:   FAIL save ok="
+                          << savedField.value(QStringLiteral("ok")).toBool() << " err="
+                          << savedField.value(QStringLiteral("error")).toString().toStdString()
+                          << ", load ok=" << loadedField.value(QStringLiteral("ok")).toBool()
+                          << " err="
+                          << loadedField.value(QStringLiteral("error")).toString().toStdString()
+                          << ", labels " << restored.sliceLabels().size() << " вместо "
+                          << labels.size() << ", профиль " << beforeValues.size() << '/'
+                          << afterValues.size() << '\n';
+                ++failures;
+            }
+
+            // Пустое поле сохранять нечего, а чужой файл не должен
+            // приниматься за поле.
+            FieldBackend empty;
+            const QVariantMap emptySave = empty.saveField(fieldPath + QStringLiteral(".empty"));
+            const QString alienPath = fieldPath + QStringLiteral(".alien");
+            QFile alien(alienPath);
+            if (alien.open(QIODevice::WriteOnly)) {
+                alien.write("not a field");
+                alien.close();
+            }
+            const QVariantMap alienLoad = restored.loadField(alienPath);
+            const bool rejects = !emptySave.value(QStringLiteral("ok")).toBool() &&
+                                 !alienLoad.value(QStringLiteral("ok")).toBool() &&
+                                 !alienLoad.value(QStringLiteral("error")).toString().isEmpty();
+            if (!rejects) {
+                std::cout << "field:   FAIL пустое поле или чужой файл приняты\n";
+                ++failures;
+            }
+            std::cout << "field:   "
+                      << (fieldOk && rejects ? "поле сохраняется и загружается без счёта"
+                                             : "ОШИБКА ФАЙЛА ПОЛЯ")
+                      << " (" << savedField.value(QStringLiteral("bytes")).toLongLong()
+                      << " Б, срезов " << loadedField.value(QStringLiteral("slices")).toInt()
+                      << ")\n";
+
+            // Загрузка уважает бюджет ОЗУ: поле, посчитанное на большой
+            // машине, на машине с малым бюджетом не должно молча занимать
+            // память сверх него. Бюджет задаём вручную (1 КБ), чтобы проверка
+            // не зависела от объёма памяти этой машины и была мгновенной.
+            QVariantMap overBudget;
+            {
+                qputenv("PWE_MEMORY_BUDGET_MB", "0.001");
+                FieldBackend tiny;
+                qunsetenv("PWE_MEMORY_BUDGET_MB");
+                overBudget = tiny.loadField(fieldFilePath);
+            }
+            const bool budgetOk = !overBudget.value(QStringLiteral("ok")).toBool() &&
+                                  overBudget.value(QStringLiteral("error"))
+                                      .toString()
+                                      .contains(QStringLiteral("бюджет"));
+            if (!budgetOk) {
+                std::cout << "field:   FAIL поле загружено сверх бюджета памяти: err='"
+                          << overBudget.value(QStringLiteral("error")).toString().toStdString()
+                          << "'\n";
+                ++failures;
+            }
+
+            // Возвращаем привычную ось для дальнейших проверок и перезапуска.
+            backend.setZAbsolute(false);
+            QFile::remove(fieldFilePath);
+            QFile::remove(alienPath);
+        }
+
+        if (!backend.errorText().isEmpty())
+            ++failures;
+
+        if (!defaults && phase == 0) {
+            phase = 1;
+            QVariantMap fileParams = p;
+            fileParams[QStringLiteral("terrainKind")] = QStringLiteral("file");
+            fileParams[QStringLiteral("terrainFile")] = heightFile;
+            fileParams[QStringLiteral("terrainAmplitude")] = 14.0;
+            std::cout << "--- рельеф из файла высот ---\n";
+            backend.start(fileParams);
+            return;
+        }
+
+        if (phase == 1 && !backend.runInfo().contains(QStringLiteral("рельеф из файла")))
+            ++failures;
+
+        app.quit();
+    });
+
+    QTimer::singleShot(defaults ? 180000 : 120000, &app, [&]() {
+        std::cout << "timeout\n";
+        app.exit(2);
+    });
+
+    backend.start(p);
+    app.exec();
+
+    // Предупреждения о PML не должны наследоваться от прошлого расчёта:
+    // после открытия поля или сеанса на карте другой результат и другие
+    // настройки. Проверяем на заведомо слабом слое: иначе поле,
+    // посчитанное с хорошим PML, получало бы совет от прежнего прогона.
+    if (!defaults) {
+        QVariantMap pmlParams;
+        pmlParams[QStringLiteral("ny")] = 64;
+        pmlParams[QStringLiteral("nz")] = 64;
+        pmlParams[QStringLiteral("dy")] = 0.5;
+        pmlParams[QStringLiteral("dz")] = 0.5;
+        pmlParams[QStringLiteral("frequencyMHz")] = 1000.0;
+        pmlParams[QStringLiteral("xMax")] = 20.0;
+        pmlParams[QStringLiteral("dx")] = 1.0;
+        pmlParams[QStringLiteral("antennaHeight")] = 5.0;
+        pmlParams[QStringLiteral("beamWidthYDeg")] = 10.0;
+        pmlParams[QStringLiteral("beamWidthZDeg")] = 10.0;
+        pmlParams[QStringLiteral("terrainKind")] = QStringLiteral("flat");
+        pmlParams[QStringLiteral("pmlStrength")] = 8.0;
+        pmlParams[QStringLiteral("slices")] = QStringLiteral("20");
+        pmlParams[QStringLiteral("mode")] = QStringLiteral("attenuation");
+        pmlParams[QStringLiteral("liveMap")] = 0;
+        pmlParams[QStringLiteral("sorMaxIter")] = 40;
+        pmlParams[QStringLiteral("sorTol")] = 1.0e-4;
+
+        const QString plainField =
+            QDir::temp().filePath(QStringLiteral("pwe_field_pml_warning.pwefield"));
+        FieldBackend plain;
+        QVariantMap plainParams = pmlParams;
+        plainParams[QStringLiteral("pmlWidth")] = 16;
+        const bool plainOk = runBackend(plain, plainParams) && plain.warningText().isEmpty() &&
+                             plain.saveField(plainField).value(QStringLiteral("ok")).toBool();
+
+        FieldBackend polluted;
+        QVariantMap wideParams = pmlParams;
+        // Два узла при силе 1 на грубой сетке дают около −16 дБ: оценка по
+        // Im(1/s) = a/(1+a²), а не по числу узлов, поэтому слой действительно
+        // слабый и предупреждение обязано появиться.
+        wideParams[QStringLiteral("pmlWidth")] = 2;
+        wideParams[QStringLiteral("pmlStrength")] = 1.0;
+        wideParams[QStringLiteral("wideAngle")] = 1;
+        const bool wideWarns = runBackend(polluted, wideParams) &&
+                               polluted.warningText().contains(QStringLiteral("PML слаб"));
+        const QVariantMap loadedPlain = polluted.loadField(plainField);
+        const bool fieldClears =
+            loadedPlain.value(QStringLiteral("ok")).toBool() && polluted.warningText().isEmpty();
+
+        // Так же ведёт себя загрузка сеанса: backend.clearRunHints() должен
+        // снять старую плашку, а повторная сборка среза — не вернуть её.
+        const bool runAgain = runBackend(polluted, wideParams) &&
+                              polluted.warningText().contains(QStringLiteral("PML слаб"));
+        polluted.clearRunHints();
+        const bool hintsCleared = polluted.warningText().isEmpty();
+        polluted.selectSlice(0);
+        const bool hintsStayCleared = polluted.warningText().isEmpty();
+
+        const bool pmlHintsOk =
+            plainOk && wideWarns && fieldClears && runAgain && hintsCleared && hintsStayCleared;
+        if (!pmlHintsOk) {
+            std::cout << "pml:     FAIL старые подсказки: plain=" << plainOk
+                      << ", warning=" << wideWarns << ", field=" << fieldClears
+                      << ", again=" << runAgain << ", cleared=" << hintsCleared
+                      << ", stays=" << hintsStayCleared << '\n';
+            ++failures;
+        } else {
+            std::cout << "pml:     предупреждение не наследуется от прошлого расчёта\n";
+        }
+        // Файл поля нужен только этой проверке: не оставляем его в %TEMP%.
+        QFile::remove(plainField);
+    }
+
+    // Клин задаётся одним смещением по нормали к оси. Проверяем, что
+    // terrainparams::config переводит его в прежние (x₀, y₀) так, что ось
+    // остаётся на расстоянии |offset| от начала трассы при любом угле.
+    {
+        QVariantMap wp;
+        wp[QStringLiteral("terrainKind")] = QStringLiteral("wedge");
+        wp[QStringLiteral("wedgeOffset")] = 6.0;
+        const double angles[] = {0.0, 45.0, 90.0, -30.0};
+        bool ok = true;
+        for (double angle : angles) {
+            wp[QStringLiteral("wedgeAngleDeg")] = angle;
+            const pwe::TerrainConfig wc = terrainparams::config(wp);
+            const double a = angle * 3.14159265358979323846 / 180.0;
+            // Проекция восстановленного центра на нормаль n = (−sin θ, cos θ).
+            const double offset = wc.hillCenterY * std::cos(a) - wc.hillCenterX * std::sin(a);
+            ok = ok && std::abs(offset - 6.0) < 1.0e-9;
+        }
+        if (!ok) {
+            std::cout << "wedge:   FAIL смещение не переведено в центр\n";
+            ++failures;
+        }
+    }
+
+    // «Пирамида» должна доходить до конфигурации рельефа вместе с размерами
+    // основания: это общий путь backend и 3D-вида.
+    {
+        QVariantMap pp;
+        pp[QStringLiteral("terrainKind")] = QStringLiteral("pyramid");
+        pp[QStringLiteral("terrainAmplitude")] = 7.0;
+        pp[QStringLiteral("hillCenterX")] = 40.0;
+        pp[QStringLiteral("hillCenterY")] = -5.0;
+        pp[QStringLiteral("hillWidthX")] = 20.0;
+        pp[QStringLiteral("hillWidth")] = 10.0;
+        // Усечение задаётся в процентах: 50 — площадка вдвое меньше основания.
+        pp[QStringLiteral("pyramidTruncation")] = 50.0;
+        const pwe::TerrainConfig pc = terrainparams::config(pp);
+        const pwe::TerrainSample apex = pwe::sampleTerrain(pc, 40.0, -5.0);
+        const pwe::TerrainSample plateau = pwe::sampleTerrain(pc, 45.0, -5.0);
+        const pwe::TerrainSample face = pwe::sampleTerrain(pc, 55.0, -5.0);
+        const pwe::TerrainSample edge = pwe::sampleTerrain(pc, 60.0, -5.0);
+        if (pc.kind != pwe::TerrainKind::Pyramid ||
+            std::abs(pc.pyramidTopFraction - 0.5) > 1.0e-12 || std::abs(apex.h - 7.0) > 1.0e-12 ||
+            std::abs(plateau.h - 7.0) > 1.0e-12 || std::abs(face.h - 3.5) > 1.0e-12 ||
+            std::abs(face.hx + 7.0 / 10.0) > 1.0e-12 || edge.h != 0.0) {
+            std::cout << "pyramid: FAIL тип, усечение, площадка или грани не дошли до "
+                         "конфигурации\n";
+            ++failures;
+        }
+    }
+
+    // «Синусоида 2D»: периоды и фазы по X и Y должны доходить до
+    // конфигурации рельефа — это общий путь backend и 3D-вида.
+    {
+        QVariantMap sp;
+        sp[QStringLiteral("terrainKind")] = QStringLiteral("sin2d");
+        sp[QStringLiteral("terrainAmplitude")] = 8.0;
+        sp[QStringLiteral("terrainPeriodX")] = 80.0;
+        sp[QStringLiteral("terrainPeriod")] = 60.0;
+        sp[QStringLiteral("sin2dPhaseXDeg")] = 90.0;
+        sp[QStringLiteral("sin2dPhaseYDeg")] = 90.0;
+        const pwe::TerrainConfig sc = terrainparams::config(sp);
+        // φx = φy = 90°: в (0,0) обе синусоиды в максимуме, h = A.
+        const double h00 = pwe::sampleTerrain(sc, 0.0, 0.0).h;
+        // Четверть периода по X: Sx = 0.5, Sy = 1 → h = A/2.
+        const double h20 = pwe::sampleTerrain(sc, 20.0, 0.0).h;
+        QVariantMap sp2 = sp;
+        sp2[QStringLiteral("sin2dPhaseYDeg")] = -90.0;
+        const double hZero = pwe::sampleTerrain(terrainparams::config(sp2), 0.0, 0.0).h;
+        if (sc.kind != pwe::TerrainKind::Sinusoid2D || std::abs(sc.phaseXDeg - 90.0) > 1.0e-12 ||
+            std::abs(sc.phaseYDeg - 90.0) > 1.0e-12 || std::abs(h00 - 8.0) > 1.0e-12 ||
+            std::abs(h20 - 4.0) > 1.0e-12 || std::abs(hZero) > 1.0e-12) {
+            std::cout << "sin2d:   FAIL периоды или фазы не дошли до конфигурации\n";
+            ++failures;
+        }
+    }
+
+    // «Морская поверхность»: высота, длина, направление, разброс и число
+    // компонент должны доходить до конфигурации рельефа. Одна компонента без
+    // разброса — бегущая волна вдоль X с фазой 0.73.
+    {
+        QVariantMap seaP;
+        seaP[QStringLiteral("terrainKind")] = QStringLiteral("sea");
+        seaP[QStringLiteral("terrainAmplitude")] = 4.0;
+        seaP[QStringLiteral("terrainPeriod")] = 20.0;
+        seaP[QStringLiteral("seaDirectionDeg")] = 35.0;
+        seaP[QStringLiteral("seaSpreadDeg")] = 20.0;
+        seaP[QStringLiteral("seaModes")] = 5;
+        const pwe::TerrainConfig sc = terrainparams::config(seaP);
+        QVariantMap regular = seaP;
+        regular[QStringLiteral("seaDirectionDeg")] = 0.0;
+        regular[QStringLiteral("seaSpreadDeg")] = 0.0;
+        regular[QStringLiteral("seaModes")] = 1;
+        const double h00 = pwe::sampleTerrain(terrainparams::config(regular), 0.0, 0.0).h;
+        const double expected = 0.5 * 4.0 * (1.0 + std::sin(0.73));
+        if (sc.kind != pwe::TerrainKind::Sea || std::abs(sc.seaDirectionDeg - 35.0) > 1.0e-12 ||
+            std::abs(sc.seaSpreadDeg - 20.0) > 1.0e-12 || sc.seaModes != 5 ||
+            std::abs(sc.period - 20.0) > 1.0e-12 || std::abs(h00 - expected) > 1.0e-12) {
+            std::cout << "sea:     FAIL параметры волнения не дошли до конфигурации\n";
+            ++failures;
+        }
+    }
+
+    // Файл высот использовался основным прогоном (рельеф из файла): не
+    // оставляем его в %TEMP%.
+    if (!heightFile.isEmpty())
+        QFile::remove(heightFile);
+
+    std::cout << (failures == 0 ? "BACKEND OK\n" : "BACKEND FAIL\n");
+    return failures == 0 ? 0 : 1;
+}

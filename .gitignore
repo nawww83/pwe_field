@@ -1,0 +1,64 @@
+# Сборка
+build/
+build-*/
+out/
+cmake-build-*/
+Makefile*
+*_qmlcache.qrc
+
+# Объектные файлы и библиотеки
+*.o
+*.obj
+*.a
+*.lib
+*.la
+*.lai
+*.lo
+*.slo
+*.so
+*.so.*
+*.dylib
+*.dll
+*.pdb
+
+# Генерируемое Qt
+*.autogen/
+*.user
+*.moc
+moc_*.cpp
+moc_*.h
+qrc_*.cpp
+ui_*.h
+object_script.*
+*_plugin_import.cpp
+.qmlc/
+.qmlcache/
+qmlcache/
+.rcc/
+*.qm
+*.prl
+*.qmlls.ini
+CMakeUserPresets.json
+
+# Qt Creator
+CMakeLists.txt.user*
+*.pro.user
+*.pro.user.*
+*.qbs.user
+*.qbs.user.*
+*.qmlproject.user
+*.qmlproject.user.*
+*creator.user*
+*.autosave
+compile_commands.json
+
+# Локальный счётчик сборок от прежних версий: теперь номер живёт в каталоге
+# сборки (см. CMakeLists.txt), но старый файл продолжает читаться как
+# начальное значение, чтобы нумерация не начиналась заново с единицы.
+build_number.txt
+
+# Редакторы и ОС
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini

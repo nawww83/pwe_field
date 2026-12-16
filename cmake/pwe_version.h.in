@@ -1,0 +1,7 @@
+#pragma once
+
+// Файл создаётся CMake из cmake/pwe_version.h.in. Версия берётся из
+// project(... VERSION ...), номер сборки — из build_number.txt в каталоге
+// сборки (см. CMakeLists.txt).
+#define PWE_VERSION_STRING "@PROJECT_VERSION@"
+#define PWE_BUILD_NUMBER @PWE_BUILD_NUMBER@

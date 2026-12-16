@@ -1,0 +1,5 @@
+// Иконка Windows: встраивается в exe, откуда её берут проводник и ярлыки
+// хаба (HubCore::createShortcut ставит SetIconLocation(exePath, 0)).
+// Абсолютный путь подставляет CMake: windres запускается из каталога сборки,
+// и относительный путь к .ico там не нашёлся бы.
+IDI_ICON1 ICON "@PWE_ICON_FILE@"

@@ -1,0 +1,899 @@
+// Измеритель времени расчёта.
+//
+// Запускает решатель на двух конфигурациях того же луча — «как по умолчанию»
+// и «черновая авто-сетка» — и печатает время и разбивку по этапам (её выводит
+// сам решатель при PWE_PROFILE=1, см. src/core/solver.cpp).
+//
+//   pwe_bench            оба сценария
+//   pwe_bench default    только сценарий по умолчанию
+//   pwe_bench auto       только авто-сетка
+//
+// Число потоков можно задать вторым аргументом: pwe_bench default 1.
+
+#include "solver.hpp"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+namespace {
+
+// Текст пути для сообщений: u8string хранит UTF-8 и на Windows, и на POSIX,
+// поэтому вывод не зависит от локали и кодировки учётной записи.
+std::string pathText(const std::filesystem::path& path)
+{
+    const std::u8string text = path.u8string();
+    return std::string(reinterpret_cast<const char*>(text.data()), text.size());
+}
+
+// Каталог для диагностических PGM: системный временный каталог плюс pwe_bench.
+// Раньше путь был жёстко зашит под одну учётную запись Windows: на Linux и в
+// чужом профиле срезы просто не писались.
+std::filesystem::path pgmDir()
+{
+    std::error_code ec;
+    const std::filesystem::path dir = std::filesystem::temp_directory_path(ec) / "pwe_bench";
+    if (ec)
+        return std::filesystem::path("pwe_bench");
+    std::filesystem::create_directories(dir, ec);
+    return ec ? std::filesystem::path("pwe_bench") : dir;
+}
+
+pwe::SolverConfig baseConfig()
+{
+    pwe::SolverConfig cfg;
+    cfg.grid.ny = 256;
+    cfg.grid.nz = 256;
+    cfg.grid.dy = 0.1;
+    cfg.grid.dz = 0.1;
+
+    cfg.frequencyHz = 1.0e9;
+    cfg.x0 = 0.0;
+    cfg.xMax = 180.0;
+    cfg.dx = 1.0;
+
+    cfg.antenna.height = 10.0;
+    cfg.antenna.elevationDeg = 0.0;
+    cfg.antenna.azimuthDeg = 0.0;
+    cfg.antenna.beamWidthYDeg = 6.0;
+    cfg.antenna.beamWidthZDeg = 4.0;
+    cfg.antenna.cosinePower = 2.0;
+    cfg.antenna.pattern = pwe::AntennaPattern::Gaussian;
+
+    // Гребень вдоль X сбоку от оси луча — сценарий по умолчанию.
+    cfg.terrain.kind = pwe::TerrainKind::GaussianHill;
+    cfg.terrain.amplitude = 5.0;
+    cfg.terrain.hillCenterY = 6.0;
+    cfg.terrain.hillCenterX = 0.0;
+    cfg.terrain.hillWidth = 6.0;
+    cfg.terrain.hillWidthX = 45.0;
+
+    cfg.epsR = 15.0;
+    cfg.sigma = 0.005;
+    cfg.polarization = pwe::Polarization::Horizontal;
+
+    cfg.pmlWidth = 16;
+    cfg.pmlStrength = 8.0;
+    cfg.sorOmega = 1.0;
+    cfg.sorMaxIter = 80;
+    cfg.sorTol = 1.0e-5;
+    cfg.threads = 0;
+
+    cfg.sliceRanges = {40.0, 90.0, 180.0};
+    cfg.mode = pwe::DisplayMode::FieldDb;
+    return cfg;
+}
+
+void runCase(const char* name, const pwe::SolverConfig& cfg)
+{
+    int frames = 0;
+    const pwe::SolverResult res = pwe::PweSolver().run(
+        cfg, nullptr, {}, [&frames](std::shared_ptr<const pwe::FieldSlice>) { ++frames; });
+
+    std::printf("%-8s %s: шагов %d, SOR %.1f итер./шаг, кадров %d, время %.2f с\n", name,
+                res.ok ? "готово" : "ОШИБКА", res.steps, res.avgSorIterations, frames,
+                res.elapsedSec);
+    if (!res.ok)
+        std::printf("         %s\n", res.error.c_str());
+    std::fflush(stdout);
+}
+
+// Угловой диапазон параксиальной модели: куда приходит узкий луч, наклонённый
+// на заданный угол, и насколько его пик отличается от точного свободного поля.
+// Опорное поле — точное (exactReference), иначе F был бы нулевым по
+// определению и ошибка модели не была бы видна.
+struct AngleResult {
+    bool ok = false;
+    double peakDb = 0.0;
+    double peakF = 0.0;
+    double z = 0.0;
+    double sec = 0.0;
+    double sor = 0.0;
+    int steps = 0;
+    std::string error;
+};
+
+AngleResult runAngle(double deg, double beamDeg, double xMax, int nz, double height, bool wide)
+{
+    pwe::SolverConfig cfg = baseConfig();
+    cfg.grid.nz = nz;
+    cfg.antenna.height = height;
+    cfg.antenna.elevationDeg = deg;
+    cfg.antenna.beamWidthYDeg = beamDeg;
+    cfg.antenna.beamWidthZDeg = beamDeg;
+    cfg.terrain.kind = pwe::TerrainKind::Flat;
+    cfg.xMax = xMax;
+    cfg.dx = 1.0;
+    cfg.sliceRanges = {xMax};
+    cfg.exactReference = true;
+    cfg.wideAngle = wide;
+
+    AngleResult out;
+    const pwe::SolverResult r = pwe::PweSolver().run(cfg);
+    out.ok = r.ok;
+    out.error = r.error;
+    out.sec = r.elapsedSec;
+    out.sor = r.avgSorIterations;
+    out.steps = r.steps;
+    if (!r.ok || r.slices.empty())
+        return out;
+
+    const pwe::FieldSlice& s = r.slices.back();
+    size_t best = 0;
+    for (size_t i = 1; i < s.values.size(); ++i)
+        if (s.values[i] > s.values[best])
+            best = i;
+    out.peakDb = s.values[best];
+    out.peakF = (s.refDb[best] > -1.0e29) ? s.values[best] - s.refDb[best] : -1.0e30;
+    out.z = s.zMin + static_cast<int>(best % static_cast<size_t>(s.nz)) * s.dz;
+    return out;
+}
+
+void runAngleStudy()
+{
+    const double xMax = 30.0;
+    // Антенна высоко над землёй, а поле высокое: наклонный луч не должен
+    // задевать землю, иначе пик на срезе — это уже интерференция с отражением,
+    // а не ошибка угла.
+    const double height = 30.0;
+    const int nz = 1024; // 102.4 м по высоте
+    const double beam = 2.0;
+
+    std::printf("%5s %9s %8s %8s %8s %8s\n", "угол", "z точн.", "z паракс.", "z Padé", "F паракс.",
+                "F Padé");
+    for (double deg : {0.0, 5.0, 10.0, 15.0, 20.0, 30.0, 40.0, 45.0}) {
+        const AngleResult par = runAngle(deg, beam, xMax, nz, height, false);
+        const AngleResult wid = runAngle(deg, beam, xMax, nz, height, true);
+        const double exactZ = height + xMax * std::tan(deg * pwe::kPi / 180.0);
+        const double paraxialZ = height + xMax * std::sin(deg * pwe::kPi / 180.0);
+        std::printf("%4.0f° %9.2f %8.2f %8.2f %8.2f %8.2f\n", deg, exactZ, par.ok ? par.z : -1.0,
+                    wid.ok ? wid.z : -1.0, par.ok ? par.peakF : -999.0,
+                    wid.ok ? wid.peakF : -999.0);
+        if (!par.ok)
+            std::printf("       параксиальная: %s\n", par.error.c_str());
+        if (!wid.ok)
+            std::printf("       Padé: %s\n", wid.error.c_str());
+        std::printf("       ожидание параксиальной модели z = %.2f м; время %.1f / %.1f с\n",
+                    paraxialZ, par.sec, wid.sec);
+    }
+    std::fflush(stdout);
+}
+
+// Диагностика артефактов широкоугольной коррекции: тот же срез, что виден в
+// интерфейсе (x = 40 м, авто-сетка), с коррекцией и без. Пишем PGM, чтобы
+// можно было посмотреть глазами.
+void dumpSlicePgm(const pwe::FieldSlice& s, const std::filesystem::path& path)
+{
+    std::ofstream f(path, std::ios::binary);
+    if (!f) {
+        std::printf("  не удалось записать %s\n", pathText(path).c_str());
+        return;
+    }
+    f << "P5\n" << s.nz << ' ' << s.ny << "\n255\n";
+    const double lo = -120.0, hi = -10.0;
+    for (int j = 0; j < s.ny; ++j) {
+        for (int m = 0; m < s.nz; ++m) {
+            const double v = s.values[static_cast<size_t>(j) * s.nz + m];
+            const double t = std::clamp((v - lo) / (hi - lo), 0.0, 1.0);
+            const unsigned char b = static_cast<unsigned char>(std::lround(t * 255.0));
+            f.put(static_cast<char>(b));
+        }
+    }
+    f.close();
+    if (!f) {
+        std::printf("  не удалось записать %s\n", pathText(path).c_str());
+        return;
+    }
+    std::printf("  записан %s\n", pathText(path).c_str());
+}
+
+void runSpikeStudy()
+{
+    pwe::SolverConfig base = baseConfig();
+    base.grid.ny = 512;
+    base.grid.nz = 512;
+    base.grid.dy = 0.095;
+    base.grid.dz = 0.066;
+    base.xMax = 40.0;
+    base.dx = 0.15;
+    base.sliceRanges = {40.0};
+    const std::filesystem::path dir = pgmDir();
+
+    for (int wide = 0; wide <= 1; ++wide) {
+        pwe::SolverConfig cfg = base;
+        cfg.wideAngle = (wide != 0);
+        const pwe::SolverResult r = pwe::PweSolver().run(cfg);
+        std::printf("%s: %s, шагов %d, SOR %.1f, %.1f с\n", wide ? "wide" : "paraxial",
+                    r.ok ? "готово" : "ОШИБКА", r.steps, r.avgSorIterations, r.elapsedSec);
+        if (!r.ok) {
+            std::printf("  %s\n", r.error.c_str());
+            continue;
+        }
+        dumpSlicePgm(r.slices.back(), dir / (wide ? "spike_wide.pgm" : "spike_par.pgm"));
+
+        // Насколько сильны остатки выше луча и у верхней границы (там, где
+        // артефакт был заметнее всего).
+        const pwe::FieldSlice& s = r.slices.back();
+        double topMax = -1.0e300, edgeMax = -1.0e300;
+        int topY = 0, topZ = 0;
+        for (int j = 0; j < s.ny; ++j) {
+            for (int m = 0; m < s.nz; ++m) {
+                const double v = s.values[static_cast<size_t>(j) * s.nz + m];
+                const double z = s.zMin + m * s.dz;
+                if (z > 26.0 && v > topMax) {
+                    topMax = v;
+                    topY = j;
+                    topZ = m;
+                }
+                if (z > s.zMax - 3.0)
+                    edgeMax = std::max(edgeMax, v);
+            }
+        }
+        std::printf("  выше 26 м: макс %.1f дБ (y=%.1f, z=%.1f); у верхней границы %.1f дБ\n",
+                    topMax, s.yMin + topY * s.dy, s.zMin + topZ * s.dz, edgeMax);
+    }
+    std::fflush(stdout);
+}
+
+// Насколько точно модель ведёт луч вдоль наклонной плоскости. Луч пускается
+// параллельно склону на высоте 15 м: в выпрямленных координатах он должен
+// идти на постоянном z' = 15 м и не касаться земли. Тогда ошибка видна
+// напрямую — по уходу высоты, по ширине и по уровню, без отражения и без
+// влияния широкоугольной коррекции (поперечный спектр луча в этой системе
+// почти нулевой). Сравниваются обычная схема (upwind по члену hx·u_z) и
+// спектральный сдвиг (spectralSlope).
+struct SlopeResult {
+    bool ok = false;
+    double z = 0.0;
+    double db = 0.0;
+    double width = 0.0;
+    double F = 0.0;
+    double refZ = 0.0;
+    double refDb = 0.0;
+    double terrainH = 0.0;
+    double sec = 0.0;
+    int steps = 0;
+    std::string error;
+};
+
+SlopeResult runParallelSlope(double betaDeg, bool spectral, bool wide = true)
+{
+    pwe::SolverConfig cfg = baseConfig();
+    cfg.grid.ny = 128;
+    cfg.grid.dy = 0.3;
+    cfg.grid.nz = 512;
+    cfg.grid.dz = 0.1;
+    cfg.xMax = 45.0;
+    cfg.dx = 0.5;
+    cfg.antenna.height = 15.0;
+    cfg.antenna.elevationDeg = betaDeg;
+    cfg.antenna.beamWidthYDeg = 4.0;
+    cfg.antenna.beamWidthZDeg = 2.0;
+    cfg.terrain.kind = pwe::TerrainKind::Plane;
+    cfg.terrain.amplitude = 0.0;
+    cfg.terrain.slopeX = std::tan(betaDeg * pwe::kPi / 180.0);
+    cfg.terrain.slopeY = 0.0;
+    cfg.sliceRanges = {45.0};
+    cfg.exactReference = true;
+    // Без широкоугольной коррекции параксиальная модель сама по себе уводит
+    // луч наклонной трассы вниз на O(β³) (при 30° это ~9 м на 120 м), и это
+    // не имеет отношения к члену наклона. Поэтому сравниваем обе схемы с
+    // включённой коррекцией — тогда остаётся только ошибка самого наклона.
+    cfg.wideAngle = wide;
+    cfg.spectralSlope = spectral;
+
+    SlopeResult out;
+    const pwe::SolverResult r = pwe::PweSolver().run(cfg);
+    out.ok = r.ok;
+    out.error = r.error;
+    out.sec = r.elapsedSec;
+    out.steps = r.steps;
+    if (!r.ok || r.slices.empty())
+        return out;
+
+    const pwe::FieldSlice& s = r.slices.back();
+    int pj = 0, pm = 0;
+    double peak = -1.0e300;
+    for (int j = 0; j < s.ny; ++j) {
+        for (int m = 0; m < s.nz; ++m) {
+            const double v = s.values[static_cast<size_t>(j) * s.nz + m];
+            if (v > peak) {
+                peak = v;
+                pj = j;
+                pm = m;
+            }
+        }
+    }
+    out.z = s.zMin + pm * s.dz;
+    out.db = peak;
+    const double ref = s.refDb[static_cast<size_t>(pj) * s.nz + pm];
+    out.F = (ref > -1.0e29) ? peak - ref : -1.0e30;
+
+    // Ширина по уровню −3 дБ вдоль Z в строке пика.
+    int lo = pm, hi = pm;
+    while (lo > 0 && s.values[static_cast<size_t>(pj) * s.nz + lo - 1] > peak - 3.0)
+        --lo;
+    while (hi + 1 < s.nz && s.values[static_cast<size_t>(pj) * s.nz + hi + 1] > peak - 3.0)
+        ++hi;
+    out.width = (hi - lo + 1) * s.dz;
+
+    // Где максимум опорного поля в той же строке — для диагностики F.
+    int rm = 0;
+    double rbest = -1.0e300;
+    for (int m = 0; m < s.nz; ++m) {
+        const double v = s.refDb[static_cast<size_t>(pj) * s.nz + m];
+        if (v > rbest) {
+            rbest = v;
+            rm = m;
+        }
+    }
+    out.refZ = s.zMin + rm * s.dz;
+    out.refDb = rbest;
+    out.terrainH = s.terrain[static_cast<size_t>(pj)];
+    return out;
+}
+
+void runSlopeStudy()
+{
+    std::printf("%5s | %8s %8s %8s %9s %8s\n", "угол", "z', м", "ширина", "уровень", "F, дБ",
+                "время");
+    for (double beta : {0.0, 10.0, 20.0, 30.0}) {
+        const SlopeResult up = runParallelSlope(beta, false);
+        const SlopeResult sp = runParallelSlope(beta, true);
+        const SlopeResult px = runParallelSlope(beta, true, false);
+        std::printf("%4.0f° | %8.2f %8.2f %8.1f %9.2f %6.1f с  (upwind)\n", beta, up.z, up.width,
+                    up.db, up.F, up.sec);
+        std::printf("      | %8.2f %8.2f %8.1f %9.2f %6.1f с  (спектр; h=%.1f, опорн. пик z=%.1f → "
+                    "z абс. %.1f)\n",
+                    sp.z, sp.width, sp.db, sp.F, sp.sec, sp.terrainH, sp.refZ,
+                    sp.terrainH + sp.refZ);
+        std::printf("      | %8.2f %8.2f %8.1f %9.2f %6.1f с  (спектр без широкоуг.)\n", px.z,
+                    px.width, px.db, px.F, px.sec);
+        if (!up.ok)
+            std::printf("      upwind: %s\n", up.error.c_str());
+        if (!sp.ok)
+            std::printf("      спектр: %s\n", sp.error.c_str());
+    }
+    std::fflush(stdout);
+}
+
+// Отражение от наклонной плоскости: горизонтальный луч падает на склон под
+// углом β и должен уйти под углом 2β к горизонту. В выпрямленных координатах
+// это z' = h_a + (x − x_пад)(tan 2β − tan β). Проверяем положение и уровень
+// отражённого лепестка при обычной схеме и при спектральном наклоне.
+struct ReflectResult {
+    bool ok = false;
+    double z = 0.0;
+    double db = 0.0;
+    double width = 0.0;
+    double sec = 0.0;
+    std::string error;
+};
+
+ReflectResult runReflect(double betaDeg, bool spectral, double xMax, bool wide = true)
+{
+    pwe::SolverConfig cfg = baseConfig();
+    cfg.grid.ny = 64;
+    cfg.grid.dy = 0.3;
+    cfg.grid.nz = 512;
+    cfg.grid.dz = 0.1;
+    cfg.xMax = xMax;
+    cfg.dx = 0.5;
+    cfg.antenna.height = 15.0;
+    cfg.antenna.elevationDeg = 0.0;
+    cfg.antenna.beamWidthYDeg = 4.0;
+    cfg.antenna.beamWidthZDeg = 2.0;
+    cfg.terrain.kind = pwe::TerrainKind::Plane;
+    cfg.terrain.amplitude = 0.0;
+    cfg.terrain.slopeX = std::tan(betaDeg * pwe::kPi / 180.0);
+    cfg.terrain.slopeY = 0.0;
+    cfg.sliceRanges = {xMax};
+    cfg.wideAngle = wide;
+    cfg.spectralSlope = spectral;
+
+    ReflectResult out;
+    const pwe::SolverResult r = pwe::PweSolver().run(cfg);
+    out.ok = r.ok;
+    out.error = r.error;
+    out.sec = r.elapsedSec;
+    if (!r.ok || r.slices.empty())
+        return out;
+
+    const pwe::FieldSlice& s = r.slices.back();
+    int pj = 0, pm = 0;
+    double peak = -1.0e300;
+    for (int j = 0; j < s.ny; ++j) {
+        for (int m = 0; m < s.nz; ++m) {
+            const double v = s.values[static_cast<size_t>(j) * s.nz + m];
+            if (v > peak) {
+                peak = v;
+                pj = j;
+                pm = m;
+            }
+        }
+    }
+    out.z = s.zMin + pm * s.dz;
+    out.db = peak;
+    int lo = pm, hi = pm;
+    while (lo > 0 && s.values[static_cast<size_t>(pj) * s.nz + lo - 1] > peak - 3.0)
+        --lo;
+    while (hi + 1 < s.nz && s.values[static_cast<size_t>(pj) * s.nz + hi + 1] > peak - 3.0)
+        ++hi;
+    out.width = (hi - lo + 1) * s.dz;
+    return out;
+}
+
+void runReflectStudy()
+{
+    const double xMax = 100.0;
+    for (double beta : {15.0, 20.0}) {
+        const double h = std::tan(beta * pwe::kPi / 180.0);
+        const double h2 = std::tan(2.0 * beta * pwe::kPi / 180.0);
+        const double xHit = 15.0 / h;
+        // Точка отражения лежит на поверхности (z' = 0), поэтому подъём
+        // считается от неё, а не от высоты антенны.
+        const double expected = (xMax - xHit) * (h2 - h);
+        const ReflectResult up = runReflect(beta, false, xMax);
+        const ReflectResult sp = runReflect(beta, true, xMax);
+        const ReflectResult px = runReflect(beta, true, xMax, false);
+        std::printf("%4.0f°: ожидается z' = %5.1f м (отражение %4.0f°)\n", beta, expected,
+                    2.0 * beta);
+        std::printf("      upwind: z' = %5.1f, %6.1f дБ, ширина %4.1f, %5.1f с\n", up.z, up.db,
+                    up.width, up.sec);
+        std::printf("      спектр: z' = %5.1f, %6.1f дБ, ширина %4.1f, %5.1f с\n", sp.z, sp.db,
+                    sp.width, sp.sec);
+        std::printf("      спектр без широкоуг.: z' = %5.1f, %6.1f дБ\n", px.z, px.db);
+        if (!up.ok)
+            std::printf("      upwind: %s\n", up.error.c_str());
+        if (!sp.ok)
+            std::printf("      спектр: %s\n", sp.error.c_str());
+    }
+    std::fflush(stdout);
+}
+
+// Диагностика сценария с повёрнутым клином (example_1.pwe.json): что даёт
+// верхняя часть карты при разных учетаx наклона и широкоугольной коррекции.
+// Срезы пишутся в PGM, чтобы на них можно было посмотреть глазами, и
+// печатается максимум выше 20 м — там видны паразитные отражения.
+void runWedgeStudy(const std::string& only = std::string(), double xMax = 120.0)
+{
+    pwe::SolverConfig base = baseConfig();
+    base.grid.ny = 512;
+    base.grid.nz = 512;
+    base.grid.dy = 0.0945;
+    base.grid.dz = 0.0691;
+    base.xMax = xMax;
+    base.dx = 0.15;
+    base.earthRadiusFactor = 4.0 / 3.0;
+    base.refractivityM0 = 315.0;
+    base.terrain.kind = pwe::TerrainKind::Wedge;
+    base.terrain.amplitude = 7.5;
+    base.terrain.hillCenterX = 90.0;
+    base.terrain.hillCenterY = 6.0;
+    base.terrain.wedgeBaseHalf = 20.0;
+    base.terrain.wedgeTopHalf = 0.0;
+    base.terrain.wedgeAngleDeg = 45.0;
+    base.sliceRanges = {xMax};
+    const std::filesystem::path dir = pgmDir();
+
+    struct Variant {
+        const char* name;
+        bool wide;
+        bool slope;
+        bool flat;
+        int pml;
+        double strength;
+        std::filesystem::path file;
+    };
+    const Variant variants[] = {
+        {"paraxial", false, false, false, 16, 8.0, dir / "wedge_par.pgm"},
+        {"wide", true, false, false, 16, 8.0, dir / "wedge_wide.pgm"},
+        {"wide+slope", true, true, false, 16, 8.0, dir / "wedge_wide_slope.pgm"},
+        {"slope-only", false, true, false, 16, 8.0, dir / "wedge_slope.pgm"},
+        {"flat+wide", true, false, true, 16, 8.0, dir / "wedge_flat_wide.pgm"},
+        {"wide pml32", true, false, false, 32, 8.0, dir / "wedge_wide_pml32.pgm"},
+        {"wide str16", true, false, false, 16, 16.0, dir / "wedge_wide_str16.pgm"},
+    };
+
+    for (const Variant& v : variants) {
+        if (!only.empty() && only != v.name)
+            continue;
+        pwe::SolverConfig cfg = base;
+        cfg.wideAngle = v.wide;
+        cfg.spectralSlope = v.slope;
+        cfg.pmlWidth = v.pml;
+        cfg.pmlStrength = v.strength;
+        if (v.flat) {
+            cfg.terrain.kind = pwe::TerrainKind::Flat;
+            cfg.terrain.amplitude = 0.0;
+            cfg.terrain.slopeX = 0.0;
+            cfg.terrain.slopeY = 0.0;
+        }
+        cfg.exactReference = v.wide;
+
+        const pwe::SolverResult r = pwe::PweSolver().run(cfg);
+        if (!r.ok || r.slices.empty()) {
+            std::printf("%-12s ОШИБКА: %s\n", v.name, r.error.c_str());
+            continue;
+        }
+        const pwe::FieldSlice& s = r.slices.back();
+        double top20 = -1.0e300, top25 = -1.0e300, maxAll = -1.0e300;
+        int top20z = 0, top25z = 0, maxZ = 0, maxY = 0;
+        for (int j = 0; j < s.ny; ++j) {
+            for (int m = 0; m < s.nz; ++m) {
+                const double val = s.values[static_cast<size_t>(j) * s.nz + m];
+                const double z = s.zMin + m * s.dz;
+                if (val > maxAll) {
+                    maxAll = val;
+                    maxZ = m;
+                    maxY = j;
+                }
+                if (z > 20.0 && val > top20) {
+                    top20 = val;
+                    top20z = m;
+                }
+                if (z > 25.0 && val > top25) {
+                    top25 = val;
+                    top25z = m;
+                }
+            }
+        }
+        std::printf("%-12s max %.1f дБ (y=%.1f, z=%.1f); выше 20 м: %.1f (z=%.1f); "
+                    "выше 25 м: %.1f (z=%.1f); %.1f с\n",
+                    v.name, maxAll, s.yMin + maxY * s.dy, s.zMin + maxZ * s.dz, top20,
+                    s.zMin + top20z * s.dz, top25, s.zMin + top25z * s.dz, r.elapsedSec);
+        dumpSlicePgm(s, v.file);
+        std::fflush(stdout);
+    }
+}
+// Влияние приземлённого затухания в боковых полосах PML на сценарии с
+// клином: тот же расчёт с выключенным и включённым флагом cornerPml.
+void runCornerStudy(double xMax = 90.0)
+{
+    pwe::SolverConfig base = baseConfig();
+    base.grid.ny = 512;
+    base.grid.nz = 512;
+    base.grid.dy = 0.0945;
+    base.grid.dz = 0.0691;
+    base.xMax = xMax;
+    base.dx = 0.15;
+    base.earthRadiusFactor = 4.0 / 3.0;
+    base.refractivityM0 = 315.0;
+    base.terrain.kind = pwe::TerrainKind::Wedge;
+    base.terrain.amplitude = 7.5;
+    base.terrain.hillCenterX = 90.0;
+    base.terrain.hillCenterY = 6.0;
+    base.terrain.wedgeBaseHalf = 20.0;
+    base.terrain.wedgeTopHalf = 0.0;
+    base.terrain.wedgeAngleDeg = 45.0;
+    base.sliceRanges = {xMax};
+    const std::filesystem::path dir = pgmDir();
+
+    for (int pass = 0; pass < 2; ++pass) {
+        pwe::SolverConfig cfg = base;
+        cfg.wideAngle = true;
+        cfg.exactReference = true;
+        cfg.cornerPml = (pass == 1);
+        cfg.cropMargin = 0; // срез вместе с полосами PML
+
+        const pwe::SolverResult r = pwe::PweSolver().run(cfg);
+        const char* name = (pass == 0) ? "без corner" : "corner";
+        if (!r.ok || r.slices.empty()) {
+            std::printf("%-12s ОШИБКА: %s\n", name, r.error.c_str());
+            continue;
+        }
+        const pwe::FieldSlice& s = r.slices.back();
+        double top20 = -1.0e300, top25 = -1.0e300, maxAll = -1.0e300;
+        double band[3] = {0.0, 0.0, 0.0};
+        int bandN[3] = {0, 0, 0};
+        double work = 0.0;
+        int workN = 0;
+        for (int j = 0; j < s.ny; ++j) {
+            int b = -1;
+            if (j < 16)
+                b = (j < 5) ? 0 : (j < 11 ? 1 : 2);
+            else if (j >= s.ny - 16)
+                b = (j >= s.ny - 5) ? 0 : (j >= s.ny - 11 ? 1 : 2);
+            for (int m = 0; m < s.nz; ++m) {
+                const double val = s.values[static_cast<size_t>(j) * s.nz + m];
+                const double lin = std::pow(10.0, val / 10.0);
+                if (b >= 0) {
+                    band[b] += lin;
+                    ++bandN[b];
+                    continue;
+                }
+                work += lin;
+                ++workN;
+                const double z = s.zMin + m * s.dz;
+                if (val > maxAll)
+                    maxAll = val;
+                if (z > 20.0 && val > top20)
+                    top20 = val;
+                if (z > 25.0 && val > top25)
+                    top25 = val;
+            }
+        }
+        const auto powerDb = [](double sum, int n) {
+            return 10.0 * std::log10(sum / std::max(1, n));
+        };
+        std::printf("%-12s max %.1f; выше 20 м: %.1f; выше 25 м: %.1f; "
+                    "рабочая %.2f; полосы 0..5 %.1f, 5..11 %.1f, 11..16 %.1f; "
+                    "SOR %.1f; %.1f с\n",
+                    name, maxAll, top20, top25, powerDb(work, workN), powerDb(band[0], bandN[0]),
+                    powerDb(band[1], bandN[1]), powerDb(band[2], bandN[2]), r.avgSorIterations,
+                    r.elapsedSec);
+        dumpSlicePgm(s, pass == 0 ? dir / "wedge_nocorner.pgm" : dir / "wedge_corner.pgm");
+        std::fflush(stdout);
+    }
+}
+// Насколько широкоугольная коррекция меняет результат на обычном сценарии:
+// поле (values) и множитель F, при одинаковом (точном) опорном поле.
+void runWideCompare(const pwe::SolverConfig& base)
+{
+    pwe::SolverConfig par = base;
+    par.exactReference = true;
+    par.wideAngle = false;
+    pwe::SolverConfig wid = base;
+    wid.exactReference = true;
+    wid.wideAngle = true;
+
+    const pwe::SolverResult a = pwe::PweSolver().run(par);
+    const pwe::SolverResult b = pwe::PweSolver().run(wid);
+
+    std::printf("параксиальная: %s, %.2f с, SOR %.1f\n", a.ok ? "готово" : "ОШИБКА", a.elapsedSec,
+                a.avgSorIterations);
+    std::printf("широкоугольная: %s, %.2f с, SOR %.1f\n", b.ok ? "готово" : "ОШИБКА", b.elapsedSec,
+                b.avgSorIterations);
+    if (!a.ok || !b.ok || a.slices.size() != b.slices.size()) {
+        std::printf("сравнить не удалось\n");
+        return;
+    }
+
+    double worstField = 0.0;
+    double worstLit = 0.0;
+    double worstPeak = 0.0;
+    double worstF = 0.0;
+    for (size_t s = 0; s < a.slices.size(); ++s) {
+        const pwe::FieldSlice& x = a.slices[s];
+        const pwe::FieldSlice& y = b.slices[s];
+        if (x.values.size() != y.values.size())
+            continue;
+        double sliceMax = -1.0e300;
+        size_t peak = 0;
+        for (size_t i = 0; i < x.values.size(); ++i) {
+            if (x.values[i] > sliceMax) {
+                sliceMax = x.values[i];
+                peak = i;
+            }
+        }
+        worstPeak = std::max(worstPeak, std::abs(x.values[peak] - y.values[peak]));
+        for (size_t i = 0; i < x.values.size(); ++i) {
+            const double d = std::abs(x.values[i] - y.values[i]);
+            worstField = std::max(worstField, d);
+            // Вне луча и в нулях ДН разница может быть сколь угодно большой:
+            // там одно и то же поле просто попадает в разные численные нули.
+            if (x.values[i] >= sliceMax - 20.0 && y.values[i] >= sliceMax - 20.0)
+                worstLit = std::max(worstLit, d);
+            const double fx = (x.refDb[i] > -1.0e29) ? x.values[i] - x.refDb[i] : -120.0;
+            const double fy = (y.refDb[i] > -1.0e29) ? y.values[i] - y.refDb[i] : -120.0;
+            worstF = std::max(worstF, std::abs(fx - fy));
+        }
+    }
+    std::printf("Δ в пике %.3f дБ, в пределах 20 дБ от максимума %.3f дБ, "
+                "по всему срезу %.3f дБ, по F %.3f дБ\n",
+                worstPeak, worstLit, worstField, worstF);
+    std::fflush(stdout);
+}
+
+// Насколько результат зависит от точности итераций SOR: если ошибка итераций
+// копится вдоль марша, разница между допусками 1e-5 и 1e-9 будет заметной.
+void runTolStudy(const pwe::SolverConfig& base)
+{
+    const double tols[] = {1.0e-5, 1.0e-7, 1.0e-9};
+    std::vector<pwe::SolverResult> res;
+    for (double tol : tols) {
+        pwe::SolverConfig cfg = base;
+        cfg.sorTol = tol;
+        res.push_back(pwe::PweSolver().run(cfg));
+        const pwe::SolverResult& r = res.back();
+        std::printf("tol %.0e: %s, шагов %d, SOR %.1f итер./шаг, время %.2f с\n", tol,
+                    r.ok ? "готово" : "ОШИБКА", r.steps, r.avgSorIterations, r.elapsedSec);
+        std::fflush(stdout);
+    }
+
+    // Эталон — самый строгий допуск.
+    const pwe::SolverResult& ref = res.back();
+    for (size_t k = 0; k + 1 < res.size(); ++k) {
+        const pwe::SolverResult& r = res[k];
+        if (!r.ok || !ref.ok || r.slices.size() != ref.slices.size()) {
+            std::printf("tol %.0e: сравнить не удалось\n", tols[k]);
+            continue;
+        }
+        for (size_t s = 0; s < r.slices.size(); ++s) {
+            const auto& a = r.slices[s];
+            const auto& b = ref.slices[s];
+            if (a.values.size() != b.values.size())
+                continue;
+
+            double sliceMax = -1.0e300;
+            for (double v : b.values)
+                sliceMax = std::max(sliceMax, v);
+
+            double worst = 0.0, worstLit = 0.0;
+            size_t worstIdx = 0, worstLitIdx = 0;
+            for (size_t i = 0; i < a.values.size(); ++i) {
+                const double d = std::abs(a.values[i] - b.values[i]);
+                if (d > worst) {
+                    worst = d;
+                    worstIdx = i;
+                }
+                // «Освещённая» часть — в пределах 60 дБ от максимума среза:
+                // там разница действительно видна на карте.
+                if (b.values[i] >= sliceMax - 60.0 && d > worstLit) {
+                    worstLit = d;
+                    worstLitIdx = i;
+                }
+            }
+
+            const int j = static_cast<int>(worstIdx / static_cast<size_t>(b.nz));
+            const int m = static_cast<int>(worstIdx % static_cast<size_t>(b.nz));
+            const double y = b.yMin + j * b.dy;
+            const double z = b.zMin + m * b.dz;
+            const int jl = static_cast<int>(worstLitIdx / static_cast<size_t>(b.nz));
+            const int ml = static_cast<int>(worstLitIdx % static_cast<size_t>(b.nz));
+            const double yl = b.yMin + jl * b.dy;
+            const double zl = b.zMin + ml * b.dz;
+
+            std::printf("  x = %5.1f м, tol %.0e: макс %.3f дБ в (y=%+.1f, z=%.1f), "
+                        "поле там %.1f дБ (макс среза %.1f); в освещённой части %.3f дБ "
+                        "в (y=%+.1f, z=%.1f)\n",
+                        b.x, tols[k], worst, y, z, b.values[worstIdx], sliceMax, worstLit, yl, zl);
+        }
+    }
+    std::fflush(stdout);
+}
+
+} // namespace
+
+int main(int argc, char** argv)
+{
+    const std::string which = (argc > 1) ? argv[1] : "both";
+    const int threads = (argc > 2) ? std::atoi(argv[2]) : 0;
+
+    if (which == "tol") {
+        pwe::SolverConfig cfg = baseConfig();
+        cfg.threads = threads;
+        runTolStudy(cfg);
+        return 0;
+    }
+
+    if (which == "angle") {
+        runAngleStudy();
+        return 0;
+    }
+
+    if (which == "wide") {
+        pwe::SolverConfig cfg = baseConfig();
+        cfg.threads = threads;
+        runWideCompare(cfg);
+        return 0;
+    }
+
+    if (which == "spike") {
+        runSpikeStudy();
+        return 0;
+    }
+
+    if (which == "wedge") {
+        runWedgeStudy();
+        return 0;
+    }
+
+    if (which == "wedgewide") {
+        runWedgeStudy("wide", 90.0);
+        return 0;
+    }
+
+    if (which == "wedgewide180") {
+        runWedgeStudy("wide", 180.0);
+        return 0;
+    }
+
+    if (which == "wedgepar") {
+        runWedgeStudy("paraxial", 90.0);
+        return 0;
+    }
+
+    if (which == "wedgeflat") {
+        runWedgeStudy("flat+wide", 90.0);
+        return 0;
+    }
+
+    if (which == "wedgepml") {
+        runWedgeStudy("wide pml32", 90.0);
+        return 0;
+    }
+
+    if (which == "wedgestr") {
+        runWedgeStudy("wide str16", 90.0);
+        return 0;
+    }
+
+    if (which == "wedgecorner") {
+        runCornerStudy(90.0);
+        return 0;
+    }
+
+    if (which == "wedgeslope") {
+        runWedgeStudy("wide+slope", 90.0);
+        return 0;
+    }
+
+    if (which == "wedgeslopeonly") {
+        runWedgeStudy("slope-only", 90.0);
+        return 0;
+    }
+
+    if (which == "slope") {
+        runSlopeStudy();
+        return 0;
+    }
+
+    if (which == "reflect") {
+        runReflectStudy();
+        return 0;
+    }
+
+    if (which == "slopetime") {
+        pwe::SolverConfig cfg = baseConfig();
+        cfg.threads = threads;
+        cfg.spectralSlope = true;
+        runCase("slope-on", cfg);
+        return 0;
+    }
+
+    if (which != "auto") {
+        pwe::SolverConfig cfg = baseConfig();
+        cfg.threads = threads;
+        runCase("default", cfg);
+    }
+
+    if (which != "default") {
+        // Черновая авто-сетка для того же луча: ячейки мельче, шаг по X
+        // 0.15 м, поэтому шагов в восемь раз больше.
+        pwe::SolverConfig cfg = baseConfig();
+        cfg.grid.ny = 512;
+        cfg.grid.nz = 512;
+        cfg.grid.dy = 0.095;
+        cfg.grid.dz = 0.066;
+        cfg.dx = 0.15;
+        cfg.threads = threads;
+        runCase("auto", cfg);
+    }
+    return 0;
+}

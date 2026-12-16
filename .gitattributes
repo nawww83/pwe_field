@@ -1,0 +1,5 @@
+* text=auto
+*.pgm binary
+*.png binary
+*.dll binary
+*.exe binary

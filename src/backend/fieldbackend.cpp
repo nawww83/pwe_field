@@ -1,0 +1,3393 @@
+#include "fieldbackend.h"
+
+#include "colormap.hpp"
+#include "logging.hpp"
+#include "numfmt.h"
+#include "terrainfile.h"
+#include "terrainparams.h"
+
+#include <QDataStream>
+#include <QFile>
+#include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QJsonParseError>
+#include <QMetaObject>
+#include <QSaveFile>
+#include <QtConcurrent>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <limits>
+#include <sstream>
+#include <utility>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
+
+namespace {
+
+// Оценка пиковой памяти решателя на одну ячейку: u и un (по 16 Б),
+// источник с его спектром, kPerp2, sigma, рабочие строки SOR и ссылка на
+// срез. Опорное поле считается на сетке вдвое больше по каждой оси, поэтому
+// добавляет ещё ~112 Б: спектр 4·16 Б и рабочая копия на срез. По замерам
+// выходит ~240 Б; берём с запасом ~256 Б, чтобы не упереться в предел на
+// машине с малым объёмом свободной памяти.
+constexpr double kBytesPerCell = 256.0;
+// Срез хранит по копии поля: values (double) и refDb (float) — около 12 Б на
+// ячейку. Эти байты не входят в kBytesPerCell, поэтому бюджет сетки и бюджет
+// срезов считаются отдельно.
+constexpr double kBytesPerSliceCell = 12.0;
+// Предел числа срезов: защищает от патологических строк в поле ввода и от
+// того, чтобы копии полей вытеснили память, отведённую под саму сетку.
+constexpr int kMaxSlices = 32;
+constexpr int kHardMaxNy = 2048;
+constexpr int kHardMaxNz = 1024;
+
+// Версия формата файла сеанса. Растёт, только если меняется смысл полей;
+// незнакомые ключи при чтении просто игнорируются, поэтому старые файлы
+// открываются новыми версиями без миграции.
+constexpr int kSessionVersion = 1;
+
+// Версия двоичного формата сохранённого поля (см. FieldBackend::saveField).
+// Заголовок — JSON, данные — подряд идущие массивы double в порядке срезов:
+// values, refDb, terrain. QDataStream пишет их в little-endian независимо от
+// машины, поэтому файл переносим между Windows и Linux.
+constexpr int kFieldVersion = 1;
+constexpr char kFieldMagic[8] = {'P', 'W', 'E', 'F', 'I', 'E', 'L', 'D'};
+// Защита от повреждённого заголовка: JSON на десятки мегабайт — уже не
+// заголовок поля, а мусор.
+constexpr qint64 kFieldMaxHeaderBytes = 64LL * 1024 * 1024;
+
+// Оценка времени до первого расчёта: секунд на ячейку на одну итерацию SOR,
+// замер на 8 потоках. После первого завершённого расчёта backend заменяет её
+// фактическим значением для этого ПК (см. onFinished).
+constexpr double kDefaultSecPerCellIter = 1.3e-7;
+constexpr double kDefaultCalibThreads = 8.0;
+
+// Сколько итераций SOR примерно нужно на шаг по X. Эмпирическое правило для
+// этой схемы: при мелком dz (сильная связь по Z, решается прогонкой) и крупном
+// dx число итераций растёт примерно как dx/dz. Замеры: dx/dz = 10 → 23…29
+// итер., dx/dz = 2.2 → 4…5 итер. Это именно оценка до запуска; после расчёта
+// backend подставляет фактическое среднее, если шаги сопоставимы.
+double expectedSorIterations(double dx, double dz)
+{
+    if (!(dz > 0.0))
+        return 8.0;
+    return std::clamp(2.5 * (dx / dz), 3.0, 80.0);
+}
+
+// Короткая запись оценки времени: не точнее 5 с и минуты, чтобы цифра не
+// выглядела точнее, чем она есть.
+QString formatEstimate(double seconds)
+{
+    if (!std::isfinite(seconds) || seconds < 0.0)
+        return QStringLiteral("—");
+    if (seconds < 90.0) {
+        const long long rounded =
+            std::max(5LL, static_cast<long long>(std::llround(seconds / 5.0)) * 5);
+        return QStringLiteral("~%1 с").arg(rounded);
+    }
+    const long long totalMin = std::max(1LL, std::llround(seconds / 60.0));
+    if (totalMin < 90)
+        return QStringLiteral("~%1 мин").arg(totalMin);
+    return QStringLiteral("~%1 ч %2 мин").arg(totalMin / 60).arg(totalMin % 60);
+}
+
+struct MemoryInfo {
+    double totalBytes = 0.0;
+    double availBytes = 0.0;
+    bool valid = false;
+};
+
+MemoryInfo queryMemory()
+{
+    MemoryInfo info;
+#ifdef _WIN32
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof(status);
+    if (GlobalMemoryStatusEx(&status) != 0) {
+        info.totalBytes = static_cast<double>(status.ullTotalPhys);
+        info.availBytes = static_cast<double>(status.ullAvailPhys);
+        info.valid = true;
+    }
+#elif defined(__linux__)
+    // /proc/meminfo: MemAvailable — оценка ядра, сколько памяти можно отдать
+    // под запрос (учитывает освобождаемый кэш), поэтому она честнее MemFree.
+    // Читаем целиком: у файлов в /proc размер сообщается нулевым, и QFile::atEnd()
+    // сразу возвращает true, поэтому построчный цикл по atEnd() не сработает.
+    double totalKb = 0.0;
+    double availKb = 0.0;
+    QFile meminfo(QStringLiteral("/proc/meminfo"));
+    if (meminfo.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        const QList<QByteArray> lines = meminfo.readAll().split('\n');
+        for (const QByteArray& raw : lines) {
+            const QByteArray line = raw.simplified();
+            const qsizetype space = line.indexOf(' ');
+            if (space < 0)
+                continue;
+            const double value = line.mid(space + 1).split(' ').value(0).toDouble();
+            if (line.startsWith("MemTotal:"))
+                totalKb = value;
+            else if (line.startsWith("MemAvailable:"))
+                availKb = value;
+        }
+    }
+    if (totalKb > 0.0) {
+        info.totalBytes = totalKb * 1024.0;
+        info.availBytes = (availKb > 0.0) ? availKb * 1024.0 : info.totalBytes;
+        info.valid = true;
+    }
+#else
+    // POSIX без /proc: общий объём и число свободных страниц.
+    const long pages = sysconf(_SC_PHYS_PAGES);
+    const long availPages = sysconf(_SC_AVPHYS_PAGES);
+    const long pageSize = sysconf(_SC_PAGESIZE);
+    if (pages > 0 && pageSize > 0) {
+        info.totalBytes = static_cast<double>(pages) * static_cast<double>(pageSize);
+        info.availBytes = (availPages > 0)
+                              ? static_cast<double>(availPages) * static_cast<double>(pageSize)
+                              : info.totalBytes;
+        info.valid = true;
+    }
+#endif
+    return info;
+}
+
+QString formatBytes(double bytes)
+{
+    constexpr double kMb = 1024.0 * 1024.0;
+    if (bytes >= 1024.0 * kMb)
+        return QStringLiteral("%1 ГБ").arg(bytes / (1024.0 * kMb), 0, 'f', 1);
+    return QStringLiteral("%1 МБ").arg(bytes / kMb, 0, 'f', 0);
+}
+
+// Остаток времени для человека: секунды до минуты, дальше «мин с», а на
+// длинных прогонах — «ч мин». Значение округляется до целого, чтобы строка
+// не прыгала на десятых.
+QString formatEta(double seconds)
+{
+    if (!std::isfinite(seconds) || seconds < 0.0)
+        return QStringLiteral("—");
+    const long long total = std::max(0LL, std::llround(seconds));
+    if (total < 60)
+        return QStringLiteral("%1 с").arg(total);
+
+    const long long minutes = total / 60;
+    if (minutes < 60) {
+        const long long restSec = total % 60;
+        return restSec == 0 ? QStringLiteral("%1 мин").arg(minutes)
+                            : QStringLiteral("%1 мин %2 с").arg(minutes).arg(restSec);
+    }
+
+    const long long hours = minutes / 60;
+    const long long restMin = minutes % 60;
+    return restMin == 0 ? QStringLiteral("%1 ч").arg(hours)
+                        : QStringLiteral("%1 ч %2 мин").arg(hours).arg(restMin);
+}
+
+// Наибольшая степень двойки, не превосходящая сторону квадрата из
+// maxCells ячеек. Это ограничивает произведение Ny·Nz, а не каждую ось
+// по отдельности, поэтому память не зависит от соотношения Ny/Nz.
+int axisCapFromBudget(double maxCells, int hardCap)
+{
+    const double side = std::sqrt(std::max(maxCells, 1.0));
+    int cap = 1;
+    while (cap * 2 <= hardCap && static_cast<double>(cap * 2) <= side)
+        cap *= 2;
+    return std::max(16, std::min(cap, hardCap));
+}
+
+// Диапазон высот всей 2D-поверхности h(x, y), а не одного среза. Нужен для
+// фиксированной шкалы полосы рельефа под картой. Для файла высот минимум и
+// максимум известны точно; для формул поверхность сэмплируется по X и по Y
+// (по всем узлам Y, чтобы не пропустить узкий гребень).
+void terrainSurfaceRange(const pwe::TerrainConfig& terrain, double x0, double xMax, int ny,
+                         double dy, double& lo, double& hi)
+{
+    if (terrain.kind == pwe::TerrainKind::HeightFile) {
+        if (terrain.heightField) {
+            lo = terrain.heightField->minHeight;
+            hi = terrain.heightField->maxHeight;
+        } else {
+            lo = 0.0;
+            hi = 0.0;
+        }
+        return;
+    }
+
+    lo = 1.0e300;
+    hi = -1.0e300;
+    const int yCount = std::max(ny, 2);
+    constexpr int kXSamples = 512;
+    for (int i = 0; i <= kXSamples; ++i) {
+        const double x = x0 + (xMax - x0) * static_cast<double>(i) / kXSamples;
+        for (int j = 0; j < yCount; ++j) {
+            const double h = pwe::sampleTerrain(terrain, x, (j - yCount / 2) * dy).h;
+            lo = std::min(lo, h);
+            hi = std::max(hi, h);
+        }
+    }
+    if (!(hi >= lo)) {
+        lo = 0.0;
+        hi = 0.0;
+    }
+}
+
+double paramDouble(const QVariantMap& p, const char* key, double def)
+{
+    const auto it = p.constFind(QString::fromLatin1(key));
+    if (it == p.constEnd())
+        return def;
+    bool ok = false;
+    const double v = it->toDouble(&ok);
+    return ok && std::isfinite(v) ? v : def;
+}
+
+int paramInt(const QVariantMap& p, const char* key, int def)
+{
+    const auto it = p.constFind(QString::fromLatin1(key));
+    if (it == p.constEnd())
+        return def;
+    bool ok = false;
+    const int v = it->toInt(&ok);
+    return ok ? v : def;
+}
+
+QString paramString(const QVariantMap& p, const char* key, const QString& def)
+{
+    const auto it = p.constFind(QString::fromLatin1(key));
+    if (it == p.constEnd())
+        return def;
+    return it->toString();
+}
+
+// Разбор строки срезов: что войдёт в расчёт, что больше дальности и что
+// вообще не число. Нужен и решателю (parseSlices), и предупреждению под полем,
+// чтобы после уменьшения xMax старый список не пропадал молча.
+struct SliceParse {
+    std::vector<double> inRange;
+    std::vector<double> outOfRange;
+    QStringList invalid;
+    int duplicates = 0; // повторяющиеся значения, учтённые один раз
+    int truncated = 0; // значения сверх предела kMaxSlices
+};
+
+SliceParse parseSliceText(const QString& text, double xMax)
+{
+    SliceParse res;
+    const QStringList parts = text.split(QLatin1Char(','), Qt::SkipEmptyParts);
+    for (const QString& part : parts) {
+        const QString s = part.trimmed();
+        if (s.isEmpty())
+            continue;
+        bool ok = false;
+        const double v = s.toDouble(&ok);
+        if (!ok || !std::isfinite(v) || v < 0.0) {
+            res.invalid << s;
+        } else if (v > xMax + 1.0e-9) {
+            res.outOfRange.push_back(v);
+        } else if (std::find(res.inRange.begin(), res.inRange.end(), v) != res.inRange.end()) {
+            // Дубликат не считается отдельным срезом: каждый срез — это
+            // копия поля размером с сетку, и повтор молча умножал бы память.
+            ++res.duplicates;
+        } else if (static_cast<int>(res.inRange.size()) >= kMaxSlices) {
+            ++res.truncated;
+        } else {
+            res.inRange.push_back(v);
+        }
+    }
+    return res;
+}
+
+std::vector<double> parseSlices(const QString& text, double xMax)
+{
+    std::vector<double> out = parseSliceText(text, xMax).inRange;
+    // Пустой список (или все значения вне дальности) — один срез на xMax.
+    if (out.empty())
+        out.push_back(xMax);
+    return out;
+}
+
+// Подписи срезов по запрошенным дальностям. Дальности известны до расчёта,
+// поэтому список в панели можно заполнить сразу: иначе во время счёта он
+// пуст, хотя срезы уже запланированы. Отбор повторяет решатель (PweSolver:
+// отсечение по [x0, xMax], сортировка, схлопывание повторов), поэтому
+// подписи совпадают с теми, что появятся после прогона.
+QStringList sliceLabelsFor(const std::vector<double>& ranges, double x0, double xMax)
+{
+    std::vector<double> targets;
+    for (double r : ranges) {
+        if (r >= x0 - 1.0e-9 && r <= xMax + 1.0e-9)
+            targets.push_back(std::clamp(r, x0, xMax));
+    }
+    if (targets.empty())
+        targets.push_back(xMax);
+    std::sort(targets.begin(), targets.end());
+    targets.erase(std::unique(targets.begin(), targets.end()), targets.end());
+
+    QStringList labels;
+    for (double r : targets)
+        labels << QStringLiteral("x = %1 м").arg(numfmt::number(r, 1));
+    return labels;
+}
+
+// Текстовое имя величины на срезе для файла поля и обратное преобразование.
+QString displayModeText(pwe::DisplayMode mode)
+{
+    switch (mode) {
+    case pwe::DisplayMode::FieldDb:
+        return QStringLiteral("field");
+    case pwe::DisplayMode::LossDb:
+        return QStringLiteral("loss");
+    case pwe::DisplayMode::AttenuationDb:
+        break;
+    }
+    return QStringLiteral("attenuation");
+}
+
+pwe::DisplayMode displayModeFromText(const QString& text)
+{
+    if (text == QStringLiteral("field"))
+        return pwe::DisplayMode::FieldDb;
+    if (text == QStringLiteral("loss"))
+        return pwe::DisplayMode::LossDb;
+    return pwe::DisplayMode::AttenuationDb;
+}
+
+double percentileOf(std::vector<double>& values, double q)
+{
+    if (values.empty())
+        return 0.0;
+    const size_t n = values.size();
+    const size_t k = static_cast<size_t>(std::clamp(q, 0.0, 1.0) * static_cast<double>(n - 1));
+    std::nth_element(values.begin(), values.begin() + static_cast<long>(k), values.end());
+    return values[k];
+}
+
+// Величина не определена: опорное поле ушло в численный ноль. Отличается от
+// реальных −120 дБ, поэтому такие ячейки не попадают в статистику и профиль.
+constexpr double kNoValue = -1.0e30;
+
+// Значение в точке между строками рельефо-связанной сетки. Выбранная высота Z
+// пересчитывается в дробную строку Z′ = Z − (h(y) − h_min); округление до
+// ближайшего узла давало ступеньку каждый раз, когда рельеф вдоль Y поднимал
+// точку на следующую строку. На горизонтальном профиле это выглядело зубчатой
+// пилой — тем заметнее, чем быстрее поле меняется по Z (у верхней границы
+// области). Интерполируем линейно между двумя соседними строками; ячейки
+// «нет данных» не размываем: если определена только одна строка, берём её.
+template <typename RowValue> double interpolateRow(int nz, double rowF, RowValue&& valueAtRow)
+{
+    // NaN/∞ до clamp: std::clamp их пропускает, а floor(NaN) и приведение к int
+    // дают неопределённое поведение и чтение за границей строки.
+    if (nz <= 0 || !std::isfinite(rowF))
+        return kNoValue;
+    const double f = std::clamp(rowF, 0.0, static_cast<double>(nz - 1));
+    const int lo = static_cast<int>(std::floor(f));
+    const int hi = std::min(lo + 1, nz - 1);
+    const double frac = f - static_cast<double>(lo);
+    const double vLo = valueAtRow(lo);
+    const double vHi = valueAtRow(hi);
+    const bool okLo = vLo > -1.0e29;
+    const bool okHi = vHi > -1.0e29;
+    if (!okLo && !okHi)
+        return kNoValue;
+    if (!okLo)
+        return vHi;
+    if (!okHi)
+        return vLo;
+    return vLo + (vHi - vLo) * frac;
+}
+
+// FileDialog.defaultSuffix применяется не всеми нативными диалогами: портал
+// на Linux может вернуть имя без расширения. Поэтому расширение формата
+// дописываем сами — только если у последнего элемента пути его нет. Явно
+// заданное расширение (в том числе выбранное через «Все файлы») не трогаем.
+QString withDefaultSuffix(const QString& path, const QString& suffix)
+{
+    const QString target = path.trimmed();
+    if (target.isEmpty())
+        return target;
+    const QString fileName = QFileInfo(target).fileName();
+    // Пустой элемент — путь каталога, а не имя файла: не придумываем имя.
+    if (fileName.isEmpty())
+        return target;
+    // Скрытый файл (.session) расширения не имеет; точка на конце — тоже.
+    const qsizetype dot = fileName.lastIndexOf(QLatin1Char('.'));
+    if (dot > 0 && dot < fileName.size() - 1)
+        return target;
+    QString base = target;
+    while (base.endsWith(QLatin1Char('.')))
+        base.chop(1);
+    return base + QLatin1Char('.') + suffix;
+}
+
+} // namespace
+
+FieldBackend::FieldBackend(QObject* parent)
+    : QObject(parent)
+{
+    // Счётчик прошедшего времени обновляется раз в секунду: чаще незачем, а
+    // строка не должна дёргаться на десятых.
+    m_clockTimer.setInterval(1000);
+    m_clockTimer.setTimerType(Qt::CoarseTimer);
+    connect(&m_clockTimer, &QTimer::timeout, this, &FieldBackend::updateElapsed);
+
+    // Предел сетки по ОЗУ определяется один раз при запуске. Берём не больше
+    // 60% свободной и не больше половины всей памяти: решателю нужны и
+    // другие буферы, а системе — запас. Произведение Ny·Nz ограничено
+    // бюджетом ячеек, поэтому «длинная» сетка 2048×256 допустима так же,
+    // как «квадратная» 1024×512.
+    const MemoryInfo mem = queryMemory();
+    double budgetBytes = 0.0;
+    if (mem.valid && mem.totalBytes > 0.0)
+        budgetBytes = std::min(0.60 * mem.availBytes, 0.50 * mem.totalBytes);
+
+    // Диагностический/тестовый ограничитель: PWE_MEMORY_BUDGET_MB позволяет
+    // проверить поведение на машине с малым ОЗУ, не меняя реальную память.
+    // При известном объёме ОЗУ он может только уменьшить бюджет; если объём
+    // определить не удалось, он задаёт бюджет сам.
+    const QByteArray overrideMb = qgetenv("PWE_MEMORY_BUDGET_MB");
+    bool overrideOk = false;
+    const double overrideValue = overrideMb.toDouble(&overrideOk);
+    if (overrideOk && overrideValue > 0.0) {
+        const double overrideBytes = overrideValue * 1024.0 * 1024.0;
+        budgetBytes = (budgetBytes > 0.0) ? std::min(budgetBytes, overrideBytes) : overrideBytes;
+        m_memoryOverride = true;
+    }
+
+    if (budgetBytes > 0.0) {
+        m_budgetBytes = budgetBytes;
+        const double budgetCells = std::max(budgetBytes / kBytesPerCell, 1.0);
+        const int cap = axisCapFromBudget(budgetCells, kHardMaxNy);
+        m_maxNy = std::min(kHardMaxNy, cap);
+        m_maxNz = std::min(kHardMaxNz, cap);
+        m_maxCells = static_cast<long long>(m_maxNy) * m_maxNz;
+
+        m_memoryNote =
+            QStringLiteral("Предел по памяти: до %1 × %2 (%3 млн ячеек, ≈ %4 при ~%5 Б/ячейку")
+                .arg(m_maxNy)
+                .arg(m_maxNz)
+                .arg(numfmt::number(static_cast<double>(m_maxCells) / 1.0e6, 2))
+                .arg(formatBytes(static_cast<double>(m_maxCells) * kBytesPerCell))
+                .arg(static_cast<int>(kBytesPerCell));
+        if (mem.valid)
+            m_memoryNote += QStringLiteral("; ОЗУ %1, свободно %2")
+                                .arg(formatBytes(mem.totalBytes))
+                                .arg(formatBytes(mem.availBytes));
+        else
+            m_memoryNote += QStringLiteral("; объём ОЗУ определить не удалось");
+        m_memoryNote += QStringLiteral(")");
+        m_memoryNote += QStringLiteral("; срезы входят в тот же бюджет (~12 Б/ячейку на срез)");
+        if (m_memoryOverride)
+            m_memoryNote += QStringLiteral(" · бюджет задан вручную");
+    } else {
+        m_maxNy = kHardMaxNy;
+        m_maxNz = kHardMaxNz;
+        m_maxCells = static_cast<long long>(kHardMaxNy) * kHardMaxNz;
+        m_memoryNote =
+            QStringLiteral("Предел по памяти: до %1 × %2 (объём ОЗУ определить не удалось)")
+                .arg(m_maxNy)
+                .arg(m_maxNz);
+    }
+}
+
+FieldBackend::~FieldBackend()
+{
+    m_cancel = true;
+    m_pause = false;
+    if (m_future.isRunning())
+        m_future.waitForFinished();
+}
+
+bool FieldBackend::configFromParams(const QVariantMap& params, pwe::SolverConfig& cfg,
+                                    QString* terrainFileName, QString* terrainFormat,
+                                    QString* error, bool useTerrainCache,
+                                    QStringList* terrainNotes) const
+{
+    cfg = pwe::SolverConfig();
+    cfg.grid.ny = paramInt(params, "ny", 256);
+    cfg.grid.nz = paramInt(params, "nz", 256);
+    auto powerOfTwo = [](int v) {
+        return v > 0 && (v & (v - 1)) == 0;
+    };
+    if (!powerOfTwo(cfg.grid.ny) || !powerOfTwo(cfg.grid.nz) || cfg.grid.ny < 16 ||
+        cfg.grid.nz < 16) {
+        if (error != nullptr)
+            *error = QStringLiteral("Сетка Ny и Nz должна быть степенями двойки (минимум 16 × 16)");
+        return false;
+    }
+    cfg.grid.dy = paramDouble(params, "dy", 0.10);
+    cfg.grid.dz = paramDouble(params, "dz", 0.10);
+
+    // x0/xMax и список срезов нужны уже для проверки памяти: каждый срез —
+    // копия поля размером с сетку, поэтому он входит в тот же бюджет.
+    cfg.x0 = 0.0;
+    cfg.xMax = paramDouble(params, "xMax", 180.0);
+    cfg.sliceRanges =
+        parseSlices(paramString(params, "slices", QStringLiteral("40, 90, 180")), cfg.xMax);
+
+    cfg.frequencyHz = paramDouble(params, "frequencyMHz", 1000.0) * 1.0e6;
+    // Рефракция через эффективный радиус Земли: R_eff = k·R⊕.
+    // 0 — плоская Земля, 4/3 — стандартная атмосфера.
+    cfg.earthRadiusFactor = paramDouble(params, "earthRadiusFactor", 0.0);
+    // Модифицированная рефракция на нулевой высоте M0, M-единицы:
+    // M(z') = M0 + z'/R_eff·10^6. На |u| не влияет (общая фаза по X),
+    // но задаёт абсолютный уровень профиля рефракции.
+    cfg.refractivityM0 = paramDouble(params, "refractivityM0", 0.0);
+    cfg.dx = paramDouble(params, "dx", 1.0);
+
+    cfg.antenna.height = paramDouble(params, "antennaHeight", 10.0);
+    cfg.antenna.elevationDeg = paramDouble(params, "elevationDeg", 0.0);
+    cfg.antenna.azimuthDeg = paramDouble(params, "azimuthDeg", 0.0);
+    cfg.antenna.beamWidthYDeg = paramDouble(params, "beamWidthYDeg", 6.0);
+    cfg.antenna.beamWidthZDeg = paramDouble(params, "beamWidthZDeg", 4.0);
+    cfg.antenna.cosinePower = paramDouble(params, "cosinePower", 2.0);
+    cfg.antenna.pattern = (paramString(params, "antennaPattern", QStringLiteral("gaussian")) ==
+                           QStringLiteral("cosine"))
+                              ? pwe::AntennaPattern::CosinePower
+                              : pwe::AntennaPattern::Gaussian;
+
+    cfg.terrain = terrainparams::config(params);
+
+    // Рельеф из файла высот: сетка растягивается на область расчёта (X от 0
+    // до xMax, Y на полную ширину сетки вместе с PML). Высота ≤ 0 не
+    // допускается, поэтому загрузчик при необходимости поднимает весь рельеф.
+    if (cfg.terrain.kind == pwe::TerrainKind::HeightFile) {
+        const QString path = paramString(params, "terrainFile", QString());
+        // Узлы решателя: y_j = (j - ny/2)·dy, то есть диапазон
+        // [-(ny/2)·dy, (ny/2-1)·dy] шириной (ny-1)·dy. Загрузчик центрирует
+        // сетку в 0, поэтому y0 задаём явно — иначе DEM растягивается на
+        // лишнюю ячейку и сдвигается вверх на dy/2.
+        const double ny = static_cast<double>(std::max(cfg.grid.ny, 2));
+        const double ySpan = (ny - 1.0) * cfg.grid.dy;
+        const double y0 = -0.5 * ny * cfg.grid.dy;
+        // m_maxCells — бюджет по числу ячеек, посчитанный по ОЗУ. Ограничиваем
+        // им и сетку файла высот: иначе загрузчик возьмёт дефолтные 4 млн
+        // ячеек и выделит память сверх бюджета.
+        const terrainfile::Result loaded =
+            useTerrainCache
+                ? loadTerrainCached(path, cfg.xMax, ySpan, static_cast<int>(m_maxCells), y0)
+                : terrainfile::load(path, cfg.xMax, ySpan, static_cast<int>(m_maxCells), y0);
+        if (!loaded.ok) {
+            if (error != nullptr)
+                *error = QStringLiteral("Не удалось загрузить файл высот «%1»: %2")
+                             .arg(path, loaded.error);
+            return false;
+        }
+        cfg.terrain.heightField = loaded.field;
+        if (terrainFileName != nullptr)
+            *terrainFileName = QFileInfo(path).fileName();
+        if (terrainFormat != nullptr)
+            *terrainFormat = loaded.format;
+        if (terrainNotes != nullptr)
+            *terrainNotes = loaded.notes;
+    }
+
+    cfg.epsR = paramDouble(params, "epsR", 15.0);
+    cfg.sigma = paramDouble(params, "groundSigma", 0.005);
+    cfg.polarization = (paramString(params, "polarization", QStringLiteral("horizontal")) ==
+                        QStringLiteral("vertical"))
+                           ? pwe::Polarization::Vertical
+                           : pwe::Polarization::Horizontal;
+
+    cfg.pmlWidth = paramInt(params, "pmlWidth", 16);
+    cfg.pmlStrength = paramDouble(params, "pmlStrength", 8.0);
+    cfg.autoPml = paramInt(params, "autoPml", 0) != 0;
+    cfg.pmlTargetDb = paramDouble(params, "pmlTargetDb", -60.0);
+    cfg.sorOmega = paramDouble(params, "sorOmega", 1.0);
+    cfg.sorMaxIter = paramInt(params, "sorMaxIter", 80);
+    cfg.sorTol = paramDouble(params, "sorTol", 1.0e-5);
+    cfg.threads = paramInt(params, "threads", 0);
+    // Широкоугольная коррекция включается отдельно: она расширяет диапазон
+    // углов, но стоит двух БПФ на шаг.
+    cfg.wideAngle = paramInt(params, "wideAngle", 0) != 0;
+    // Точный наклон рельефа включён всегда: переключателя в интерфейсе нет.
+    // Ключ остаётся только ради pwe_bench, который сравнивает оба режима.
+    cfg.spectralSlope = paramInt(params, "spectralSlope", 1) != 0;
+
+    const QString modeText = paramString(params, "mode", QStringLiteral("attenuation"));
+    cfg.mode = (modeText == QStringLiteral("field"))  ? pwe::DisplayMode::FieldDb
+               : (modeText == QStringLiteral("loss")) ? pwe::DisplayMode::LossDb
+                                                      : pwe::DisplayMode::AttenuationDb;
+    return true;
+}
+
+terrainfile::Result FieldBackend::loadTerrainCached(const QString& path, double xMax, double ySpan,
+                                                    int maxCells, double y0, bool noteScaling) const
+{
+    // Загрузчик сам заменяет нечисловой y0 на симметричный диапазон; здесь
+    // повторяем ту же подстановку, иначе NaN в ключе кэша никогда не совпадёт
+    // сам с собой и кэш будет промахиваться всегда.
+    const double y0Resolved = std::isfinite(y0) ? y0 : -0.5 * std::max(ySpan, 1.0e-6);
+
+    const QFileInfo info(path);
+    const qint64 size = info.size();
+    const qint64 modifiedMs = info.lastModified().toMSecsSinceEpoch();
+
+    const TerrainCache& cached = m_terrainCache;
+    if (cached.field && cached.path == path && cached.size == size &&
+        cached.modifiedMs == modifiedMs && cached.maxCells == maxCells && cached.xMax == xMax &&
+        cached.ySpan == ySpan && cached.y0 == y0Resolved && cached.noteScaling == noteScaling) {
+        terrainfile::Result hit;
+        hit.ok = true;
+        hit.format = cached.format;
+        hit.notes = cached.notes;
+        hit.field = cached.field;
+        return hit;
+    }
+
+    terrainfile::Result loaded =
+        terrainfile::load(path, xMax, ySpan, maxCells, y0Resolved, noteScaling);
+    if (loaded.ok) {
+        m_terrainCache.path = path;
+        m_terrainCache.size = size;
+        m_terrainCache.modifiedMs = modifiedMs;
+        m_terrainCache.maxCells = maxCells;
+        m_terrainCache.xMax = xMax;
+        m_terrainCache.ySpan = ySpan;
+        m_terrainCache.y0 = y0Resolved;
+        m_terrainCache.noteScaling = noteScaling;
+        m_terrainCache.field = loaded.field;
+        m_terrainCache.format = loaded.format;
+        m_terrainCache.notes = loaded.notes;
+    }
+    return loaded;
+}
+
+void FieldBackend::start(const QVariantMap& params)
+{
+    if (m_running)
+        return;
+
+    setErrorText(QString());
+
+    pwe::SolverConfig cfg;
+    QString cfgError;
+    QStringList terrainNotes;
+    QString newTerrainFileName;
+    QString newTerrainFileFormat;
+    if (!configFromParams(params, cfg, &newTerrainFileName, &newTerrainFileFormat, &cfgError, false,
+                          &terrainNotes)) {
+        setStatus(QStringLiteral("Расчёт не запущен"));
+        setErrorText(cfgError);
+        return;
+    }
+    // Примечания загрузчика (масштабирование, NODATA, сдвиг высот) — в журнал:
+    // иначе, например, смена масштаба DEM остаётся незамеченной.
+    for (const QString& note : terrainNotes) {
+        pwe::logging::write(
+            "INFO",
+            QStringLiteral("Файл высот «%1»: %2").arg(newTerrainFileName, note).toStdString());
+    }
+
+    // Проверка памяти до запуска: сетка и срезы больше бюджета ОЗУ не
+    // выделяются вовсе, иначе приложение уйдёт в своп или будет убито
+    // системой. Сообщение содержит конкретный предел, чтобы было понятно,
+    // что менять.
+    const long long cells = static_cast<long long>(std::max(cfg.grid.ny, 0)) *
+                            static_cast<long long>(std::max(cfg.grid.nz, 0));
+    const long long sliceCount = static_cast<long long>(cfg.sliceRanges.size());
+    const double totalBytes =
+        static_cast<double>(cells) *
+        (kBytesPerCell + kBytesPerSliceCell * static_cast<double>(sliceCount));
+    if (cells > m_maxCells) {
+        setStatus(QStringLiteral("Расчёт не запущен"));
+        setErrorText(QStringLiteral("Сетка %1 × %2 = %3 ячеек превышает предел по памяти "
+                                    "(%4 ячеек, ≈ %5 при ~%6 Б/ячейку). Уменьшите размеры "
+                                    "области или увеличьте шаги dy и dz.")
+                         .arg(cfg.grid.ny)
+                         .arg(cfg.grid.nz)
+                         .arg(cells)
+                         .arg(m_maxCells)
+                         .arg(formatBytes(static_cast<double>(m_maxCells) * kBytesPerCell))
+                         .arg(static_cast<int>(kBytesPerCell)));
+        return;
+    }
+    if (m_budgetBytes > 0.0 && totalBytes > m_budgetBytes) {
+        setStatus(QStringLiteral("Расчёт не запущен"));
+        setErrorText(
+            QStringLiteral("Сетка %1 × %2 с %3 срезами требует ≈ %4 памяти, а бюджет — %5. "
+                           "Уменьшите размеры области, число срезов или увеличьте шаги dy и dz.")
+                .arg(cfg.grid.ny)
+                .arg(cfg.grid.nz)
+                .arg(sliceCount)
+                .arg(formatBytes(totalBytes))
+                .arg(formatBytes(m_budgetBytes)));
+        return;
+    }
+
+    {
+        // Событие запуска: по журналу видно, что именно считалось и с какими
+        // параметрами. Вместе со строкой «Решатель: старт» это позволяет
+        // отличить новый запуск от внутреннего перезапуска трассы.
+        std::ostringstream os;
+        os << "Запуск расчёта: xMax=" << cfg.xMax << " м, dx=" << cfg.dx << " м, сетка "
+           << cfg.grid.ny << "×" << cfg.grid.nz << " (dy=" << cfg.grid.dy
+           << " м, dz=" << cfg.grid.dz << " м), f=" << (cfg.frequencyHz / 1.0e6) << " МГц, рельеф="
+           << terrainparams::text(params, "terrainKind", QStringLiteral("hill")).toStdString()
+           << ", срезов=" << cfg.sliceRanges.size() << ", скругление R=" << cfg.terrain.roundRadius
+           << " м"
+           << ", PML=" << (cfg.autoPml ? "авто" : QString::number(cfg.pmlWidth)).toStdString()
+           << ", потоков=" << paramInt(params, "threads", 0)
+           << ", анимация=" << (paramInt(params, "liveMap", 1) != 0 ? 1 : 0);
+        if (!newTerrainFileName.isEmpty())
+            os << ", файл высот: " << newTerrainFileName.toStdString();
+        if (m_budgetBytes > 0.0)
+            os << ", бюджет ОЗУ=" << formatBytes(m_budgetBytes).toStdString();
+        pwe::logging::event(os.str());
+    }
+
+    // Общая шкала высот для полосы рельефа под картой: максимум по всей
+    // поверхности, а не по текущему срезу. Иначе при малом перепаде высот
+    // на срезе профиль растягивался бы на всю полосу.
+    double newTerrainGlobalMin = 0.0;
+    double newTerrainGlobalMax = 0.0;
+    terrainSurfaceRange(cfg.terrain, cfg.x0, cfg.xMax, cfg.grid.ny, cfg.grid.dy,
+                        newTerrainGlobalMin, newTerrainGlobalMax);
+
+    // Высота местности под источником — нужна, чтобы на карте правильно
+    // проецировать антенну в Z′ текущего среза (см. m_sourceTerrainH).
+    // Считаем после загрузки файла высот: иначе для HeightFile будет ноль.
+    const double newSourceTerrainH = pwe::sampleTerrain(cfg.terrain, cfg.x0, 0.0).h;
+    m_terrainFileName = newTerrainFileName;
+    m_terrainFileFormat = newTerrainFileFormat;
+    m_terrainGlobalMin = newTerrainGlobalMin;
+    m_terrainGlobalMax = newTerrainGlobalMax;
+    m_sourceTerrainH = newSourceTerrainH;
+
+    // Живая карта во время счёта: каждый кадр — срез поля и обратное БПФ
+    // опорного поля (см. buildSlice), на сетке 512² это около четверти
+    // времени. Можно отключить, если анимация не нужна (см. PweSolver::LiveFn).
+    //
+    // Опорное поле считается для каждого кадра, в том числе в режиме «Поле»:
+    // тогда величину на карте (F / Поле / Потери) и ось высоты можно менять
+    // прямо во время счёта и на паузе, не теряя уже показанный кадр.
+    m_liveMap = paramInt(params, "liveMap", 1) != 0;
+
+    // Стартовое число потоков и живой канал для его смены на ходу. Если
+    // пользователь ещё до запуска выставил другое значение, оно уже лежит в
+    // m_liveThreads, но параметры запуска главнее: прогон стартует с тем
+    // числом, что пришло в params.
+    m_liveThreads->store(cfg.threads, std::memory_order_relaxed);
+    cfg.liveThreads = m_liveThreads;
+
+    const pwe::DisplayMode previousMode = m_config.mode;
+    m_config = cfg;
+    if (m_config.mode != previousMode)
+        emit valueNameChanged();
+    m_pmlWidthUsed = 0;
+    m_runHintsValid = false;
+    m_pmlUsedText.clear();
+    // Предупреждение относилось к прежнему результату; карта сейчас будет
+    // очищена, поэтому и предупреждение не должно висеть до первого кадра.
+    if (!m_warningText.isEmpty()) {
+        m_warningText.clear();
+        emit warningTextChanged();
+    }
+    // Готовых срезов ещё нет, но их дальности уже известны: список в панели
+    // заполняем сразу, чтобы во время счёта он не был пустым. После прогона
+    // подписи пересобираются по фактическим срезам (см. onFinished).
+    m_cancel = false;
+    m_slices.clear();
+    m_sliceIndex = 0;
+    m_sliceLabels = sliceLabelsFor(cfg.sliceRanges, cfg.x0, cfg.xMax);
+    m_sliceData.clear();
+    m_sliceExact.clear();
+    m_sliceTerrain.clear();
+    ++m_sliceRevision;
+    m_summary.clear();
+    m_summaryDetail.clear();
+    m_runInfo.clear();
+    m_liveIncoming.reset();
+    m_previewSlice.reset();
+    m_liveQueued = false;
+    setRunning(true);
+
+    emit pmlUsedTextChanged();
+    emit sliceLabelsChanged();
+    emit sliceIndexChanged();
+    emit sliceDataChanged();
+    emit sliceRevisionChanged();
+    emit summaryChanged();
+    emit summaryDetailChanged();
+    emit runInfoChanged();
+
+    m_pause = false;
+    setPaused(false);
+    m_pausedMs = 0;
+    m_pauseStartMs = 0;
+    m_etaSec = -1.0;
+    m_etaBaseSec = 0.0;
+    m_etaLastFraction = 0.0;
+    m_etaTimer.start();
+    setEtaText(QString());
+    setElapsedText(QStringLiteral("Прошло 0 с"));
+    m_clockTimer.start();
+    setProgress(0.0);
+    setStatus(QStringLiteral("Подготовка расчёта…"));
+
+    m_future = QtConcurrent::run([this, cfg, liveMap = m_liveMap]() {
+        // Живая карта: каждый кадр — это срез поля и обратное БПФ опорного
+        // поля (см. buildSlice), поэтому её можно отключить, если анимация не
+        // нужна: расчёт от этого только быстрее. Прогресс и срезы приходят
+        // независимо от кадров.
+        pwe::PweSolver::LiveFn liveFrame;
+        if (liveMap) {
+            liveFrame = [this](std::shared_ptr<const pwe::FieldSlice> slice) {
+                // Кадр живой карты: в очередь GUI кладём только самый свежий.
+                // Если интерфейс не успевает за счётом, промежуточные метры
+                // пропускаются, но карта не отстаёт от марша.
+                //
+                // Приём кадра и флаг очереди меняются под одним мьютексом:
+                // иначе кадр, пришедший между изъятием кадра и сбросом флага,
+                // мог бы потеряться.
+                bool schedule = false;
+                {
+                    std::lock_guard<std::mutex> lock(m_liveMutex);
+                    m_liveIncoming = std::move(slice);
+                    schedule = !m_liveQueued.exchange(true);
+                }
+                if (schedule) {
+                    QMetaObject::invokeMethod(
+                        this, [this]() { onLiveSlice(); }, Qt::QueuedConnection);
+                }
+            };
+        }
+
+        // Журнал прогресса: не чаще, чем раз в 5% или раз в минуту, плюс
+        // отдельно все нештатные сообщения (дробление, перезапуск трассы,
+        // расходимость). Так в файле виден весь ход долгого расчёта, но он не
+        // раздувается на каждом шаге.
+        const auto wallStart = std::chrono::steady_clock::now();
+        double lastLogFraction = -1.0;
+        double lastLogSeconds = 0.0;
+
+        auto result = std::make_shared<pwe::SolverResult>(m_solver.run(
+            cfg, &m_cancel,
+            [this, wallStart, &lastLogFraction, &lastLogSeconds](double fraction,
+                                                                 const std::string& message) {
+                const QString text = QString::fromStdString(message);
+                const double elapsed =
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - wallStart)
+                        .count();
+                const bool special = text.contains(QStringLiteral("продолжаю")) ||
+                                     text.contains(QStringLiteral("Дробление")) ||
+                                     text.contains(QStringLiteral("разош")) ||
+                                     text.contains(QStringLiteral("нараста")) ||
+                                     text.contains(QStringLiteral("не сход"));
+                const bool byFraction = (lastLogFraction < 0.0)
+                                            ? (fraction > 0.0)
+                                            : (fraction >= lastLogFraction + 0.05);
+                const bool byTime = (elapsed - lastLogSeconds >= 60.0);
+                if (special || byFraction || byTime) {
+                    std::ostringstream os;
+                    os << "Прогресс " << (fraction * 100.0) << "%, прошло " << elapsed << " с";
+                    if (!text.isEmpty())
+                        os << ": " << text.toStdString();
+                    pwe::logging::write(special ? "WARN" : "INFO", os.str());
+                    lastLogFraction = fraction;
+                    lastLogSeconds = elapsed;
+                }
+
+                QMetaObject::invokeMethod(
+                    this,
+                    [this, fraction, text]() {
+                        // На паузе марш стоит: запоздавшее
+                        // сообщение прогресса не должно ни
+                        // двигать полосу, ни затирать «Пауза».
+                        if (m_paused)
+                            return;
+                        // Дробление шага/продолжение с уменьшенным шагом меняет
+                        // темп прохода: оценку остатка начинаем заново.
+                        if (text.contains(QStringLiteral("продолжаю"))) {
+                            m_etaBaseSec = elapsedSeconds();
+                            m_etaLastFraction = fraction;
+                            m_etaSec = -1.0;
+                            setEtaText(QString());
+                        }
+                        setProgress(fraction);
+                        setStatus(text);
+                    },
+                    Qt::QueuedConnection);
+            },
+            liveFrame, &m_pause));
+
+        QMetaObject::invokeMethod(
+            this, [this, result]() mutable { onFinished(std::move(*result)); },
+            Qt::QueuedConnection);
+    });
+}
+
+void FieldBackend::cancel()
+{
+    if (!m_running)
+        return;
+    m_cancel = true;
+    // Отмена важнее паузы: снимаем её, иначе решатель будет ждать снятия
+    // паузы до бесконечности.
+    if (m_paused) {
+        m_pause = false;
+        m_pausedMs += m_etaTimer.elapsed() - m_pauseStartMs;
+        setPaused(false);
+    }
+    m_pause = false;
+    setEtaText(QString());
+    setStatus(QStringLiteral("Остановка…"));
+    pwe::logging::event(QStringLiteral("Отмена расчёта").toStdString());
+}
+
+void FieldBackend::pause()
+{
+    if (!m_running || m_paused || m_cancel.load())
+        return;
+    m_pause = true;
+    m_pauseStartMs = m_etaTimer.elapsed();
+    setPaused(true);
+    setEtaText(QString());
+    // Счётчик замирает на моменте паузы: «прошло» — это время счёта, а не
+    // время, пока окно открыто.
+    updateElapsed();
+    setStatus(QStringLiteral("Пауза"));
+    pwe::logging::event(QStringLiteral("Расчёт поставлен на паузу").toStdString());
+}
+
+void FieldBackend::resume()
+{
+    if (!m_paused)
+        return;
+    m_pausedMs += m_etaTimer.elapsed() - m_pauseStartMs;
+    m_pause = false;
+    setPaused(false);
+    updateElapsed();
+    setStatus(QStringLiteral("Продолжение…"));
+    pwe::logging::event(QStringLiteral("Расчёт продолжен после паузы").toStdString());
+}
+
+void FieldBackend::setLiveThreads(int threads)
+{
+    // 64 — верхняя граница поля «Потоков»; буферы SOR выделены под неё.
+    threads = std::clamp(threads, 0, 64);
+    const int previous = m_liveThreads->exchange(threads, std::memory_order_relaxed);
+    if (previous == threads)
+        return;
+    if (m_running) {
+        const QString text = (threads > 0) ? QStringLiteral("Потоки решателя: %1").arg(threads)
+                                           : QStringLiteral("Потоки решателя: авто");
+        pwe::logging::event(text.toStdString());
+    }
+}
+
+void FieldBackend::selectSlice(int index)
+{
+    if (m_slices.empty())
+        return;
+
+    index = std::clamp(index, 0, static_cast<int>(m_slices.size()) - 1);
+    if (index == m_sliceIndex) {
+        rebuildSlice();
+        return;
+    }
+
+    m_sliceIndex = index;
+    emit sliceIndexChanged();
+    rebuildSlice();
+}
+
+QVariantMap FieldBackend::profile(const QString& orientation, double coordinate) const
+{
+    QVariantMap out;
+
+    // Координата приходит из QML (`fromX`/`fromZ`); NaN/∞ отсекаем до
+    // округления: lround(NaN) — неопределённое поведение, а не «край сетки».
+    if (!std::isfinite(coordinate))
+        return out;
+
+    // Готовые срезы есть только после окончания расчёта. На паузе (или после
+    // остановки без срезов) профиль строится по последнему живому кадру —
+    // тому же, что виден на карте. Пока марш идёт, кадр меняется каждую
+    // секунду, и профиль по нему был бы снимком случайной дальности, поэтому
+    // вне паузы предварительный профиль не отдаём.
+    const pwe::FieldSlice* slicePtr = nullptr;
+    bool preview = false;
+    if (!m_slices.empty()) {
+        const int idx = std::clamp(m_sliceIndex, 0, static_cast<int>(m_slices.size()) - 1);
+        slicePtr = &m_slices[static_cast<size_t>(idx)];
+    } else if (m_previewSlice && (!m_running || m_paused)) {
+        slicePtr = m_previewSlice.get();
+        preview = true;
+    } else {
+        return out;
+    }
+    const pwe::FieldSlice& s = *slicePtr;
+
+    QVariantList axis;
+    QVariantList values;
+    const bool vertical = (orientation == QStringLiteral("vertical"));
+    // Нуль абсолютной высоты — минимум рельефа всей поверхности: он не
+    // зависит от среза, поэтому Z можно сравнивать между дальностями.
+    const QString coordName = m_zAbsolute ? QStringLiteral("Z") : QStringLiteral("Z′");
+    const QString axisLabel = m_zAbsolute ? QStringLiteral("Z, м над минимумом рельефа")
+                                          : QStringLiteral("Z′, м над рельефом");
+    auto groundAt = [&](int j) {
+        if (!m_zAbsolute || j < 0 || static_cast<size_t>(j) >= s.terrain.size())
+            return 0.0;
+        return s.terrain[static_cast<size_t>(j)] - m_terrainGlobalMin;
+    };
+
+    if (vertical) {
+        int j = static_cast<int>(std::lround((coordinate - s.yMin) / s.dy));
+        j = std::clamp(j, 0, s.ny - 1);
+        const double y = s.yMin + j * s.dy;
+        const double offset = groundAt(j);
+
+        axis.reserve(s.nz);
+        values.reserve(s.nz);
+        for (int m = 0; m < s.nz; ++m) {
+            axis << (s.zMin + m * s.dz + offset);
+            values << exactValue(s, static_cast<size_t>(j) * s.nz + m);
+        }
+
+        out[QStringLiteral("axisLabel")] = axisLabel;
+        out[QStringLiteral("fixed")] = y;
+        out[QStringLiteral("fixedLabel")] = QStringLiteral("y");
+        out[QStringLiteral("title")] =
+            QStringLiteral("Вертикальный профиль · y = %1 м").arg(numfmt::number(y, 1));
+        if (j < static_cast<int>(s.terrain.size()))
+            out[QStringLiteral("terrain")] = s.terrain[static_cast<size_t>(j)];
+    } else {
+        // В режиме Z горизонтальный профиль идёт по абсолютной высоте:
+        // в каждом столбце это своя строка Z′ = Z − (h(y) − h_min). Там, где
+        // рельеф поднялся выше выбранной высоты, поля нет — в кривой разрыв,
+        // как и в остальных неопределённых точках.
+        //
+        // В Z′ профиль по-прежнему привязан к узлу сетки: два клика почти в
+        // одно место не должны давать две одинаковые кривые. В Z выбранная
+        // высота сохраняется как есть — у неё в каждом столбце своя строка.
+        if (!m_zAbsolute) {
+            const int m = std::clamp(static_cast<int>(std::lround((coordinate - s.zMin) / s.dz)), 0,
+                                     s.nz - 1);
+            coordinate = s.zMin + m * s.dz;
+        }
+        axis.reserve(s.ny);
+        values.reserve(s.ny);
+        for (int j = 0; j < s.ny; ++j) {
+            axis << (s.yMin + j * s.dy);
+            double zPrime = coordinate;
+            bool belowGround = false;
+            if (m_zAbsolute) {
+                zPrime = coordinate - groundAt(j);
+                belowGround = (zPrime < s.zMin - 0.5 * s.dz);
+            }
+            if (belowGround) {
+                values << kNoValue;
+                continue;
+            }
+            // Между строками Z′ интерполируем: иначе на каждом переходе через
+            // узел (рельеф вдоль Y меняется плавно, а Z′ пересекает строки
+            // каждые несколько столбцов) в профиле появлялась ступенька.
+            const size_t base = static_cast<size_t>(j) * s.nz;
+            values << interpolateRow(s.nz, (zPrime - s.zMin) / s.dz,
+                                     [&](int row) { return exactValue(s, base + row); });
+        }
+
+        out[QStringLiteral("axisLabel")] = QStringLiteral("Y, м");
+        out[QStringLiteral("fixed")] = coordinate;
+        out[QStringLiteral("fixedLabel")] = coordName;
+        out[QStringLiteral("title")] = QStringLiteral("Горизонтальный профиль · %1 = %2 м")
+                                           .arg(coordName, numfmt::number(coordinate, 1));
+    }
+
+    out[QStringLiteral("orientation")] = orientation;
+    out[QStringLiteral("x")] = s.x;
+    // Профиль по живому кадру, а не по готовому срезу. Окно профиля пишет
+    // это в подзаголовок, чтобы снимок на паузе не путали с результатом.
+    out[QStringLiteral("preview")] = preview;
+    if (preview)
+        out[QStringLiteral("title")] =
+            out.value(QStringLiteral("title")).toString() + QStringLiteral(" · предварительный");
+    out[QStringLiteral("axis")] = axis;
+    out[QStringLiteral("values")] = values;
+    out[QStringLiteral("attenuation")] = (m_config.mode == pwe::DisplayMode::AttenuationDb);
+    out[QStringLiteral("loss")] = (m_config.mode == pwe::DisplayMode::LossDb);
+    out[QStringLiteral("unit")] = QStringLiteral("дБ");
+    return out;
+}
+
+QString FieldBackend::valueName() const
+{
+    switch (m_config.mode) {
+    case pwe::DisplayMode::FieldDb:
+        return QStringLiteral("Поле");
+    case pwe::DisplayMode::LossDb:
+        return QStringLiteral("Потери");
+    case pwe::DisplayMode::AttenuationDb:
+        break;
+    }
+    return QStringLiteral("F");
+}
+
+double FieldBackend::valueAt(double y, double z) const
+{
+    constexpr double kUndefined = std::numeric_limits<double>::quiet_NaN();
+
+    const int ny = m_sliceData.value(QStringLiteral("ny")).toInt();
+    const int nz = m_sliceData.value(QStringLiteral("nz")).toInt();
+    if (ny <= 0 || nz <= 0 ||
+        m_sliceExact.size() != static_cast<size_t>(ny) * static_cast<size_t>(nz))
+        return kUndefined;
+
+    const double yMin = m_sliceData.value(QStringLiteral("yMin")).toDouble();
+    const double zMin = m_sliceData.value(QStringLiteral("zMin")).toDouble();
+    const double dy = m_sliceData.value(QStringLiteral("dy")).toDouble();
+    const double dz = m_sliceData.value(QStringLiteral("dz")).toDouble();
+    if (!(dy > 0.0) || !(dz > 0.0) || !std::isfinite(y) || !std::isfinite(z))
+        return kUndefined;
+
+    // Ячейка та же, что у профиля: индекс j·nz + k, k растёт вверх по Z′.
+    const int j = std::clamp(static_cast<int>(std::lround((y - yMin) / dy)), 0, ny - 1);
+    // В режиме Z экранная высота — абсолютная: z′ = Z − (h(y) − h_min). Над
+    // рельефом это просто сдвиг на высоту земли в столбце.
+    double zPrime = z;
+    if (m_zAbsolute) {
+        const double ground = (static_cast<size_t>(j) < m_sliceTerrain.size())
+                                  ? m_sliceTerrain[static_cast<size_t>(j)] - m_groundDatum
+                                  : 0.0;
+        zPrime = z - ground;
+        // Ниже поверхности поля нет: клик по закрашенному рельефу не должен
+        // выдавать значение из самой нижней ячейки среза.
+        if (zPrime < zMin - 0.5 * dz)
+            return kUndefined;
+    }
+    // Ту же строку, что и в горизонтальном профиле: между узлами Z′ читаем
+    // линейную интерполяцию, чтобы значение под курсором совпадало с кривой.
+    const size_t base = static_cast<size_t>(j) * static_cast<size_t>(nz);
+    const double v =
+        interpolateRow(nz, (zPrime - zMin) / dz, [&](int row) { return m_sliceExact[base + row]; });
+    return (v > -1.0e29) ? v : kUndefined;
+}
+
+namespace {
+
+// Ближайшая степень двойки не меньше n (для БПФ).
+int nextPow2(int n)
+{
+    int p = 1;
+    while (p < n)
+        p <<= 1;
+    return p;
+}
+
+// Шаг сетки в долях длины волны: чем мельче, тем точнее и дольше.
+struct GridQuality {
+    double gridDiv;   // dy = dz = λ / gridDiv
+    double dxLambda;  // dx = λ · dxLambda
+    bool refineSlope; // уплотнять ли шаг под наклон рельефа
+};
+
+GridQuality qualityFromString(const QString& quality)
+{
+    if (quality == QStringLiteral("fine"))
+        return {10.0, 0.125, true}; // λ/10, dx = λ/8
+    if (quality == QStringLiteral("normal"))
+        return {6.0, 0.25, true}; // λ/6, dx = λ/4
+    // «Черновик» — грубая быстрая прикидка: шаг λ/2 по поперечным осям и
+    // крупный шаг 3λ вдоль трассы (как у демонстрационной ручной сетки).
+    // Под наклон рельефа он не уплотняется: иначе на типовом холме шаг по Y
+    // дробится до λ/9.6, и пресет перестаёт быть черновым.
+    return {2.0, 3.0, false};
+}
+
+} // namespace
+
+QVariantMap FieldBackend::suggestGrid(const QVariantMap& params) const
+{
+    QVariantMap out;
+
+    const double frequencyMHz = std::max(paramDouble(params, "frequencyMHz", 1000.0), 1.0e-6);
+    const double lambda = 300.0 / frequencyMHz;
+    const double xMax = std::max(paramDouble(params, "xMax", 180.0), 1.0e-3);
+
+    const QString pattern = paramString(params, "antennaPattern", QStringLiteral("gaussian"));
+    double beamY = std::max(paramDouble(params, "beamWidthYDeg", 6.0), 0.05);
+    double beamZ = std::max(paramDouble(params, "beamWidthZDeg", 4.0), 0.05);
+    const double azimuth = paramDouble(params, "azimuthDeg", 0.0);
+    const double elevation = paramDouble(params, "elevationDeg", 0.0);
+    const double antennaH = std::max(paramDouble(params, "antennaHeight", 10.0), 0.0);
+    const double terrainAmp = std::max(paramDouble(params, "terrainAmplitude", 0.0), 0.0);
+    int pml = std::clamp(paramInt(params, "pmlWidth", 16), 0, 48); // уточняется ниже
+
+    const GridQuality q =
+        qualityFromString(paramString(params, "quality", QStringLiteral("draft")));
+    const double dyTarget = lambda / q.gridDiv;
+    const double dzTarget = lambda / q.gridDiv;
+    const double dxTarget = lambda * q.dxLambda;
+
+    constexpr double kPi = 3.14159265358979323846;
+    constexpr double kDeg = kPi / 180.0;
+
+    // Поперечный размер: луч на конце трассы плюс половина зоны Френеля
+    // с каждой стороны. Смещение по азимуту расширяет область.
+    //
+    // У гауссовой ДН exp(-(θ/w)²) поле «Ширина луча» — это w, полуширина
+    // по уровню 1/e по полю. Раньше в размер области шла половина w, то есть
+    // только уровень −3 дБ: хвосты луча срезались боковым PML, и на
+    // горизонтальных профилях появлялись полосы. Теперь берём полную w,
+    // чтобы луч целиком лежала в видимой части.
+    //
+    // У косинусной ДН F(θ) = cos^q θ поля «Ширина луча» не участвуют:
+    // полуширину по тому же уровню 1/e даёт показатель q
+    // (cos^q θ = e^(−1) ⇒ θ = arccos(e^(−1/q))). Уровень −3 дБ (уже в ~1.5
+    // раза) для границы области не годится: там поле ещё 0.7 от максимума,
+    // и PML срезал бы почти весь лепесток.
+    double halfAngleYDeg = beamY;
+    double halfAngleZDeg = beamZ;
+    if (pattern == QStringLiteral("cosine")) {
+        const double cosineQ = std::max(paramDouble(params, "cosinePower", 2.0), 0.1);
+        halfAngleYDeg = halfAngleZDeg = pwe::cosineHalfWidthRad(cosineQ) / kDeg;
+    }
+
+    // При авто-PML ширина слоя задаётся не числом узлов, а физической
+    // толщиной (см. tunePml): на мелкой сетке узлов нужно больше. Ширину
+    // подбираем ниже, когда известны окончательные шаги: иначе после
+    // округления сетки и уплотнения под наклон слой съест рабочую область.
+
+    const double fresnel = 0.5 * std::sqrt(lambda * xMax);
+    const double halfY = xMax * std::tan(halfAngleYDeg * kDeg) + fresnel;
+    const double offsetY = std::abs(xMax * std::tan(azimuth * kDeg));
+
+    // Высота: антенна + рельеф + верхний край луча + запас на Френеля.
+    const double upTilt = std::max(0.0, elevation) * kDeg;
+
+    // Перетяжка источника: у гауссова пучка угловая полуширина θ по уровню
+    // 1/e соответствует полуширине поля на апертуре w0 = λ/(π·θ). Узкий луч
+    // требует широкой апертуры, и на малых дальностях видимая ширина пучка
+    // определяется именно ею, а не θ·x. Берём 2·w0: на этом расстоянии поле
+    // падает до exp(−4) ≈ −35 дБ по мощности, и боковой PML не режет хвост.
+    // Для косинусной ДН сюда идёт та же полуширина по 1/e (из q), поэтому
+    // оценка согласована с гауссовой.
+    const double apertureHalfY = 2.0 * lambda / (kPi * halfAngleYDeg * kDeg);
+    const double apertureHalfZ = 2.0 * lambda / (kPi * halfAngleZDeg * kDeg);
+
+    // Полный размер области включает PML, поэтому к видимой части добавляем
+    // поглощающий слой. Целевые размеры пользователя могут быть больше — но
+    // не меньше того, что требует геометрия луча и перетяжка источника.
+    const double neededHalfY = std::max({offsetY + halfY, fresnel, apertureHalfY});
+    const double neededTopZ =
+        std::max({antennaH + terrainAmp + xMax * std::tan(upTilt + halfAngleZDeg * kDeg) + fresnel,
+                  2.0 * fresnel, antennaH + terrainAmp + apertureHalfZ});
+
+    const double targetY = std::max(paramDouble(params, "targetSpanY", 0.0), 0.0);
+    const double targetZ = std::max(paramDouble(params, "targetHeightZ", 0.0), 0.0);
+
+    // Размеры сетки: степень двойки не меньше желаемого числа узлов.
+    auto countFor = [](double span, double step, int maxCount) {
+        const double raw = std::ceil(span / step - 1.0e-9);
+        const int wanted =
+            static_cast<int>(std::clamp(std::isfinite(raw) ? raw : 4096.0, 16.0, 4096.0));
+        const int lo = std::min(16, maxCount);
+        return std::clamp(nextPow2(wanted), lo, maxCount);
+    };
+
+    // План сетки по целевым шагам. Нужен дважды: базовый — по геометрии
+    // луча и высоте, затем уточнённый — под наклон рельефа (см. ниже).
+    struct GridPlan {
+        double dyTarget = 0.0;
+        double dzTarget = 0.0;
+        double dxTarget = 0.0;
+        double spanY = 0.0;
+        double spanZ = 0.0;
+        double dy = 0.0;
+        double dz = 0.0;
+        double dx = 0.0;
+        int ny = 0;
+        int nz = 0;
+        int steps = 0;
+    };
+    auto planGrid = [&](double dyT, double dzT, double dxT) {
+        GridPlan g;
+        g.dyTarget = dyT;
+        g.dzTarget = dzT;
+        g.dxTarget = dxT;
+        const double neededY = 2.0 * neededHalfY + 2.0 * pml * dyT;
+        // Верхний узел рабочей области — (nz - pml - 1)·dz: последний узел
+        // перед PML. Поэтому кроме толщины слоя нужен ещё один шаг, иначе
+        // после округления Nz вверх луч на конце трассы упирается в слой.
+        const double neededZ = neededTopZ + (pml + 1.0) * dzT;
+        g.spanY = std::max(neededY, targetY);
+        g.spanZ = std::max(neededZ, targetZ);
+        g.ny = countFor(g.spanY, dyT, m_maxNy);
+        g.nz = countFor(g.spanZ, dzT, m_maxNz);
+        // Шаги подгоняем так, чтобы область по размеру совпала с целевой:
+        // округление числа узлов вверх делает шаг не крупнее целевого.
+        g.dy = g.spanY / g.ny;
+        g.dz = g.spanZ / g.nz;
+        g.steps = std::max(1, static_cast<int>(std::ceil(xMax / dxT)));
+        g.dx = xMax / g.steps;
+        return g;
+    };
+
+    GridPlan grid = planGrid(dyTarget, dzTarget, dxTarget);
+
+    // --- Уплотнение под крутой рельеф ---------------------------------
+    // Геометрия луча и зона Френеля задают размер области, но не шаг по
+    // наклону. Для крутого клина/пирамиды/гребня ограничиваем шаг так,
+    // чтобы набег фазы из-за наклона на ячейку был не больше ~45°
+    // (λ/(8·|h'|)), а скруглённая кромка радиуса R попадала хотя бы на две
+    // ячейки. Иначе мелкая структура и тень считаются на слишком грубой
+    // сетке. Для рельефа из файла высот оценка нулевая (файл здесь не
+    // читается) — его наклон по-прежнему проверяется подсказкой advice.
+    const pwe::TerrainConfig terrainCfg = terrainparams::config(params);
+    const pwe::TerrainSlopes slopes =
+        q.refineSlope ? pwe::estimateTerrainSlopes(terrainCfg, 0.0, xMax, 0.5 * grid.spanY)
+                      : pwe::TerrainSlopes{};
+    double dyCap =
+        (q.refineSlope && slopes.maxSlopeY > 1.0e-9) ? lambda / (8.0 * slopes.maxSlopeY) : 1.0e9;
+    double dxCap =
+        (q.refineSlope && slopes.maxSlopeX > 1.0e-9) ? lambda / (8.0 * slopes.maxSlopeX) : 1.0e9;
+    double dzCap = 1.0e9;
+    const bool rounded = q.refineSlope &&
+                         (terrainCfg.kind == pwe::TerrainKind::Wedge ||
+                          terrainCfg.kind == pwe::TerrainKind::Pyramid) &&
+                         terrainCfg.roundRadius > 1.0e-9;
+    if (rounded) {
+        dyCap = std::min(dyCap, 0.5 * terrainCfg.roundRadius);
+        dxCap = std::min(dxCap, 0.5 * terrainCfg.roundRadius);
+        const double sMax = std::max(slopes.maxSlopeX, slopes.maxSlopeY);
+        if (sMax > 1.0e-9)
+            dzCap = std::min(dzCap, 0.5 * terrainCfg.roundRadius * sMax);
+    }
+    // Не мельче λ/40 по осям: иначе одна особенность раздувает сетку до
+    // миллионов ячеек. Это заведомо точнее, чем нужно для самой схемы.
+    const double stepFloor = lambda / 40.0;
+    dyCap = std::max(dyCap, stepFloor);
+    dxCap = std::max(dxCap, stepFloor);
+    dzCap = std::max(dzCap, stepFloor);
+
+    const bool slopeRefined =
+        q.refineSlope && ((dyCap < grid.dyTarget - 1.0e-12) || (dzCap < grid.dzTarget - 1.0e-12) ||
+                          (dxCap < grid.dxTarget - 1.0e-12));
+    const double dyTargetFinal = std::min(grid.dyTarget, dyCap);
+    const double dzTargetFinal = std::min(grid.dzTarget, dzCap);
+    const double dxTargetFinal = std::min(grid.dxTarget, dxCap);
+    if (slopeRefined)
+        grid = planGrid(dyTargetFinal, dzTargetFinal, dxTargetFinal);
+
+    // Авто-PML: ширина должна соответствовать фактическим шагам сетки.
+    // Подбираем её настоящим tunePml на текущем плане и, если слой не влез в
+    // заложенное место, план пересчитываем. Так физическая толщина слоя
+    // резервируется целиком, и рабочая область не уменьшается относительно
+    // геометрии луча — ни после округления до степени двойки, ни после
+    // уплотнения под наклон рельефа.
+    if (paramInt(params, "autoPml", 0) != 0) {
+        pwe::SolverConfig probe;
+        probe.frequencyHz = frequencyMHz * 1.0e6;
+        probe.x0 = 0.0;
+        probe.xMax = xMax;
+        probe.antenna.height = antennaH;
+        probe.antenna.elevationDeg = elevation;
+        probe.antenna.azimuthDeg = azimuth;
+        probe.antenna.beamWidthYDeg = beamY;
+        probe.antenna.beamWidthZDeg = beamZ;
+        probe.antenna.cosinePower = paramDouble(params, "cosinePower", 2.0);
+        probe.antenna.pattern = (pattern == QStringLiteral("cosine"))
+                                    ? pwe::AntennaPattern::CosinePower
+                                    : pwe::AntennaPattern::Gaussian;
+        probe.terrain = terrainCfg;
+        probe.wideAngle = paramInt(params, "wideAngle", 0) != 0;
+        probe.pmlTargetDb = paramDouble(params, "pmlTargetDb", -60.0);
+        probe.autoPml = true;
+        for (int iter = 0; iter < 5; ++iter) {
+            probe.grid = pwe::GridConfig{grid.ny, grid.nz, grid.dy, grid.dz};
+            const pwe::PmlAutoResult tuned = pwe::tunePml(probe);
+            const int need = std::clamp(tuned.width, 0, pwe::pmlHardMaxWidth());
+            if (need <= pml)
+                break;
+            pml = need;
+            grid = planGrid(dyTargetFinal, dzTargetFinal, dxTargetFinal);
+        }
+    }
+
+    const int ny = grid.ny;
+    const int nz = grid.nz;
+    const double dy = grid.dy;
+    const double dz = grid.dz;
+    const int steps = grid.steps;
+    const double dx = grid.dx;
+    const double spanY = grid.spanY;
+    const double spanZ = grid.spanZ;
+    const double dyTargetUsed = grid.dyTarget;
+    const double dzTargetUsed = grid.dzTarget;
+
+    // Оценка времени. Считаем не «ячейки × шаги × константа», а
+    // «ячейки × шаги × итерации SOR × стоимость итерации»:
+    //   • стоимость итерации берём из фактических прогонов на этом ПК
+    //     (m_calibSecPerCellIter), а до первого расчёта — из константы;
+    //   • число итераций — из последнего прогона, если отношение dx/dz и
+    //     размер сетки сопоставимы, иначе из эмпирического правила.
+    const int requestedThreads = paramInt(params, "threads", 0);
+    const int estThreads =
+        std::max(1, requestedThreads > 0 ? requestedThreads : pwe::defaultThreadCount());
+
+    const double cells = static_cast<double>(ny) * static_cast<double>(nz);
+    // Замер переносим на новую сетку, только если она сопоставима по размеру
+    // и по отношению dx/dz: стоимость итерации на ячейку зависит от того,
+    // помещается ли рабочее поле в кэш (256² и 512² различаются почти вдвое).
+    const double cellRatio = (m_calibCells > 0.0) ? cells / m_calibCells : 0.0;
+    const double stepRatio =
+        (m_calibDxOverDz > 0.0 && dz > 0.0) ? (dx / dz) / m_calibDxOverDz : 0.0;
+    const bool nearLast = m_calibSecPerCellIter > 0.0 && cellRatio >= 0.5 && cellRatio <= 2.0 &&
+                          stepRatio >= 0.5 && stepRatio <= 2.0;
+
+    double secPerCellIter = kDefaultSecPerCellIter;
+    int calibThreads = static_cast<int>(kDefaultCalibThreads);
+    double estIterations = expectedSorIterations(dx, dz);
+    if (nearLast) {
+        secPerCellIter = m_calibSecPerCellIter;
+        calibThreads = std::max(1, m_calibThreads);
+        if (m_calibSorIter > 0.0)
+            estIterations = m_calibSorIter;
+    }
+    // Скорость обратно пропорциональна числу потоков.
+    secPerCellIter *= static_cast<double>(calibThreads) / static_cast<double>(estThreads);
+
+    // Широкоугольная коррекция добавляет два БПФ на шаг — примерно 5-10 %
+    // времени на типовой сетке (замер: 256², 180 шагов, +4–8 %).
+    const bool wideAngle = paramInt(params, "wideAngle", 0) != 0;
+    const double wideFactor = wideAngle ? 1.08 : 1.0;
+    // Спектральный наклон — одно одномерное БПФ вдоль Z на шаг; включён
+    // всегда, поэтому в оценку времени входит постоянным множителем.
+    const bool spectralSlope = paramInt(params, "spectralSlope", 1) != 0;
+    const double slopeFactor = spectralSlope ? 1.08 : 1.0;
+
+    const double estSec = secPerCellIter * cells * steps * estIterations * wideFactor * slopeFactor;
+
+    const QString timeText = formatEstimate(estSec);
+
+    // Шаг в долях λ: для мелких шагов привычнее «λ/N», для крупных (например,
+    // dx = 3λ у «Черновика») — прямое «Nλ», а не «λ/0.3».
+    auto lambdaRatio = [&lambda](double step) {
+        if (step > lambda * 1.000001)
+            return QStringLiteral("%1λ").arg(step / lambda, 0, 'f', 1);
+        return QStringLiteral("λ/%1").arg(lambda / step, 0, 'f', 1);
+    };
+
+    QString note =
+        QStringLiteral("λ = %1 м · dy = %2 м (%3) · dz = %4 м (%5) · dx = %6 м (%7) · %8×%9 · %10")
+            .arg(lambda, 0, 'f', 2)
+            .arg(dy, 0, 'f', 3)
+            .arg(lambdaRatio(dy))
+            .arg(dz, 0, 'f', 3)
+            .arg(lambdaRatio(dz))
+            .arg(dx, 0, 'f', 3)
+            .arg(lambdaRatio(dx))
+            .arg(ny)
+            .arg(nz)
+            .arg(timeText);
+
+    const bool apertureDrivesY = apertureHalfY > std::max(offsetY + halfY, fresnel);
+    const bool apertureDrivesZ =
+        (antennaH + terrainAmp + apertureHalfZ) >
+        std::max(antennaH + terrainAmp + xMax * std::tan(upTilt + halfAngleZDeg * kDeg) + fresnel,
+                 2.0 * fresnel);
+    if (targetY > 0.0 && spanY > targetY + 1.0e-9)
+        note += QStringLiteral(" · ширина Y увеличена до %1 м %2")
+                    .arg(numfmt::number(spanY, 1), apertureDrivesY
+                                                       ? QStringLiteral("по апертуре источника")
+                                                       : QStringLiteral("по геометрии луча"));
+    if (targetZ > 0.0 && spanZ > targetZ + 1.0e-9)
+        note += QStringLiteral(" · высота Z увеличена до %1 м %2")
+                    .arg(numfmt::number(spanZ, 1), apertureDrivesZ
+                                                       ? QStringLiteral("по апертуре источника")
+                                                       : QStringLiteral("по геометрии луча"));
+    if (ny >= m_maxNy && dy > dyTargetUsed * 1.01)
+        note += QStringLiteral(" · Ny ограничено %1%2: шаг dy крупнее целевого")
+                    .arg(ny)
+                    .arg(m_maxNy < kHardMaxNy ? QStringLiteral(" (предел по памяти)") : QString());
+    if (nz >= m_maxNz && dz > dzTargetUsed * 1.01)
+        note += QStringLiteral(" · Nz ограничено %1%2: шаг dz крупнее целевого")
+                    .arg(nz)
+                    .arg(m_maxNz < kHardMaxNz ? QStringLiteral(" (предел по памяти)") : QString());
+    if (slopeRefined)
+        note += QStringLiteral(" · шаг уплотнён под наклон рельефа (|h_x| ≤ %1, |h_y| ≤ %2)")
+                    .arg(numfmt::number(slopes.maxSlopeX, 2), numfmt::number(slopes.maxSlopeY, 2));
+
+    // После округления сетки и ограничения Ny/Nz физическая область может
+    // оказаться уже перетяжки источника. Это главная причина «широкого»
+    // луча при узкой ДН: PML срезает хвост апертуры, и он переизлучает.
+    const double physicalHalfY = 0.5 * spanY - pml * dy;
+    const double physicalTopZ = spanZ - (pml + 1.0) * dz;
+    if (apertureHalfY > physicalHalfY + 1.0e-9)
+        note += QStringLiteral(" · апертура источника по Y требует %1 м, видимая полуширина %2 м: "
+                               "луч обрезан")
+                    .arg(numfmt::number(apertureHalfY, 1), numfmt::number(physicalHalfY, 1));
+    if (antennaH + terrainAmp + apertureHalfZ > physicalTopZ + 1.0e-9)
+        note += QStringLiteral(" · апертура источника по Z требует %1 м, видимый верх %2 м: "
+                               "луч обрезан")
+                    .arg(numfmt::number(antennaH + terrainAmp + apertureHalfZ, 1),
+                         numfmt::number(physicalTopZ, 1));
+
+    // Из чего сложилась цифра времени: видно и предполагаемое число
+    // итераций, и привязана ли оценка к замерам на этом ПК.
+    const QString basis = nearLast
+                              ? QStringLiteral("по замеру этого ПК")
+                              : (m_calibSecPerCellIter > 0.0 ? QStringLiteral("типовая оценка")
+                                                             : QStringLiteral("первая оценка"));
+    note += QStringLiteral(" · SOR ≈ %1 итер./шаг, %2").arg(std::lround(estIterations)).arg(basis);
+
+    out[QStringLiteral("lambda")] = lambda;
+    out[QStringLiteral("dy")] = dy;
+    out[QStringLiteral("dz")] = dz;
+    out[QStringLiteral("dx")] = dx;
+    out[QStringLiteral("ny")] = ny;
+    out[QStringLiteral("nz")] = nz;
+    out[QStringLiteral("targetSpanY")] = spanY;
+    out[QStringLiteral("targetHeightZ")] = spanZ;
+    out[QStringLiteral("steps")] = steps;
+    out[QStringLiteral("estSec")] = estSec;
+    out[QStringLiteral("maxNy")] = m_maxNy;
+    out[QStringLiteral("maxNz")] = m_maxNz;
+    out[QStringLiteral("memoryNote")] = m_memoryNote;
+    out[QStringLiteral("note")] = note;
+
+    return out;
+}
+
+QVariantMap FieldBackend::advise(const QVariantMap& params) const
+{
+    QVariantMap out;
+    pwe::SolverConfig cfg;
+    QString error;
+    if (!configFromParams(params, cfg, nullptr, nullptr, &error, true)) {
+        out.insert(QStringLiteral("ok"), false);
+        out.insert(QStringLiteral("error"), error);
+        out.insert(QStringLiteral("note"), QString());
+        return out;
+    }
+
+    const pwe::SolverAdvice a = pwe::adviseSolver(cfg);
+    QStringList lines;
+    // Пояснения, которые не требуют действий: их показываем нейтральным
+    // цветом, а не значком «не оптимально».
+    QStringList info;
+
+    // Широкоугольная коррекция: угол за пределами параксиальной модели.
+    if (a.wideAngleNeeded && !cfg.wideAngle) {
+        const QString phase = (a.phaseErrorDeg > 9999.0) ? QStringLiteral(">10 000")
+                                                         : numfmt::number(a.phaseErrorDeg, 0);
+        lines << QStringLiteral("Включите «Широкоугольную коррекцию»: угол до %1°, "
+                                "фазовая ошибка ≈ %2° за трассу.")
+                     .arg(numfmt::number(a.maxAngleDeg, 0), phase);
+    } else if (cfg.wideAngle && a.maxAngleDeg < 6.0) {
+        lines << QStringLiteral("«Широкоугольную коррекцию» можно выключить: угол до %1°, "
+                                "параксиальная модель здесь точна.")
+                     .arg(numfmt::number(a.maxAngleDeg, 0));
+    }
+
+    // PML: подавление на расчётном угле. Слабее 20 дБ — заметные отражения.
+    if (a.pmlWeak) {
+        QString text;
+        if (a.pmlWidth <= 0) {
+            text = QStringLiteral("PML отключён: на границах области будут отражения. "
+                                  "Задайте 16 узлов или включите автонастройку.");
+        } else {
+            text = QStringLiteral("PML: %1 узлов, сила %2 дают подавление ≈ %3 дБ на угле %4° — "
+                                  "возможны заметные отражения от границ")
+                       .arg(a.pmlWidth)
+                       .arg(numfmt::number(a.pmlStrength, 1))
+                       .arg(numfmt::number(-a.pmlSuppressionDb, 0))
+                       .arg(numfmt::number(a.pmlAngleDeg, 0));
+            if (!a.pmlAuto) {
+                text += QStringLiteral(". Автонастройка: %1 узлов, сила %2 (≈ %3 дБ)")
+                            .arg(a.pmlWidthTuned)
+                            .arg(numfmt::number(a.pmlStrengthTuned, 1))
+                            .arg(numfmt::number(-a.pmlTunedDb, 0));
+            } else {
+                text += QStringLiteral(". Увеличьте ширину слоя или размер области");
+            }
+            text += QStringLiteral(".");
+        }
+        lines << text;
+    }
+
+    // Апертура источника — не то же, что луч на конце трассы. Узкая ДН
+    // означает широкую перетяжку λ/(π·θ); если она не помещается в видимую
+    // область, боковой PML срезает хвост, и на карте луч кажется шире и
+    // ярче, чем должен. Это особенно заметно на первых срезах.
+    if (a.sourceApertureClippedY || a.sourceApertureClippedZ) {
+        QStringList parts;
+        if (a.sourceApertureClippedY)
+            parts << QStringLiteral("по Y 1/e-полуширина %1 м, с запасом на хвост нужно %2 м, "
+                                    "видимая полуширина %3 м")
+                         .arg(numfmt::number(a.sourceApertureHalfYM, 1),
+                              numfmt::number(2.0 * a.sourceApertureHalfYM, 1),
+                              numfmt::number(a.physicalHalfYM, 1));
+        if (a.sourceApertureClippedZ)
+            parts << QStringLiteral("по Z верх апертуры с запасом %1 м (1/e-полуширина %2 м), "
+                                    "видимый верх %3 м")
+                         .arg(numfmt::number(a.sourceApertureTopZM, 1),
+                              numfmt::number(a.sourceApertureHalfZM, 1),
+                              numfmt::number(a.physicalTopZM, 1));
+        lines << QStringLiteral("Апертура источника шире видимой области (%1): PML срежет "
+                                "луч, и на карте он расплывётся. Увеличьте область, шаг "
+                                "сетки или включите авто-сетку.")
+                     .arg(parts.join(QStringLiteral("; ")));
+    } else if (cfg.antenna.pattern != pwe::AntennaPattern::CosinePower) {
+        // Обрезки нет, но луч может быть ещё в ближней зоне: перетяжка
+        // источника сравнима с шириной луча на конце трассы. Тогда на всей
+        // карте видна почти нерасходящаяся колонна шириной ≈ 2·w0, и
+        // «ширина луча» визуально не соответствует углу. Это не дефект, но
+        // без пояснения выглядит как ошибка.
+        const double halfYRad = std::max(cfg.antenna.beamWidthYDeg, 1.0e-3) * pwe::kPi / 180.0;
+        const double geomHalfY = std::max(cfg.xMax - cfg.x0, 0.0) * std::tan(halfYRad);
+        const double w0 = a.sourceApertureHalfYM;
+        const double farFieldM = pwe::kPi * w0 * w0 * cfg.frequencyHz / pwe::kSpeedOfLight;
+        if (geomHalfY > 1.0e-9 && w0 > 1.5 * geomHalfY) {
+            info << QStringLiteral(
+                        "Луч %1° на трассе %2 м ещё в ближней зоне: перетяжка у источника "
+                        "≈ %3 м (w0 = λ/(π·θ)), дальняя зона — от ≈ %4 м. Поэтому у "
+                        "источника луч шире θ·x; на карте это апертура, а не ошибка сетки.")
+                        .arg(numfmt::number(cfg.antenna.beamWidthYDeg, 1),
+                             numfmt::number(std::max(cfg.xMax - cfg.x0, 0.0), 0),
+                             numfmt::number(w0, 1), numfmt::number(farFieldM, 0));
+        }
+    }
+
+    // Луч на конце трассы — не то же, что апертура источника: узкая ДН даёт
+    // широкую перетяжку у источника, но на дальних срезах ширина задаётся
+    // углом. Если она не помещается в видимую область, поглощающий слой режет
+    // основной лепесток: на дальних срезах поле у входа в слой сравнимо с
+    // максимумом, и карта определяется тем, что слой поглотил.
+    if (a.beamClippedY || a.beamClippedZ) {
+        QStringList parts;
+        if (a.beamClippedY)
+            parts << QStringLiteral("по Y полуширина %1 м, видимая %2 м")
+                         .arg(numfmt::number(a.beamHalfYM, 1), numfmt::number(a.physicalHalfYM, 1));
+        if (a.beamClippedZ)
+            parts << QStringLiteral("по Z верх %1 м, видимый %2 м")
+                         .arg(numfmt::number(a.beamTopZM, 1), numfmt::number(a.physicalTopZM, 1));
+        lines << QStringLiteral("Луч на конце трассы шире видимой области (%1): поглощающий слой "
+                                "режет основной лепесток, и дальние срезы будут определяться "
+                                "поглощением, а не физикой. Увеличьте область или включите "
+                                "авто-сетку.")
+                     .arg(parts.join(QStringLiteral("; ")));
+    }
+
+    out.insert(QStringLiteral("ok"), true);
+    out.insert(QStringLiteral("maxSlopeDeg"), a.maxSlopeDeg);
+    out.insert(QStringLiteral("maxSlopeYDeg"), a.maxSlopeYDeg);
+    out.insert(QStringLiteral("slopeShearM"), a.slopeShearM);
+    out.insert(QStringLiteral("slopeLossDb"), a.slopeLossDb);
+    out.insert(QStringLiteral("spectralSlopeNeeded"), a.spectralSlopeNeeded);
+    out.insert(QStringLiteral("spectralSlopeCritical"), a.spectralSlopeCritical);
+    out.insert(QStringLiteral("maxAngleDeg"), a.maxAngleDeg);
+    out.insert(QStringLiteral("phaseErrorDeg"), a.phaseErrorDeg);
+    out.insert(QStringLiteral("rayShiftM"), a.rayShiftM);
+    out.insert(QStringLiteral("wideAngleNeeded"), a.wideAngleNeeded);
+    out.insert(QStringLiteral("wideAngleCritical"), a.wideAngleCritical);
+    out.insert(QStringLiteral("pmlAuto"), a.pmlAuto);
+    out.insert(QStringLiteral("pmlWidth"), a.pmlWidth);
+    out.insert(QStringLiteral("pmlStrength"), a.pmlStrength);
+    out.insert(QStringLiteral("pmlSuppressionDb"), a.pmlSuppressionDb);
+    out.insert(QStringLiteral("pmlWeak"), a.pmlWeak);
+    out.insert(QStringLiteral("pmlCritical"), a.pmlCritical);
+    out.insert(QStringLiteral("beamHalfYM"), a.beamHalfYM);
+    out.insert(QStringLiteral("beamTopZM"), a.beamTopZM);
+    out.insert(QStringLiteral("beamClippedY"), a.beamClippedY);
+    out.insert(QStringLiteral("beamClippedZ"), a.beamClippedZ);
+    out.insert(QStringLiteral("note"), lines.join(QStringLiteral("\n")));
+    out.insert(QStringLiteral("info"), info.join(QStringLiteral("\n")));
+    return out;
+}
+
+QVariantMap FieldBackend::checkSlices(const QString& text, double xMax) const
+{
+    const SliceParse p = parseSliceText(text, xMax);
+
+    QVariantMap out;
+    out.insert(QStringLiteral("validCount"), static_cast<int>(p.inRange.size()));
+    out.insert(QStringLiteral("fallback"), p.inRange.empty());
+
+    QVariantList outOfRange;
+    for (double v : p.outOfRange)
+        outOfRange << v;
+    out.insert(QStringLiteral("outOfRange"), outOfRange);
+    out.insert(QStringLiteral("invalid"), p.invalid);
+
+    QStringList sentences;
+    if (!p.outOfRange.empty()) {
+        QStringList list;
+        for (double v : p.outOfRange)
+            list << numfmt::number(v, 1);
+        QString sentence = QStringLiteral("Срезы %1 больше дальности %2 м — будут пропущены.")
+                               .arg(list.join(QStringLiteral(", ")))
+                               .arg(numfmt::number(xMax, 1));
+        if (p.inRange.empty()) {
+            sentence +=
+                QStringLiteral(" Останется только срез на %1 м.").arg(numfmt::number(xMax, 1));
+        }
+        sentences << sentence;
+    }
+    if (!p.invalid.isEmpty()) {
+        sentences << QStringLiteral("Не удалось разобрать: %1 — пропущены.")
+                         .arg(p.invalid.join(QStringLiteral(", ")));
+    }
+    if (p.duplicates > 0) {
+        sentences << QStringLiteral("Повторяющиеся срезы (%1) — учтены по одному разу.")
+                         .arg(p.duplicates);
+    }
+    if (p.truncated > 0) {
+        sentences << QStringLiteral("Срезов больше %1 — лишние %2 пропущены.")
+                         .arg(kMaxSlices)
+                         .arg(p.truncated);
+    }
+
+    out.insert(QStringLiteral("warning"), sentences.join(QLatin1Char(' ')));
+    return out;
+}
+
+QVariantMap FieldBackend::gridInfo(double targetSpanY, double targetHeightZ, double dy, double dz,
+                                   int pmlWidth, bool autoPml) const
+{
+    QVariantMap out;
+
+    const int kMaxNy = m_maxNy;
+    const int kMaxNz = m_maxNz;
+
+    if (!std::isfinite(targetSpanY))
+        targetSpanY = 1.0e-3;
+    if (!std::isfinite(targetHeightZ))
+        targetHeightZ = 1.0e-3;
+    if (!std::isfinite(dy))
+        dy = 1.0e-4;
+    if (!std::isfinite(dz))
+        dz = 1.0e-4;
+
+    const double spanYTarget = std::clamp(targetSpanY, 1.0e-3, 1.0e6);
+    const double spanZTarget = std::clamp(targetHeightZ, 1.0e-3, 1.0e6);
+    dy = std::clamp(dy, 1.0e-4, 100.0);
+    dz = std::clamp(dz, 1.0e-4, 100.0);
+    const int pml = std::clamp(pmlWidth, 0, 48);
+
+    auto countFor = [](double span, double step, int maxCount) {
+        const double raw = std::ceil(span / step - 1.0e-9);
+        const int wanted =
+            static_cast<int>(std::clamp(std::isfinite(raw) ? raw : 4096.0, 16.0, 4096.0));
+        const int lo = std::min(16, maxCount);
+        return std::clamp(nextPow2(wanted), lo, maxCount);
+    };
+
+    const int ny = countFor(spanYTarget, dy, kMaxNy);
+    const int nz = countFor(spanZTarget, dz, kMaxNz);
+
+    // Физический диапазон узлов: y_j = (j - ny/2)·dy, поэтому узлы занимают
+    // (ny-1)·dy, а не ny·dy. По этому диапазону растягивается и DEM, поэтому
+    // показываем именно его. Для проверки достижения цели оставляем номинальный
+    // размер области ny·dy: узлы на одну ячейку короче, но цель меряется по
+    // области вместе с внешней границей ячейки.
+    const double spanY = static_cast<double>(ny - 1) * dy;
+    const double spanZ = static_cast<double>(nz - 1) * dz;
+    const double nominalY = static_cast<double>(ny) * dy;
+    const double nominalZ = static_cast<double>(nz) * dz;
+    // При авто-PML фактическая ширина выбирается в tunePml и может быть
+    // больше ручного pmlWidth. Для видимой части берём верхнюю границу,
+    // которую допускает эта же геометрия сетки: меньшее фактическое значение
+    // оставит ещё больше видимой области. Оценка получается осторожной —
+    // фактический слой не шире этого предела.
+    const int autoPmlMax = pwe::pmlMaxWidth(ny, nz);
+    const int usedPml = autoPml ? autoPmlMax : pml;
+    const double visibleY = spanY - 2.0 * usedPml * dy;
+    const double visibleZ = spanZ - usedPml * dz;
+
+    QStringList problems;
+    const QString capCauseY =
+        m_maxNy < kHardMaxNy ? QStringLiteral(" (предел по памяти)") : QString();
+    const QString capCauseZ =
+        m_maxNz < kHardMaxNz ? QStringLiteral(" (предел по памяти)") : QString();
+    if (nominalY + 1.0e-9 < spanYTarget) {
+        problems
+            << QStringLiteral(
+                   "Ширина по Y не достигнута: Ny ограничено %1%2, фактически %3 м вместо %4 м. "
+                   "Увеличьте шаг dy.")
+                   .arg(kMaxNy)
+                   .arg(capCauseY)
+                   .arg(numfmt::number(nominalY, 2), numfmt::number(spanYTarget, 2));
+    }
+    if (nominalZ + 1.0e-9 < spanZTarget) {
+        problems
+            << QStringLiteral(
+                   "Высота по Z не достигнута: Nz ограничено %1%2, фактически %3 м вместо %4 м. "
+                   "Увеличьте шаг dz.")
+                   .arg(kMaxNz)
+                   .arg(capCauseZ)
+                   .arg(numfmt::number(nominalZ, 2), numfmt::number(spanZTarget, 2));
+    }
+    if (visibleY <= 1.0e-9) {
+        problems << QStringLiteral(
+            "PML по Y занимает всю ширину области — видимой части не осталось. "
+            "Увеличьте целевую ширину или уменьшите шаг dy.");
+    }
+    if (visibleZ <= 1.0e-9) {
+        problems << QStringLiteral(
+            "PML по Z занимает всю высоту области — видимой части не осталось. "
+            "Увеличьте целевую высоту или уменьшите шаг dz.");
+    }
+
+    out[QStringLiteral("ny")] = ny;
+    out[QStringLiteral("nz")] = nz;
+    out[QStringLiteral("maxNy")] = m_maxNy;
+    out[QStringLiteral("maxNz")] = m_maxNz;
+    out[QStringLiteral("memoryNote")] = m_memoryNote;
+    out[QStringLiteral("spanY")] = spanY;
+    out[QStringLiteral("spanZ")] = spanZ;
+    out[QStringLiteral("visibleY")] = std::max(visibleY, 0.0);
+    out[QStringLiteral("visibleZ")] = std::max(visibleZ, 0.0);
+    out[QStringLiteral("summary")] = QStringLiteral("Отсчёты: Ny = %1 · Nz = %2. Фактически: Y = "
+                                                    "%3 м (видимая %4 м), Z = %5 м (видимая %6 м).")
+                                         .arg(ny)
+                                         .arg(nz)
+                                         .arg(numfmt::number(spanY, 1))
+                                         .arg(numfmt::number(std::max(visibleY, 0.0), 1))
+                                         .arg(numfmt::number(spanZ, 1))
+                                         .arg(numfmt::number(std::max(visibleZ, 0.0), 1));
+    out[QStringLiteral("warning")] = problems.join(QLatin1Char(' '));
+
+    return out;
+}
+
+QVariantMap FieldBackend::terrainFileInfo(const QString& path) const
+{
+    QVariantMap out;
+
+    // Для проверки размеры области не важны: диапазон высот от растяжения
+    // не зависит, поэтому грузим в единичную область. Результат кэшируется:
+    // сведения запрашивают при выборе файла, а не на каждое изменение.
+    // Примечание о масштабировании здесь отключено: область 1 × 1 м —
+    // условная, и предупреждение «сетка файла … масштабирована» было бы
+    // ложным. При запуске расчёта оно попадает в журнал (см. start()).
+    const terrainfile::Result loaded =
+        loadTerrainCached(path, 1.0, 1.0, static_cast<int>(m_maxCells),
+                          std::numeric_limits<double>::quiet_NaN(), false);
+
+    out[QStringLiteral("ok")] = loaded.ok;
+    if (!loaded.ok) {
+        out[QStringLiteral("error")] = loaded.error;
+        return out;
+    }
+
+    double hMin = 1.0e300;
+    double hMax = -1.0e300;
+    for (const double v : loaded.field->h) {
+        hMin = std::min(hMin, v);
+        hMax = std::max(hMax, v);
+    }
+    if (!(hMax > hMin))
+        hMax = hMin;
+
+    QString summary = QStringLiteral("%1 · %2 × %3 · h = %4…%5 м")
+                          .arg(loaded.format)
+                          .arg(loaded.field->nx)
+                          .arg(loaded.field->ny)
+                          .arg(numfmt::number(hMin, 2), numfmt::number(hMax, 2));
+    if (!loaded.notes.isEmpty())
+        summary += QStringLiteral(" · ") + loaded.notes.join(QStringLiteral("; "));
+
+    out[QStringLiteral("format")] = loaded.format;
+    out[QStringLiteral("nx")] = loaded.field->nx;
+    out[QStringLiteral("ny")] = loaded.field->ny;
+    out[QStringLiteral("minHeight")] = hMin;
+    out[QStringLiteral("maxHeight")] = hMax;
+    // Авто-сетка берёт верхнюю границу рельефа именно как абсолютную высоту:
+    // антенна стоит на h(0,0) + h_a, поэтому область должна быть выше hMax.
+    out[QStringLiteral("range")] = hMax - hMin;
+    out[QStringLiteral("notes")] = loaded.notes.join(QStringLiteral("; "));
+    out[QStringLiteral("summary")] = summary;
+
+    return out;
+}
+
+void FieldBackend::setAutoRange(bool enabled)
+{
+    if (m_autoRange == enabled)
+        return;
+
+    m_autoRange = enabled;
+    emit autoRangeChanged();
+    rebuildSlice();
+}
+
+void FieldBackend::setDynamicRangeDb(int db)
+{
+    db = std::clamp(db, 10, 120);
+    if (m_dynamicRangeDb == db)
+        return;
+
+    m_dynamicRangeDb = db;
+    emit dynamicRangeChanged();
+    if (!m_slices.empty() || (m_previewSlice && !m_sliceData.isEmpty()))
+        rebuildSlice();
+}
+
+void FieldBackend::setDisplayRange(double lo, double hi)
+{
+    if (!std::isfinite(lo) || !std::isfinite(hi) || !std::isfinite(hi - lo) || !(hi > lo))
+        return;
+
+    const bool wasAuto = m_autoRange;
+    m_autoRange = false;
+    m_rangeMin = lo;
+    m_rangeMax = hi;
+
+    if (wasAuto)
+        emit autoRangeChanged();
+    emit rangeChanged();
+    rebuildSlice();
+}
+
+void FieldBackend::setRunning(bool value)
+{
+    if (m_running == value)
+        return;
+    m_running = value;
+    emit runningChanged();
+}
+
+void FieldBackend::setPaused(bool value)
+{
+    if (m_paused == value)
+        return;
+    m_paused = value;
+    emit pausedChanged();
+}
+
+void FieldBackend::setProgress(double value)
+{
+    value = std::clamp(value, 0.0, 1.0);
+    if (std::abs(m_progress - value) < 1.0e-9)
+        return;
+    m_progress = value;
+    emit progressChanged();
+    updateEta(value);
+}
+
+void FieldBackend::updateEta(double fraction)
+{
+    if (!m_running || !m_etaTimer.isValid())
+        return;
+
+    // Решатель при дроблении шага по X продолжает с того же места, но темп
+    // меняется. Прошедшее время продолжает копиться: это время всего прогона,
+    // и в конце оно совпадёт с итогом в сведениях о расчёте. Заново начинается
+    // только оценка остатка — при уменьшении доли или по сообщению о
+    // продолжении с новым шагом.
+    if (fraction + 0.02 < m_etaLastFraction) {
+        m_etaBaseSec = elapsedSeconds();
+        m_etaLastFraction = fraction;
+        m_etaSec = -1.0;
+        setEtaText(QString());
+        updateElapsed();
+        return;
+    }
+    m_etaLastFraction = fraction;
+
+    // По первым процентам оценка слишком шумная (сказывается подготовка
+    // сетки и источника), поэтому показываем её после ~2 с текущего прохода.
+    const double passSec = std::max(0.0, elapsedSeconds() - m_etaBaseSec);
+    if (fraction < 0.01 || fraction >= 1.0 || passSec < 2.0)
+        return;
+
+    const double eta = passSec * (1.0 - fraction) / fraction;
+    if (!std::isfinite(eta) || eta < 0.0)
+        return;
+
+    // Сглаживание: шаги по X идут неравномерно (SOR на сложном рельефе
+    // требует больше итераций), и без него цифра дёргалась бы на каждом
+    // сообщении решателя.
+    m_etaSec = (m_etaSec < 0.0) ? eta : 0.8 * m_etaSec + 0.2 * eta;
+    setEtaText(QStringLiteral("Осталось ~%1").arg(formatEta(m_etaSec)));
+}
+
+void FieldBackend::setEtaText(const QString& value)
+{
+    if (m_etaText == value)
+        return;
+    m_etaText = value;
+    emit etaTextChanged();
+}
+
+double FieldBackend::elapsedSeconds() const
+{
+    // Время всего прогона с учётом пауз: таймер не перезапускается при
+    // дроблении шага, поэтому счётчик «Прошло» только растёт.
+    if (!m_etaTimer.isValid())
+        return 0.0;
+    qint64 pausedMs = m_pausedMs;
+    if (m_paused)
+        pausedMs += m_etaTimer.elapsed() - m_pauseStartMs;
+    return static_cast<double>(std::max<qint64>(0, m_etaTimer.elapsed() - pausedMs)) / 1000.0;
+}
+
+void FieldBackend::updateElapsed()
+{
+    if (!m_running || !m_etaTimer.isValid())
+        return;
+    setElapsedText(QStringLiteral("Прошло %1").arg(formatEta(elapsedSeconds())));
+}
+
+void FieldBackend::setElapsedText(const QString& value)
+{
+    if (m_elapsedText == value)
+        return;
+    m_elapsedText = value;
+    emit elapsedTextChanged();
+}
+
+void FieldBackend::setStatus(const QString& value)
+{
+    if (m_status == value)
+        return;
+    m_status = value;
+    emit statusChanged();
+}
+
+void FieldBackend::setErrorText(const QString& value)
+{
+    if (m_errorText == value)
+        return;
+    m_errorText = value;
+    emit errorTextChanged();
+}
+
+void FieldBackend::onFinished(pwe::SolverResult&& result)
+{
+    m_clockTimer.stop();
+    // Итоговое время берём из результата: оно не включает паузы и совпадает
+    // со строкой в сведениях о прогоне.
+    setElapsedText(QStringLiteral("Прошло %1").arg(formatEta(result.elapsedSec)));
+    setPaused(false);
+    m_pause = false;
+    setProgress(1.0);
+    setEtaText(QString());
+    m_etaSec = -1.0;
+    // Живые кадры больше не нужны: дальше показываем только готовые срезы
+    // (или оставляем последний кадр, если расчёт отменён).
+    {
+        std::lock_guard<std::mutex> lock(m_liveMutex);
+        m_liveIncoming.reset();
+    }
+
+    if (!result.ok && result.slices.empty()) {
+        // Готовых срезов нет: запланированные подписи тоже убираем, иначе
+        // список предлагал бы срезы, которых не будет.
+        if (!m_sliceLabels.isEmpty()) {
+            m_sliceLabels.clear();
+            emit sliceLabelsChanged();
+            emit sliceIndexChanged();
+        }
+        if (!result.canceled) {
+            // Расчёт разошёлся или упал: последний живой кадр — не решение,
+            // его нельзя оставлять на карте как результат.
+            m_previewSlice.reset();
+            m_sliceData.clear();
+            m_sliceExact.clear();
+            m_sliceTerrain.clear();
+            ++m_sliceRevision;
+            m_summary.clear();
+            m_summaryDetail.clear();
+            if (!m_warningText.isEmpty()) {
+                m_warningText.clear();
+                emit warningTextChanged();
+            }
+            emit sliceDataChanged();
+            emit sliceRevisionChanged();
+            emit summaryChanged();
+            emit summaryDetailChanged();
+        } else if (!m_sliceData.isEmpty()) {
+            // Остановили расчёт: последний кадр оставляем на карте, но он
+            // уже не «живой» — снимаем пометку, иначе карта врёт про
+            // продолжающийся счёт.
+            m_sliceData.insert(QStringLiteral("preview"), false);
+            emit sliceDataChanged();
+        }
+        setStatus(result.canceled ? QStringLiteral("Отменено") : QStringLiteral("Ошибка"));
+        // Отмена — не ошибка: статус уже говорит «Отменено», а красный текст
+        // ошибки путал бы её с настоящим сбоем расчёта.
+        setErrorText(result.canceled ? QString() : QString::fromStdString(result.error));
+        {
+            std::ostringstream os;
+            os << "Расчёт завершён без срезов: статус=" << m_status.toStdString()
+               << ", отменён=" << (result.canceled ? 1 : 0);
+            if (!m_errorText.isEmpty())
+                os << "; ошибка: " << m_errorText.toStdString();
+            pwe::logging::write(result.canceled ? "INFO" : "WARN", os.str());
+        }
+        setRunning(false);
+        return;
+    }
+
+    m_slices = std::move(result.slices);
+    m_sliceIndex = 0;
+    // Готовые срезы заменили живой кадр: профили должны строиться по ним, а
+    // не по последнему предварительному кадру (он остаётся только при
+    // остановке без срезов, см. ветку выше).
+    if (!m_slices.empty())
+        m_previewSlice.reset();
+
+    // Фактические параметры PML последнего расчёта: при автонастройке —
+    // подобранные, иначе заданные вручную. Строка показывается в панели
+    // «Почва и PML» и используется предупреждением о широкоугольной коррекции.
+    m_pmlWidthUsed = result.pml.width;
+    // Оценка настроек этого прогона: по ней видно, не слаб ли PML, с которым
+    // реально считали, и нужны ли были опции. Считается по тем же формулам,
+    // что и подсказка до запуска (см. advise).
+    m_advice = pwe::adviseSolver(m_config);
+    m_runHintsValid = true;
+    {
+        QString pmlText;
+        if (result.pml.width <= 0) {
+            pmlText = QStringLiteral("PML отключён");
+        } else if (result.pml.enabled) {
+            pmlText = QStringLiteral("Авто PML: %1 узлов, сила %2, расчётный угол %3°")
+                          .arg(result.pml.width)
+                          .arg(numfmt::number(result.pml.strength, 1))
+                          .arg(numfmt::number(result.pml.designAngleDeg, 0));
+        } else {
+            pmlText = QStringLiteral("PML: %1 узлов, сила %2")
+                          .arg(result.pml.width)
+                          .arg(numfmt::number(result.pml.strength, 1));
+        }
+        if (result.pml.width > 0) {
+            pmlText += QStringLiteral(", подавление ≈ %1 дБ")
+                           .arg(numfmt::number(-m_advice.pmlSuppressionDb, 0));
+        }
+        if (m_pmlUsedText != pmlText) {
+            m_pmlUsedText = pmlText;
+            emit pmlUsedTextChanged();
+        }
+    }
+
+    // Калибровка оценки времени для авто-сетки: сколько реально стоит одна
+    // итерация SOR на ячейку на этом ПК. Берём только состоявшийся расчёт:
+    // у отменённого или разошедшегося время включает повторы и не показательно.
+    {
+        const double cells =
+            static_cast<double>(m_config.grid.ny) * static_cast<double>(m_config.grid.nz);
+        const double denom = static_cast<double>(result.steps) * cells * result.avgSorIterations;
+        if (result.ok && denom > 0.0 && result.elapsedSec > 0.05 && m_config.grid.dz > 0.0) {
+            const double rate = result.elapsedSec / denom;
+            // Сглаживаем только замеры на сетке того же масштаба: у 256² и
+            // 512² стоимость итерации различается из-за кэша, и смешивать
+            // их нельзя. При смене масштаба начинаем заново.
+            const double cellRatio = (m_calibCells > 0.0) ? cells / m_calibCells : 0.0;
+            const bool sameScale = cellRatio >= 0.5 && cellRatio <= 2.0;
+            m_calibSecPerCellIter = (m_calibSecPerCellIter > 0.0 && sameScale)
+                                        ? 0.7 * m_calibSecPerCellIter + 0.3 * rate
+                                        : rate;
+            m_calibThreads = std::max(1, result.threads);
+            m_calibSorIter = result.avgSorIterations;
+            m_calibDxOverDz = m_config.dx / m_config.grid.dz;
+            m_calibCells = cells;
+        }
+    }
+
+    m_sliceLabels.clear();
+    for (const pwe::FieldSlice& slice : m_slices)
+        m_sliceLabels << QStringLiteral("x = %1 м").arg(numfmt::number(slice.x, 1));
+
+    m_runInfo = QStringLiteral("λ = %1 м · %2 шагов · SOR %3 итер./шаг · %4 с · потоков: %5")
+                    .arg(numfmt::number(result.wavelength, 3))
+                    .arg(result.steps)
+                    .arg(numfmt::number(result.avgSorIterations, 1))
+                    .arg(numfmt::number(result.elapsedSec, 2))
+                    .arg(result.threads);
+
+    // Если шаг по X пришлось дробить или уменьшать целиком (крутой наклон
+    // рельефа вдоль трассы), это видно в сведениях о расчёте: иначе
+    // уменьшенный шаг выглядит как самовольная правка, а «шагов» становится
+    // больше, чем следует из xMax/dx.
+    QStringList dxNotes;
+    if (result.effectiveDx + 1.0e-12 < m_config.dx) {
+        dxNotes << QStringLiteral("номинальный шаг по X уменьшен до %1 м")
+                       .arg(numfmt::number(result.effectiveDx, 2));
+    }
+    if (result.refinedSteps > 0) {
+        dxNotes << QStringLiteral("шаг по X дроблён до %1 м (дроблений: %2)")
+                       .arg(numfmt::number(result.minDx, 3))
+                       .arg(result.refinedSteps);
+    }
+    if (!dxNotes.isEmpty())
+        m_runInfo += QStringLiteral(" · ") + dxNotes.join(QStringLiteral(", "));
+
+    if (m_config.earthRadiusFactor > 0.0) {
+        const double reffKm = m_config.earthRadiusFactor * pwe::kEarthRadius / 1000.0;
+        m_runInfo += QStringLiteral(" · рефракция: R_eff = %1 R⊕ (%2 км), "
+                                    "M₀ = %3 M-ед., dM/dz = %4 M-ед./км")
+                         .arg(numfmt::number(m_config.earthRadiusFactor, 2))
+                         .arg(numfmt::number(reffKm, 0))
+                         .arg(numfmt::number(m_config.refractivityM0, 0))
+                         .arg(numfmt::number(1.0e6 / reffKm, 0));
+    }
+
+    if (m_config.wideAngle)
+        m_runInfo += QStringLiteral(" · широкоугольная коррекция (split-step, до ~45°)");
+
+    if (m_config.spectralSlope)
+        m_runInfo += QStringLiteral(" · точный наклон рельефа (спектральный сдвиг)");
+
+    if (!m_liveMap)
+        m_runInfo += QStringLiteral(" · без анимации расчёта");
+
+    if (result.pml.enabled) {
+        m_runInfo += QStringLiteral(" · PML авто: %1 узлов, сила %2, θ = %3°")
+                         .arg(result.pml.width)
+                         .arg(numfmt::number(result.pml.strength, 1))
+                         .arg(numfmt::number(result.pml.designAngleDeg, 0));
+    }
+
+    if (m_config.terrain.kind == pwe::TerrainKind::HeightFile && m_config.terrain.heightField) {
+        const pwe::HeightField& f = *m_config.terrain.heightField;
+        m_runInfo += QStringLiteral(" · рельеф из файла «%1» (%2): %3 × %4, h = %5…%6 м")
+                         .arg(m_terrainFileName, m_terrainFileFormat)
+                         .arg(f.nx)
+                         .arg(f.ny)
+                         .arg(numfmt::number(f.minHeight, 2), numfmt::number(f.maxHeight, 2));
+    }
+
+    emit sliceLabelsChanged();
+    emit sliceIndexChanged();
+    emit runInfoChanged();
+
+    if (!result.ok) {
+        setStatus(result.canceled ? QStringLiteral("Отменено (частичный результат)")
+                                  : QStringLiteral("Готово (частичный результат)"));
+        // См. выше: отмена не должна выглядеть ошибкой.
+        setErrorText(result.canceled ? QString() : QString::fromStdString(result.error));
+    } else {
+        QString status = QStringLiteral("Готово");
+        if (result.refinedSteps > 0)
+            status = QStringLiteral("Готово (шаг по X дроблён до %1 м)")
+                         .arg(numfmt::number(result.minDx, 2));
+        else if (result.effectiveDx + 1.0e-12 < m_config.dx)
+            status = QStringLiteral("Готово (шаг по X уменьшен до %1 м)")
+                         .arg(numfmt::number(result.effectiveDx, 2));
+        setStatus(status);
+        setErrorText(QString());
+    }
+
+    rebuildSlice();
+
+    {
+        std::ostringstream os;
+        os << "Расчёт завершён: статус=" << m_status.toStdString() << ", ok=" << (result.ok ? 1 : 0)
+           << ", срезов=" << m_slices.size();
+        if (!m_runInfo.isEmpty())
+            os << "; " << m_runInfo.toStdString();
+        if (!m_errorText.isEmpty())
+            os << "; ошибка: " << m_errorText.toStdString();
+        pwe::logging::write(result.ok ? "INFO" : "WARN", os.str());
+    }
+
+    // Сигнал завершения отправляем последним, чтобы клиенты уже видели данные.
+    setRunning(false);
+}
+
+void FieldBackend::rebuildSlice()
+{
+    if (m_slices.empty()) {
+        // Пока идёт счёт (и на паузе, и после остановки с последним кадром)
+        // готовых срезов ещё нет, но на карте есть живой кадр. При смене
+        // величины или оси высоты его нужно пересобрать по тем же данным:
+        // опорное поле в кадре уже есть, счёт заново не нужен.
+        if (m_previewSlice && !m_sliceData.isEmpty()) {
+            rebuildSliceData(*m_previewSlice, m_running);
+            return;
+        }
+        m_sliceData.clear();
+        m_sliceExact.clear();
+        m_sliceTerrain.clear();
+        ++m_sliceRevision;
+        m_summary.clear();
+        m_summaryDetail.clear();
+        if (!m_warningText.isEmpty()) {
+            m_warningText.clear();
+            emit warningTextChanged();
+        }
+        emit sliceDataChanged();
+        emit sliceRevisionChanged();
+        emit summaryChanged();
+        emit summaryDetailChanged();
+        return;
+    }
+
+    m_sliceIndex = std::clamp(m_sliceIndex, 0, static_cast<int>(m_slices.size()) - 1);
+    rebuildSliceData(m_slices[m_sliceIndex], false);
+}
+
+void FieldBackend::onLiveSlice()
+{
+    std::shared_ptr<const pwe::FieldSlice> slice;
+    {
+        std::lock_guard<std::mutex> lock(m_liveMutex);
+        slice = std::move(m_liveIncoming);
+        // Флаг снимаем вместе с изъятием кадра, под тем же мьютексом: кадр,
+        // пришедший во время сборки, снова поставит событие и не потеряется.
+        m_liveQueued = false;
+    }
+
+    if (!slice || !m_running)
+        return;
+    // Последний показанный кадр запоминаем отдельно от очереди: на паузе
+    // новых кадров нет, а профиль по видимому на карте сечению построить
+    // нужно (см. profile).
+    m_previewSlice = slice;
+    rebuildSliceData(*slice, true);
+}
+
+void FieldBackend::rebuildSliceData(const pwe::FieldSlice& slice, bool preview)
+{
+    // Значения для текущего режима: поле уже посчитано, F получается
+    // вычитанием опорного поля, потери — из поля и максимума опорного.
+    // Пересчёт счёта не нужен.
+    //
+    // В статистику идут ТОЧНЫЕ значения (exactValue), а не обрезанные по
+    // шкале: обрезка — свойство растра, и сводка не должна выдавать
+    // «макс +40 дБ» там, где на самом деле +46.
+    const size_t cellCount = slice.values.size();
+    // Рельеф среза и нуль абсолютной высоты Z: по ним valueAt и профили
+    // переводят абсолютную высоту в Z′ (и обратно), не разбирая QVariantList
+    // на каждую точку.
+    m_sliceTerrain = slice.terrain;
+    m_groundDatum = m_terrainGlobalMin;
+    // Буферы переиспользуются между кадрами живой карты: на 512² это
+    // несколько мегабайт, которые иначе выделялись бы на каждый кадр.
+    std::vector<float>& disp = m_dispScratch;
+    disp.resize(cellCount);
+    m_sliceExact.resize(cellCount);
+    std::vector<double>& stats = m_statsScratch;
+    stats.clear();
+    stats.reserve(cellCount);
+    // Положение минимума и максимума на срезе. Сводка показывает только
+    // числа, а одиночный провал вдали от луча мышью не найти: без координат
+    // минимум −85 дБ выглядит ошибкой, хотя это одна ячейка в слабом
+    // интерференционном поле. Храним индексы вместе со статистикой.
+    size_t iMin = 0;
+    size_t iMax = 0;
+    double bestMin = 0.0;
+    double bestMax = 0.0;
+    bool haveExtremes = false;
+    for (size_t i = 0; i < cellCount; ++i) {
+        const double exact = exactValue(slice, i);
+        m_sliceExact[i] = exact;
+        // Не определённое значение помечаем NaN: растр покажет там «нет
+        // данных», а не самую низкую краску шкалы. Иначе область вне луча
+        // не отличить от законных −70 дБ у нижней границы легенды.
+        disp[i] = (exact > -1.0e29) ? static_cast<float>(displayFromExact(exact))
+                                    : std::numeric_limits<float>::quiet_NaN();
+        bool include = (exact > -119.0);
+        if (m_config.mode == pwe::DisplayMode::LossDb && slice.hasReference) {
+            // Ячейки, упёршиеся в потолок ослабления (120 дБ), — это
+            // численный шум в глубокой тени; в статистику их не берём, как
+            // и −120 дБ в режиме поля.
+            if (slice.refMaxDb - slice.values[i] >= 120.0)
+                include = false;
+        }
+        if (!include)
+            continue;
+        stats.push_back(exact);
+        if (!haveExtremes) {
+            bestMin = bestMax = exact;
+            iMin = iMax = i;
+            haveExtremes = true;
+        } else {
+            if (exact < bestMin) {
+                bestMin = exact;
+                iMin = i;
+            }
+            if (exact > bestMax) {
+                bestMax = exact;
+                iMax = i;
+            }
+        }
+    }
+    // Точные статистики среза. Храним локально, а не в FieldSlice: живой
+    // кадр приходит как shared_ptr<const> и менять его нельзя.
+    double dataMin = -120.0;
+    double dataMax = 0.0;
+    double dataMean = -120.0;
+    double dataP01 = -120.0;
+    double dataP99 = 0.0;
+    // Края подписи-сводки — 0.1-й и 99.9-й процентили, а не абсолютные
+    // экстремумы. Одиночная ячейка в интерференционном нуле иначе задаёт
+    // весь «минимум» среза (в «Поле» — десятки дБ ниже луча) и выглядит
+    // ошибкой: в 1D-профили она не попадает, а на карте сливается с нижней
+    // краской шкалы. Абсолютные значения и их координаты остаются
+    // в подсказке к сводке.
+    double dataP001 = -120.0;
+    double dataP999 = 0.0;
+    if (!stats.empty()) {
+        const auto [mn, mx] = std::minmax_element(stats.begin(), stats.end());
+        dataMin = *mn;
+        dataMax = *mx;
+        double sum = 0.0;
+        for (double v : stats)
+            sum += v;
+        dataMean = sum / static_cast<double>(stats.size());
+        dataP01 = percentileOf(stats, 0.01);
+        dataP99 = percentileOf(stats, 0.99);
+        dataP001 = percentileOf(stats, 0.001);
+        dataP999 = percentileOf(stats, 0.999);
+    }
+
+    // Координаты экстремумов на срезе. Ячейка i отвечает Y = yMin + j·dy,
+    // Z′ = zMin + m·dz, где i = j·nz + m (тот же порядок, что у valueAt и
+    // профилей).
+    double minAtY = 0.0;
+    double minAtZ = 0.0;
+    double maxAtY = 0.0;
+    double maxAtZ = 0.0;
+    if (haveExtremes && slice.nz > 0) {
+        const size_t nz = static_cast<size_t>(slice.nz);
+        minAtY = slice.yMin + static_cast<double>(iMin / nz) * slice.dy;
+        minAtZ = slice.zMin + static_cast<double>(iMin % nz) * slice.dz;
+        maxAtY = slice.yMin + static_cast<double>(iMax / nz) * slice.dy;
+        maxAtZ = slice.zMin + static_cast<double>(iMax % nz) * slice.dz;
+    }
+
+    double lo = m_rangeMin;
+    double hi = m_rangeMax;
+
+    if (m_autoRange) {
+        // Диапазон кадра — его собственные 1-й и 99-й процентили, по тому же
+        // правилу, что и у готового среза. Раньше кадры накапливали общий
+        // диапазон, и первые метры (яркое поле у источника и численный ноль
+        // вне луча) растягивали шкалу на все 120 дБ: к концу трассы анимация
+        // показывала блёклую карту, а готовый срез с тем же полем — контрастную.
+        // Теперь последний кадр и готовый срез на той же дальности совпадают.
+        lo = dataP01;
+        hi = dataP99;
+
+        // Множитель ослабления в пассивной среде не может существенно
+        // превышать 0 дБ: +6 дБ — двухлучевое сложение. Положительные
+        // выбросы выше — артефакт нормировки вдали от луча, где опорное поле
+        // слабое. Но пока максимум среза лежит в физических пределах, шкала
+        // обязана его вмещать: иначе профиль показывал бы +6 дБ, а легенда
+        // обрывалась бы на +5. Процентили при этом по-прежнему отсекают
+        // одиночные выбросы (99% ячеек), а сами значения выше +6 дБ остаются
+        // за шкалой — их видно в сводке и можно открыть ручным диапазоном.
+        if (m_config.mode == pwe::DisplayMode::AttenuationDb)
+            hi = std::max(hi, std::min(dataMax, 6.0));
+
+        if (!(hi > lo)) {
+            const double center = 0.5 * (lo + hi);
+            lo = center - 1.0;
+            hi = center + 1.0;
+        }
+        lo = std::floor(lo / 5.0) * 5.0;
+        hi = std::ceil(hi / 5.0) * 5.0;
+        if (!(hi > lo))
+            hi = lo + 5.0;
+
+        if (std::abs(lo - m_rangeMin) > 1.0e-9 || std::abs(hi - m_rangeMax) > 1.0e-9) {
+            m_rangeMin = lo;
+            m_rangeMax = hi;
+            emit rangeChanged();
+        }
+    }
+
+    const QImage image = buildImage(slice, disp, lo, hi);
+
+    QVariantList terrain;
+    terrain.reserve(static_cast<int>(slice.terrain.size()));
+    double terrainMin = slice.terrain.empty() ? 0.0 : slice.terrain.front();
+    double terrainMax = terrainMin;
+    for (double h : slice.terrain) {
+        terrain << h;
+        terrainMin = std::min(terrainMin, h);
+        terrainMax = std::max(terrainMax, h);
+    }
+
+    const bool attenuation = (m_config.mode == pwe::DisplayMode::AttenuationDb);
+    const bool loss = (m_config.mode == pwe::DisplayMode::LossDb);
+
+    QVariantMap map;
+    map.insert(QStringLiteral("image"), image);
+    map.insert(QStringLiteral("x"), slice.x);
+    map.insert(QStringLiteral("ny"), slice.ny);
+    map.insert(QStringLiteral("nz"), slice.nz);
+    map.insert(QStringLiteral("dy"), slice.dy);
+    map.insert(QStringLiteral("dz"), slice.dz);
+    map.insert(QStringLiteral("yMin"), slice.yMin);
+    map.insert(QStringLiteral("yMax"), slice.yMax);
+    map.insert(QStringLiteral("zMin"), slice.zMin);
+    map.insert(QStringLiteral("zMax"), slice.zMax);
+    // Вертикальная координата карты. В режиме Z карта сдвигает каждый столбец
+    // вверх на h(y) − zDatum и рисует рельеф внизу поля; нуль Z — минимум
+    // рельефа всей поверхности, он общий для всех срезов.
+    map.insert(QStringLiteral("zAbsolute"), m_zAbsolute);
+    map.insert(QStringLiteral("zDatum"), m_groundDatum);
+    map.insert(QStringLiteral("minDb"), lo);
+    map.insert(QStringLiteral("maxDb"), hi);
+    map.insert(QStringLiteral("dataMin"), dataMin);
+    map.insert(QStringLiteral("dataMax"), dataMax);
+    map.insert(QStringLiteral("dataMean"), dataMean);
+    // Края сводки: 0.1-й и 99.9-й процентили. Абсолютные экстремумы —
+    // по-прежнему dataMin/dataMax (подсказка и кольца на карте).
+    map.insert(QStringLiteral("dataP001"), dataP001);
+    map.insert(QStringLiteral("dataP999"), dataP999);
+    // Где стоят абсолютные экстремумы: по этим координатам подпись под
+    // курсором показывает те же числа, что в подсказке к сводке.
+    map.insert(QStringLiteral("minAtY"), minAtY);
+    map.insert(QStringLiteral("minAtZ"), minAtZ);
+    map.insert(QStringLiteral("maxAtY"), maxAtY);
+    map.insert(QStringLiteral("maxAtZ"), maxAtZ);
+    map.insert(QStringLiteral("terrain"), terrain);
+    map.insert(QStringLiteral("terrainMin"), terrainMin);
+    map.insert(QStringLiteral("terrainMax"), terrainMax);
+    // Шкала полосы рельефа — по всей 2D-поверхности, а не по срезу.
+    map.insert(QStringLiteral("terrainGlobalMin"), m_terrainGlobalMin);
+    map.insert(QStringLiteral("terrainGlobalMax"), m_terrainGlobalMax);
+    map.insert(QStringLiteral("antennaHeight"), m_config.antenna.height);
+    // Физическая высота источника (h под антенной + h_a). Карта переводит
+    // её в Z′ текущего среза: z′ = sourceZ − h(x, 0). Без этого линия
+    // антенны стоит на постоянном Z′, хотя рельеф под ней меняется вдоль X.
+    map.insert(QStringLiteral("sourceZ"), m_sourceTerrainH + m_config.antenna.height);
+    map.insert(QStringLiteral("attenuation"), attenuation);
+    map.insert(QStringLiteral("loss"), loss);
+    map.insert(QStringLiteral("unit"), QStringLiteral("дБ"));
+    // Короткое имя величины для подписи легенды прямо на карте. Полное
+    // название (`title`) слишком длинное для узкой полосы справа от поля.
+    map.insert(QStringLiteral("modeTitle"), attenuation ? QStringLiteral("F, дБ")
+                                            : loss      ? QStringLiteral("Потери, дБ")
+                                                        : QStringLiteral("Поле, дБ"));
+    // Порог, ниже которого опорное поле считается шумом. Легенда пишет его
+    // в пояснении к серому фону, поэтому он должен приезжать вместе со
+    // срезом, а не быть зашит числом в рисовании.
+    map.insert(QStringLiteral("dynamicRangeDb"), m_dynamicRangeDb);
+    map.insert(QStringLiteral("title"), attenuation ? QStringLiteral("Множитель ослабления")
+                                        : loss ? QStringLiteral("Потери")
+                                               : QStringLiteral("Приведённое поле"));
+    // Живая карта: карта рисует пометку «идёт расчёт» и не путается с
+    // готовым срезом.
+    map.insert(QStringLiteral("preview"), preview);
+
+    m_sliceData = map;
+    // Данные под курсором могли смениться (новый кадр живой карты или другой
+    // срез): подпись величины должна пересчитаться.
+    ++m_sliceRevision;
+
+    // Типичный размах среза, а не абсолютные экстремумы: одна ячейка в нуле
+    // иначе задаёт весь «минимум» и выглядит ошибкой. Префикс «0.1/99.9%»
+    // объясняет, что это за края, прямо в подписи: раньше это писалось только
+    // во всплывающей подсказке, а она закрывала точку на карте.
+    m_summary = QStringLiteral("0.1/99.9%: %1…%2 дБ · ср. %3")
+                    .arg(numfmt::number(dataP001, 1), numfmt::number(dataP999, 1),
+                         numfmt::number(dataMean, 1));
+
+    // Две строки для нижней панели, пока курсор на сводке: координаты
+    // абсолютных экстремумов. Без них одиночный провал у верхней кромки
+    // выглядит как ошибка: в 1D-профилях он не встречается, а на карте
+    // сливается с нижней краской шкалы. Раньше это была всплывающая
+    // подсказка, но она закрывала как раз точку минимума; теперь текст стоит
+    // в панели под картой, а на самой карте остаются только кольца.
+    //
+    // Координату по высоте называем так же, как её называет карта: в режиме
+    // Z′ — высотой над рельефом, в режиме Z — абсолютной высотой. Верх
+    // Z-карты подрезан по минимуму рельефа, поэтому экстремум у самой верхней
+    // кромки Z′ = zMax может оказаться выше видимой высоты — об этом честно
+    // пишем: иначе координату нельзя было бы найти на карте.
+    const QString coordName = m_zAbsolute ? QStringLiteral("Z") : QStringLiteral("Z′");
+    auto axisZAt = [&](size_t index) -> double {
+        if (!m_zAbsolute || slice.nz <= 0)
+            return 0.0;
+        const size_t column = index / static_cast<size_t>(slice.nz);
+        if (column >= slice.terrain.size())
+            return 0.0;
+        return slice.terrain[column] - m_groundDatum;
+    };
+    auto extremeLine = [&](const QString& name, double value, double y, double zPrime,
+                           size_t index) {
+        const double zAxis = zPrime + axisZAt(index);
+        QString line = QStringLiteral("%1 %2 дБ: Y = %3 м, %4 = %5 м")
+                           .arg(name, numfmt::number(value, 1), numfmt::number(y, 1), coordName,
+                                numfmt::number(zAxis, 1));
+        if (m_zAbsolute && (zAxis > slice.zMax + 1.0e-6 || zAxis < slice.zMin - 1.0e-6))
+            line += QStringLiteral(" (вне видимой высоты: верх карты подрезан)");
+        return line;
+    };
+    m_summaryDetail = haveExtremes
+                          ? extremeLine(QStringLiteral("мин"), dataMin, minAtY, minAtZ, iMin) +
+                                QStringLiteral("\n") +
+                                extremeLine(QStringLiteral("макс"), dataMax, maxAtY, maxAtZ, iMax)
+                          : QString();
+
+    // Поле выше максимума свободного: это может быть и физическая
+    // фокусировка рельефом (каустика, многолучевая интерференция), и потеря
+    // устойчивости схемы. Отличить помогает сходимость по сетке.
+    // Предупреждение не зависит от режима отображения: превышение — свойство
+    // самого поля, а не выбранной шкалы.
+    //
+    // На промежуточных кадрах предупреждение не показываем: поле ещё не
+    // дошло до дальних участков, и всплывающая на секунду плашка только
+    // отвлекает. Итоговый срез проверит всё как обычно.
+    QString warning;
+    if (!preview && slice.fieldExcessDb > 6.0 && slice.fieldExcessDb < 1.0e299) {
+        warning = QStringLiteral("Поле выше максимума свободного на %1 дБ. "
+                                 "Проверьте сходимость по сетке: фокусировка рельефом "
+                                 "допустима, а рост превышения при уменьшении шага — "
+                                 "признак ошибки.")
+                      .arg(numfmt::signedNumber(slice.fieldExcessDb, 0));
+    }
+    // Заданный вручную (или подобранный на грубой сетке) слой слабее 20 дБ:
+    // отражения от границ уже сопоставимы с дальними лепестками поля. Это
+    // оценка по параметрам прогона, а не по карте: она не зависит от того,
+    // на какой срез сейчас смотрит пользователь.
+    if (!preview && m_runHintsValid && m_advice.pmlWeak) {
+        const QString pmlNote =
+            (m_advice.pmlWidth <= 0)
+                ? QStringLiteral("PML отключён: на границах области будут отражения. "
+                                 "Задайте 16 узлов или включите автонастройку.")
+                : QStringLiteral(
+                      "PML слаб: %1 узлов, сила %2 дают подавление ≈ %3 дБ на угле %4° — "
+                      "на карте возможны отражения от границ. %5")
+                      .arg(m_advice.pmlWidth)
+                      .arg(numfmt::number(m_advice.pmlStrength, 1))
+                      .arg(numfmt::number(-m_advice.pmlSuppressionDb, 0))
+                      .arg(numfmt::number(m_advice.pmlAngleDeg, 0))
+                      .arg(m_advice.pmlAuto
+                               ? QStringLiteral("Увеличьте ширину слоя или размер области.")
+                               : QStringLiteral(
+                                     "Включите автонастройку PML или увеличьте ширину/силу."));
+        warning = warning.isEmpty() ? pmlNote : warning + QStringLiteral("\n") + pmlNote;
+    }
+    if (m_warningText != warning) {
+        m_warningText = warning;
+        emit warningTextChanged();
+    }
+
+    emit sliceDataChanged();
+    emit summaryChanged();
+    emit summaryDetailChanged();
+    emit sliceRevisionChanged();
+    emit valueNameChanged();
+}
+
+QImage FieldBackend::buildImage(const pwe::FieldSlice& slice, const std::vector<float>& disp,
+                                double lo, double hi) const
+{
+    // Новый QImage на каждый кадр — осознанно. QML (sliceData) и FieldMapItem
+    // держат предыдущий кадр до перерисовки, поэтому запись в общий буфер
+    // дала бы рваную картинку или гонку с потоком отрисовки. Выделение
+    // ~1 МБ на кадр заметно дешевле такой рассинхронизации.
+    QImage image(slice.ny, slice.nz, QImage::Format_ARGB32);
+    if (slice.ny <= 0 || slice.nz <= 0 ||
+        disp.size() != static_cast<size_t>(slice.ny) * static_cast<size_t>(slice.nz))
+        return image;
+
+    const double range = hi - lo;
+    const double invRange = (std::isfinite(range) && range > 0.0) ? 1.0 / range : 0.0;
+
+    for (int row = 0; row < slice.nz; ++row) {
+        const int m = slice.nz - 1 - row;
+        QRgb* line = reinterpret_cast<QRgb*>(image.scanLine(row));
+        for (int j = 0; j < slice.ny; ++j) {
+            const double value = disp[static_cast<size_t>(j) * slice.nz + m];
+            // NaN — величина не определена (опорное поле ушло в шум).
+            // Оставляем пиксель прозрачным: карта покажет там нейтральный
+            // фон, и его не спутать с нижней краской шкалы.
+            line[j] = std::isfinite(value) ? colormap::turboRgb((value - lo) * invRange)
+                                           : qRgba(0, 0, 0, 0);
+        }
+    }
+
+    return image;
+}
+
+double FieldBackend::exactValue(const pwe::FieldSlice& slice, size_t index) const
+{
+    const double field = slice.values[index];
+
+    if (m_config.mode == pwe::DisplayMode::FieldDb)
+        return field; // 0 дБ — пик апертуры в плоскости источника x0
+
+    // Кадр живой карты мог быть построен без опорного поля (режим «Поле»):
+    // в режимах, где опорное поле нужно, такой кадр показываем как «нет
+    // данных», а не подставляем неверные числа.
+    if (!slice.hasReference)
+        return kNoValue;
+
+    if (m_config.mode == pwe::DisplayMode::LossDb) {
+        // Потери = потери свободного пространства + ослабление поля
+        // относительно максимума свободного поля на этом срезе:
+        //   L = 20·lg(4πx/λ) + (refMaxDb − field).
+        // Локальное опорное поле здесь не нужно, поэтому в нулях ДН нет
+        // деления на почти нуль и нет искусственных выбросов.
+        const double lambda = pwe::kSpeedOfLight / std::max(m_config.frequencyHz, 1.0);
+        const double x = std::max(slice.x, 1.0e-6);
+        const double fspl = 20.0 * std::log10(4.0 * pwe::kPi * x / lambda);
+        // Ослабление относительно свободного поля ограничиваем 120 дБ:
+        // ниже этого уровня поле уже численный шум, и абсолютные потери
+        // перестают быть осмысленными. Такие ячейки помечаем как «нет данных»,
+        // чтобы они были прозрачными, как в остальных режимах.
+        if (slice.refMaxDb - field >= 120.0)
+            return kNoValue;
+        const double atten = slice.refMaxDb - field;
+        return fspl + atten;
+    }
+
+    // F = поле − опорное. Величина осмысленна, пока опорное поле не
+    // провалилось в шум: в нулях ДН |u_free| → 0, и отношение двух малых
+    // чисел — уже не множитель ослабления. Порог задаётся динамическим
+    // диапазоном опорного поля, а не «магическими» −40 дБ в решателе.
+    if (index >= slice.refDb.size())
+        return kNoValue;
+    const double ref = slice.refDb[index];
+    if (!(ref > -1.0e29))
+        return kNoValue;
+    if (ref < slice.refMaxDb - m_dynamicRangeDb)
+        return kNoValue;
+    return field - ref;
+}
+
+double FieldBackend::displayFromExact(double value) const
+{
+    if (!(value > -1.0e29))
+        return -120.0;
+
+    // Обрезка нужна только растру: цветовая шкала всё равно нормирует по
+    // [lo, hi], а числа в сводке и профиле берутся из exactValue.
+    return (m_config.mode == pwe::DisplayMode::LossDb) ? std::clamp(value, -120.0, 300.0)
+                                                       : std::clamp(value, -120.0, 40.0);
+}
+
+namespace {
+
+// Величина на срезе: ключ — параметр QML и сеанса, подпись — пункт списка.
+// Порядок строк — порядок пунктов. Таблица используется и разбором
+// setDisplayMode, и свойством displayModes для QML: интерфейс не может
+// предложить режим, которого backend не знает, и наоборот.
+struct DisplayModeInfo {
+    pwe::DisplayMode mode;
+    const char* key;
+    const char* title;
+};
+
+constexpr std::array<DisplayModeInfo, 3> kDisplayModes{{
+    {pwe::DisplayMode::AttenuationDb, "attenuation", "Множитель F, дБ"},
+    {pwe::DisplayMode::FieldDb, "field", "Поле, дБ"},
+    {pwe::DisplayMode::LossDb, "loss", "Потери, дБ"},
+}};
+
+pwe::DisplayMode displayModeFromKey(const QString& key)
+{
+    for (const DisplayModeInfo& info : kDisplayModes) {
+        if (key == QLatin1String(info.key))
+            return info.mode;
+    }
+    return pwe::DisplayMode::AttenuationDb;
+}
+
+} // namespace
+
+QVariantList FieldBackend::terrainKinds() const
+{
+    return terrainparams::asVariantList();
+}
+
+QVariantList FieldBackend::displayModes() const
+{
+    QVariantList list;
+    list.reserve(static_cast<qsizetype>(kDisplayModes.size()));
+    for (const DisplayModeInfo& info : kDisplayModes) {
+        list.append(QVariantMap{
+            {QStringLiteral("key"), QString::fromLatin1(info.key)},
+            {QStringLiteral("title"), QString::fromUtf8(info.title)},
+        });
+    }
+    return list;
+}
+
+void FieldBackend::setDisplayMode(const QString& mode)
+{
+    const pwe::DisplayMode m = displayModeFromKey(mode);
+    if (m == m_config.mode)
+        return;
+    m_config.mode = m;
+    // Пересобираем как готовый срез, так и живой кадр (во время счёта и на
+    // паузе): значения для нового режима берутся из уже посчитанных данных.
+    if (!m_slices.empty() || (m_previewSlice && !m_sliceData.isEmpty()))
+        rebuildSlice();
+    else
+        emit valueNameChanged();
+}
+
+void FieldBackend::setZAbsolute(bool on)
+{
+    if (m_zAbsolute == on)
+        return;
+    m_zAbsolute = on;
+    emit zAbsoluteChanged();
+    // Сводка называет координаты экстремумов выбранной осью (Z′ или Z),
+    // поэтому её нужно пересобрать даже без нового среза. Заодно обновятся
+    // признак режима в sliceData и данные для карты — в том числе для живого
+    // кадра на ходу или на паузе.
+    if (!m_slices.empty() || (m_previewSlice && !m_sliceData.isEmpty()))
+        rebuildSlice();
+}
+
+// ---------------------------------------------------------------------------
+// Сеанс: сохранение и загрузка входных параметров и настроек вида.
+//
+// Файл — обычный JSON, его можно прочитать и проверить вручную. Само поле не
+// сохраняется: срезы весят десятки мегабайт, а результат всё равно зависит от
+// версии решателя. При открытии сеанса расчёт запускается заново — файл
+// остаётся компактным и переносимым между версиями программы.
+// ---------------------------------------------------------------------------
+QVariantMap FieldBackend::checkSaveTarget(const QString& path, const QString& suffix) const
+{
+    QVariantMap out;
+    const QString target = withDefaultSuffix(path, suffix);
+    out.insert(QStringLiteral("ok"), !target.isEmpty());
+    out.insert(QStringLiteral("path"), target);
+    out.insert(QStringLiteral("exists"), !target.isEmpty() && QFileInfo::exists(target));
+    // Имя изменилось по сравнению с введённым: нативный диалог проверял
+    // перезапись для другого файла, поэтому интерфейс должен спросить сам.
+    out.insert(QStringLiteral("addedSuffix"), target != path.trimmed());
+    return out;
+}
+
+QVariantMap FieldBackend::saveSession(const QString& path, const QVariantMap& session)
+{
+    QVariantMap out;
+    const QString target = withDefaultSuffix(path, QStringLiteral("pwe.json"));
+    if (target.isEmpty()) {
+        out.insert(QStringLiteral("ok"), false);
+        out.insert(QStringLiteral("error"), QStringLiteral("не указан файл"));
+        return out;
+    }
+
+    QJsonObject root = QJsonObject::fromVariantMap(session);
+    // Служебные поля дописываем сами: по ним читатель отличает сеанс от
+    // любого другого JSON и понимает, насколько формат ему знаком.
+    root.insert(QStringLiteral("type"), QStringLiteral("pwe-session"));
+    root.insert(QStringLiteral("version"), kSessionVersion);
+
+    QSaveFile file(target);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        out.insert(QStringLiteral("ok"), false);
+        out.insert(QStringLiteral("error"), file.errorString());
+        return out;
+    }
+
+    const QByteArray data = QJsonDocument(root).toJson(QJsonDocument::Indented);
+    if (file.write(data) != data.size() || !file.commit()) {
+        out.insert(QStringLiteral("ok"), false);
+        const QString reason = file.errorString();
+        out.insert(QStringLiteral("error"),
+                   reason.isEmpty() ? QStringLiteral("не удалось записать файл") : reason);
+        return out;
+    }
+
+    out.insert(QStringLiteral("ok"), true);
+    out.insert(QStringLiteral("path"), target);
+    return out;
+}
+
+QVariantMap FieldBackend::loadSession(const QString& path) const
+{
+    QVariantMap out;
+
+    constexpr qint64 kMaxSessionBytes = 64 * 1024 * 1024;
+    QFile file(path.trimmed());
+    if (!file.open(QIODevice::ReadOnly)) {
+        out.insert(QStringLiteral("ok"), false);
+        out.insert(QStringLiteral("error"), file.errorString());
+        return out;
+    }
+    if (file.size() > kMaxSessionBytes) {
+        out.insert(QStringLiteral("ok"), false);
+        out.insert(QStringLiteral("error"),
+                   QStringLiteral("файл сеанса больше 64 МБ — слишком большой"));
+        return out;
+    }
+    const QByteArray sessionData = file.read(kMaxSessionBytes + 1);
+    if (sessionData.size() > kMaxSessionBytes) {
+        out.insert(QStringLiteral("ok"), false);
+        out.insert(QStringLiteral("error"),
+                   QStringLiteral("файл сеанса больше 64 МБ — слишком большой"));
+        return out;
+    }
+
+    QJsonParseError parseError{};
+    const QJsonDocument doc = QJsonDocument::fromJson(sessionData, &parseError);
+    if (parseError.error != QJsonParseError::NoError) {
+        out.insert(QStringLiteral("ok"), false);
+        out.insert(QStringLiteral("error"), QStringLiteral("файл повреждён: %1 (смещение %2)")
+                                                .arg(parseError.errorString())
+                                                .arg(parseError.offset));
+        return out;
+    }
+    if (!doc.isObject()) {
+        out.insert(QStringLiteral("ok"), false);
+        out.insert(QStringLiteral("error"), QStringLiteral("ожидался объект JSON"));
+        return out;
+    }
+
+    const QJsonObject root = doc.object();
+    if (root.value(QStringLiteral("type")).toString() != QStringLiteral("pwe-session")) {
+        out.insert(QStringLiteral("ok"), false);
+        out.insert(QStringLiteral("error"), QStringLiteral("это не файл сеанса PWE Field"));
+        return out;
+    }
+
+    const int version = root.value(QStringLiteral("version")).toInt(0);
+    if (version < 1 || version > kSessionVersion) {
+        out.insert(QStringLiteral("ok"), false);
+        out.insert(QStringLiteral("error"),
+                   QStringLiteral("версия файла %1 не поддерживается (программа "
+                                  "понимает до %2)")
+                       .arg(version)
+                       .arg(kSessionVersion));
+        return out;
+    }
+
+    if (root.value(QStringLiteral("params")).toObject().isEmpty()) {
+        out.insert(QStringLiteral("ok"), false);
+        out.insert(QStringLiteral("error"), QStringLiteral("в файле нет параметров расчёта"));
+        return out;
+    }
+
+    out.insert(QStringLiteral("ok"), true);
+    out.insert(QStringLiteral("session"), root.toVariantMap());
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Поле: самодостаточный двоичный файл со всеми посчитанными срезами.
+//
+// Заголовок — компактный JSON (размеры, оси, единицы, частота, настройки
+// вида), за ним подряд идут массивы double: поле, опорное поле и рельеф
+// каждого среза. Такой файл открывается без решателя: карта, переключение
+// срезов и 1D-профили работают по сохранённым данным. Формат помечен
+// сигнатурой PWEFIELD и версией; чужие и повреждённые файлы отвергаются.
+// ---------------------------------------------------------------------------
+QVariantMap FieldBackend::saveField(const QString& path)
+{
+    QVariantMap out;
+    const QString target = withDefaultSuffix(path, QStringLiteral("pwefield"));
+    if (target.isEmpty()) {
+        out.insert(QStringLiteral("ok"), false);
+        out.insert(QStringLiteral("error"), QStringLiteral("не указан файл"));
+        return out;
+    }
+    if (m_slices.empty()) {
+        out.insert(QStringLiteral("ok"), false);
+        out.insert(QStringLiteral("error"), QStringLiteral("нет посчитанного поля"));
+        return out;
+    }
+
+    QJsonArray sliceArray;
+    for (const pwe::FieldSlice& slice : m_slices) {
+        const qint64 cells = static_cast<qint64>(slice.ny) * static_cast<qint64>(slice.nz);
+        if (slice.ny <= 0 || slice.nz <= 0 || !(slice.dy > 0.0) || !(slice.dz > 0.0) ||
+            static_cast<qint64>(slice.values.size()) != cells ||
+            (!slice.refDb.empty() && static_cast<qint64>(slice.refDb.size()) != cells) ||
+            (!slice.terrain.empty() && slice.terrain.size() != static_cast<size_t>(slice.ny))) {
+            out.insert(QStringLiteral("ok"), false);
+            out.insert(QStringLiteral("error"),
+                       QStringLiteral("срез x = %1 м повреждён: размеры не совпадают")
+                           .arg(numfmt::number(slice.x, 1)));
+            return out;
+        }
+
+        QJsonObject s;
+        s.insert(QStringLiteral("x"), slice.x);
+        s.insert(QStringLiteral("ny"), slice.ny);
+        s.insert(QStringLiteral("nz"), slice.nz);
+        s.insert(QStringLiteral("dy"), slice.dy);
+        s.insert(QStringLiteral("dz"), slice.dz);
+        s.insert(QStringLiteral("yMin"), slice.yMin);
+        s.insert(QStringLiteral("yMax"), slice.yMax);
+        s.insert(QStringLiteral("zMin"), slice.zMin);
+        s.insert(QStringLiteral("zMax"), slice.zMax);
+        s.insert(QStringLiteral("hasReference"), slice.hasReference);
+        s.insert(QStringLiteral("refMaxDb"), slice.refMaxDb);
+        s.insert(QStringLiteral("minDb"), slice.minDb);
+        s.insert(QStringLiteral("maxDb"), slice.maxDb);
+        s.insert(QStringLiteral("fieldExcessDb"), slice.fieldExcessDb);
+        s.insert(QStringLiteral("values"), static_cast<int>(slice.values.size()));
+        s.insert(QStringLiteral("refDb"), static_cast<int>(slice.refDb.size()));
+        s.insert(QStringLiteral("terrain"), static_cast<int>(slice.terrain.size()));
+        sliceArray.append(s);
+    }
+
+    QJsonObject root;
+    root.insert(QStringLiteral("type"), QStringLiteral("pwe-field"));
+    root.insert(QStringLiteral("version"), kFieldVersion);
+    root.insert(QStringLiteral("frequencyMHz"), m_config.frequencyHz / 1.0e6);
+    root.insert(QStringLiteral("antennaHeight"), m_config.antenna.height);
+    root.insert(QStringLiteral("sourceTerrainH"), m_sourceTerrainH);
+    root.insert(QStringLiteral("terrainGlobalMin"), m_terrainGlobalMin);
+    root.insert(QStringLiteral("terrainGlobalMax"), m_terrainGlobalMax);
+    root.insert(QStringLiteral("mode"), displayModeText(m_config.mode));
+    root.insert(QStringLiteral("autoRange"), m_autoRange);
+    root.insert(QStringLiteral("zAbsolute"), m_zAbsolute);
+    root.insert(QStringLiteral("rangeMin"), m_rangeMin);
+    root.insert(QStringLiteral("rangeMax"), m_rangeMax);
+    root.insert(QStringLiteral("dynamicRangeDb"), m_dynamicRangeDb);
+    root.insert(QStringLiteral("sliceIndex"), m_sliceIndex);
+    root.insert(QStringLiteral("runInfo"), m_runInfo);
+    root.insert(QStringLiteral("slices"), sliceArray);
+
+    QSaveFile file(target);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        out.insert(QStringLiteral("ok"), false);
+        out.insert(QStringLiteral("error"), file.errorString());
+        return out;
+    }
+
+    QDataStream stream(&file);
+    stream.setVersion(QDataStream::Qt_6_0);
+    stream.setByteOrder(QDataStream::LittleEndian);
+    // Все массивы пишутся как double: так чтение не зависит от разрядности
+    // float на платформе, а refDb всё равно приходит из float и округляется
+    // без потерь.
+    stream.setFloatingPointPrecision(QDataStream::DoublePrecision);
+
+    const QByteArray header = QJsonDocument(root).toJson(QJsonDocument::Compact);
+    stream.writeRawData(kFieldMagic, 8);
+    stream << static_cast<quint32>(kFieldVersion);
+    stream << static_cast<quint32>(header.size());
+    stream.writeRawData(header.constData(), header.size());
+
+    for (const pwe::FieldSlice& slice : m_slices) {
+        for (double v : slice.values)
+            stream << v;
+        for (float v : slice.refDb)
+            stream << static_cast<double>(v);
+        for (double h : slice.terrain)
+            stream << h;
+    }
+
+    if (stream.status() != QDataStream::Ok) {
+        file.cancelWriting();
+        out.insert(QStringLiteral("ok"), false);
+        out.insert(QStringLiteral("error"), QStringLiteral("не удалось записать данные поля"));
+        return out;
+    }
+    if (!file.commit()) {
+        out.insert(QStringLiteral("ok"), false);
+        const QString reason = file.errorString();
+        out.insert(QStringLiteral("error"),
+                   reason.isEmpty() ? QStringLiteral("не удалось записать файл") : reason);
+        return out;
+    }
+
+    out.insert(QStringLiteral("ok"), true);
+    out.insert(QStringLiteral("path"), target);
+    out.insert(QStringLiteral("bytes"), QFileInfo(target).size());
+    out.insert(QStringLiteral("slices"), static_cast<int>(m_slices.size()));
+    return out;
+}
+
+QVariantMap FieldBackend::loadField(const QString& path)
+{
+    QVariantMap out;
+    const QString target = path.trimmed();
+
+    auto fail = [&out](const QString& message) {
+        out.insert(QStringLiteral("ok"), false);
+        out.insert(QStringLiteral("error"), message);
+        return out;
+    };
+
+    if (m_running)
+        return fail(QStringLiteral("дождитесь окончания расчёта"));
+    if (target.isEmpty())
+        return fail(QStringLiteral("не указан файл"));
+
+    QFile file(target);
+    if (!file.open(QIODevice::ReadOnly))
+        return fail(file.errorString());
+
+    const qint64 fileSize = file.size();
+    QDataStream stream(&file);
+    stream.setVersion(QDataStream::Qt_6_0);
+    stream.setByteOrder(QDataStream::LittleEndian);
+    stream.setFloatingPointPrecision(QDataStream::DoublePrecision);
+
+    char magic[8] = {};
+    if (stream.readRawData(magic, 8) != 8 || std::memcmp(magic, kFieldMagic, 8) != 0)
+        return fail(QStringLiteral("это не файл поля PWE Field"));
+
+    quint32 version = 0;
+    stream >> version;
+    if (version < 1 || version > static_cast<quint32>(kFieldVersion))
+        return fail(QStringLiteral("версия файла %1 не поддерживается (программа понимает до %2)")
+                        .arg(version)
+                        .arg(kFieldVersion));
+
+    quint32 headerSize = 0;
+    stream >> headerSize;
+    if (headerSize == 0 || static_cast<qint64>(headerSize) > kFieldMaxHeaderBytes ||
+        file.pos() + static_cast<qint64>(headerSize) > fileSize)
+        return fail(QStringLiteral("повреждён заголовок файла"));
+
+    QByteArray header;
+    header.resize(static_cast<int>(headerSize));
+    if (stream.readRawData(header.data(), static_cast<int>(header.size())) != header.size())
+        return fail(QStringLiteral("файл обрывается в заголовке"));
+
+    QJsonParseError parseError{};
+    const QJsonDocument doc = QJsonDocument::fromJson(header, &parseError);
+    if (parseError.error != QJsonParseError::NoError)
+        return fail(QStringLiteral("заголовок повреждён: %1 (смещение %2)")
+                        .arg(parseError.errorString())
+                        .arg(parseError.offset));
+    if (!doc.isObject())
+        return fail(QStringLiteral("ожидался объект JSON в заголовке"));
+
+    const QJsonObject root = doc.object();
+    if (root.value(QStringLiteral("type")).toString() != QStringLiteral("pwe-field"))
+        return fail(QStringLiteral("это не файл поля PWE Field"));
+
+    const QJsonArray sliceArray = root.value(QStringLiteral("slices")).toArray();
+    if (sliceArray.isEmpty())
+        return fail(QStringLiteral("в файле нет срезов"));
+    if (sliceArray.size() > kMaxSlices)
+        return fail(QStringLiteral("срезов больше %1 — файл не от этой программы").arg(kMaxSlices));
+
+    std::vector<pwe::FieldSlice> slices;
+    slices.reserve(static_cast<size_t>(sliceArray.size()));
+
+    // Суммарный объём массивов всех срезов. Считается до выделения памяти:
+    // бюджет тот же, что у расчёта (см. FieldBackend::start), иначе файл
+    // с 32 срезами может занять больше ОЗУ, чем разрешено сетке.
+    qint64 totalPayload = 0;
+
+    for (const QJsonValue& value : sliceArray) {
+        if (!value.isObject())
+            return fail(QStringLiteral("описание среза повреждено"));
+        const QJsonObject s = value.toObject();
+
+        pwe::FieldSlice slice;
+        slice.x = s.value(QStringLiteral("x")).toDouble(0.0);
+        slice.ny = s.value(QStringLiteral("ny")).toInt(0);
+        slice.nz = s.value(QStringLiteral("nz")).toInt(0);
+        slice.dy = s.value(QStringLiteral("dy")).toDouble(0.0);
+        slice.dz = s.value(QStringLiteral("dz")).toDouble(0.0);
+        slice.yMin = s.value(QStringLiteral("yMin")).toDouble(0.0);
+        slice.yMax = s.value(QStringLiteral("yMax")).toDouble(0.0);
+        slice.zMin = s.value(QStringLiteral("zMin")).toDouble(0.0);
+        slice.zMax = s.value(QStringLiteral("zMax")).toDouble(0.0);
+        slice.hasReference = s.value(QStringLiteral("hasReference")).toBool(false);
+        slice.refMaxDb = s.value(QStringLiteral("refMaxDb")).toDouble(0.0);
+        slice.minDb = s.value(QStringLiteral("minDb")).toDouble(0.0);
+        slice.maxDb = s.value(QStringLiteral("maxDb")).toDouble(0.0);
+        slice.fieldExcessDb = s.value(QStringLiteral("fieldExcessDb")).toDouble(-1.0e300);
+
+        // В FieldSlice хранится уже обрезанная по cropMargin область (cny = ny - 2*crop,
+        // cnz = nz - crop), поэтому при ненулевой обрезке slice.ny/nz могут не быть
+        // степенями двойки. Проверяем только положительные размеры и жёсткие пределы.
+        if (slice.ny <= 0 || slice.nz <= 0 || slice.ny > kHardMaxNy || slice.nz > kHardMaxNz ||
+            !(std::isfinite(slice.dy) && slice.dy > 0.0) ||
+            !(std::isfinite(slice.dz) && slice.dz > 0.0) || !std::isfinite(slice.x) ||
+            !std::isfinite(slice.yMin) || !std::isfinite(slice.yMax) ||
+            !std::isfinite(slice.zMin) || !std::isfinite(slice.zMax) ||
+            !(slice.yMax > slice.yMin) || !(slice.zMax >= slice.zMin) ||
+            !std::isfinite(slice.refMaxDb) || !std::isfinite(slice.minDb) ||
+            !std::isfinite(slice.maxDb) || !std::isfinite(slice.fieldExcessDb))
+            return fail(QStringLiteral("размеры среза x = %1 м некорректны")
+                            .arg(numfmt::number(slice.x, 1)));
+
+        const qint64 cells = static_cast<qint64>(slice.ny) * static_cast<qint64>(slice.nz);
+        const double valueCountD = s.value(QStringLiteral("values")).toDouble(double(cells));
+        const double refCountD = s.value(QStringLiteral("refDb")).toDouble(0.0);
+        const double terrainCountD = s.value(QStringLiteral("terrain")).toDouble(0.0);
+
+        if (!std::isfinite(valueCountD) || !(valueCountD == static_cast<double>(cells)) ||
+            !std::isfinite(refCountD) || !std::isfinite(terrainCountD) || refCountD < 0.0 ||
+            refCountD > static_cast<double>(cells) || std::floor(refCountD) != refCountD ||
+            terrainCountD < 0.0 || terrainCountD > static_cast<double>(slice.ny) ||
+            std::floor(terrainCountD) != terrainCountD ||
+            (terrainCountD != 0.0 && terrainCountD != static_cast<double>(slice.ny))) {
+            return fail(QStringLiteral("размеры массивов среза x = %1 м не совпадают с сеткой")
+                            .arg(numfmt::number(slice.x, 1)));
+        }
+        const qint64 valueCount = cells;
+        const qint64 refCount = static_cast<qint64>(refCountD);
+        const qint64 terrainCount = static_cast<qint64>(terrainCountD);
+        if (refCount != 0 && refCount != cells) {
+            return fail(QStringLiteral("размеры массивов среза x = %1 м не совпадают с сеткой")
+                            .arg(numfmt::number(slice.x, 1)));
+        }
+        if (slice.hasReference && refCount != cells)
+            return fail(QStringLiteral("в срезе x = %1 м нет опорного поля")
+                            .arg(numfmt::number(slice.x, 1)));
+
+        // Проверяем длину файла до выделения памяти: битый заголовок не
+        // должен приводить к попытке выделить гигабайты.
+        const qint64 payload = 8 * (valueCount + refCount + terrainCount);
+        if (file.pos() + payload > fileSize)
+            return fail(QStringLiteral("файл обрывается в данных среза x = %1 м")
+                            .arg(numfmt::number(slice.x, 1)));
+
+        // Бюджет проверяется по накопленному объёму: до текущего среза память
+        // уже занята, и именно суммарная величина, а не размер одного среза,
+        // определяет, влезет ли поле целиком.
+        totalPayload += payload;
+        if (m_budgetBytes > 0.0 && static_cast<double>(totalPayload) > m_budgetBytes)
+            return fail(QStringLiteral("поле целиком требует ≈ %1 памяти, а бюджет — %2. "
+                                       "Уменьшите число срезов или размер сетки в файле.")
+                            .arg(formatBytes(static_cast<double>(totalPayload)),
+                                 formatBytes(m_budgetBytes)));
+
+        slice.values.resize(static_cast<size_t>(valueCount));
+        for (double& v : slice.values)
+            stream >> v;
+        slice.refDb.resize(static_cast<size_t>(refCount));
+        for (float& v : slice.refDb) {
+            double d = 0.0;
+            stream >> d;
+            v = static_cast<float>(d);
+        }
+        slice.terrain.resize(static_cast<size_t>(terrainCount));
+        for (double& h : slice.terrain)
+            stream >> h;
+
+        if (stream.status() != QDataStream::Ok)
+            return fail(QStringLiteral("файл повреждён: не удалось прочитать срез x = %1 м")
+                            .arg(numfmt::number(slice.x, 1)));
+        for (const double v : slice.values) {
+            if (!std::isfinite(v))
+                return fail(QStringLiteral("в срезе x = %1 м есть нечисловые значения")
+                                .arg(numfmt::number(slice.x, 1)));
+        }
+        for (const float v : slice.refDb) {
+            if (!std::isfinite(v))
+                return fail(QStringLiteral("в срезе x = %1 м есть нечисловое опорное поле")
+                                .arg(numfmt::number(slice.x, 1)));
+        }
+        for (const double h : slice.terrain) {
+            if (!std::isfinite(h))
+                return fail(QStringLiteral("в срезе x = %1 м есть нечисловой рельеф")
+                                .arg(numfmt::number(slice.x, 1)));
+        }
+
+        slice.hasReference = slice.hasReference && !slice.refDb.empty();
+        slices.push_back(std::move(slice));
+    }
+
+    // Шкала рельефа по всей поверхности: если её нет в заголовке (файл от
+    // более старой версии), собираем из срезов.
+    double terrainMin = root.value(QStringLiteral("terrainGlobalMin")).toDouble(0.0);
+    double terrainMax = root.value(QStringLiteral("terrainGlobalMax")).toDouble(0.0);
+    if (!std::isfinite(terrainMin) || !std::isfinite(terrainMax))
+        return fail(QStringLiteral("в заголовке некорректный диапазон высот рельефа"));
+    if (!root.contains(QStringLiteral("terrainGlobalMin")) ||
+        !root.contains(QStringLiteral("terrainGlobalMax"))) {
+        bool first = true;
+        for (const pwe::FieldSlice& slice : slices) {
+            for (double h : slice.terrain) {
+                if (first) {
+                    terrainMin = h;
+                    terrainMax = h;
+                    first = false;
+                } else {
+                    terrainMin = std::min(terrainMin, h);
+                    terrainMax = std::max(terrainMax, h);
+                }
+            }
+        }
+    }
+
+    m_config.mode = displayModeFromText(root.value(QStringLiteral("mode")).toString());
+    const double frequencyMHz = root.value(QStringLiteral("frequencyMHz")).toDouble(1000.0);
+    m_config.frequencyHz = (frequencyMHz > 0.0) ? frequencyMHz * 1.0e6 : 1.0e9;
+    m_config.antenna.height = root.value(QStringLiteral("antennaHeight")).toDouble(0.0);
+    m_sourceTerrainH = root.value(QStringLiteral("sourceTerrainH")).toDouble(0.0);
+    m_terrainGlobalMin = terrainMin;
+    m_terrainGlobalMax = terrainMax;
+    m_autoRange = root.value(QStringLiteral("autoRange")).toBool(true);
+    // Режим вертикальной координаты — часть настроек вида; старый файл без
+    // ключа открывается в привычном Z′.
+    m_zAbsolute = root.value(QStringLiteral("zAbsolute")).toBool(false);
+    const double lo = root.value(QStringLiteral("rangeMin")).toDouble(-40.0);
+    const double hi = root.value(QStringLiteral("rangeMax")).toDouble(10.0);
+    if (std::isfinite(lo) && std::isfinite(hi) && std::isfinite(hi - lo) && hi > lo) {
+        m_rangeMin = lo;
+        m_rangeMax = hi;
+    }
+    m_dynamicRangeDb = std::clamp(root.value(QStringLiteral("dynamicRangeDb")).toInt(40), 10, 120);
+
+    m_previewSlice.reset();
+    m_slices = std::move(slices);
+    m_sliceIndex = std::clamp(root.value(QStringLiteral("sliceIndex")).toInt(0), 0,
+                              static_cast<int>(m_slices.size()) - 1);
+    m_sliceLabels.clear();
+    for (const pwe::FieldSlice& slice : m_slices)
+        m_sliceLabels << QStringLiteral("x = %1 м").arg(numfmt::number(slice.x, 1));
+
+    const QString savedRunInfo = root.value(QStringLiteral("runInfo")).toString();
+    m_runInfo = savedRunInfo.isEmpty()
+                    ? QStringLiteral("Поле из файла «%1»").arg(QFileInfo(target).fileName())
+                    : savedRunInfo;
+
+    // Параметры последнего расчёта к загруженному полю не относятся: PML и
+    // рекомендации считались для другой сетки.
+    m_pmlWidthUsed = 0;
+    m_pmlUsedText.clear();
+    m_advice = pwe::SolverAdvice{};
+    m_runHintsValid = false;
+    m_terrainFileName.clear();
+    m_terrainFileFormat.clear();
+
+    setErrorText(QString());
+    setStatus(QStringLiteral("Поле загружено из файла: %1 срез(ов)")
+                  .arg(static_cast<int>(m_slices.size())));
+
+    emit sliceLabelsChanged();
+    emit sliceIndexChanged();
+    emit runInfoChanged();
+    emit autoRangeChanged();
+    emit rangeChanged();
+    emit zAbsoluteChanged();
+    emit dynamicRangeChanged();
+    emit pmlUsedTextChanged();
+    rebuildSlice();
+
+    out.insert(QStringLiteral("ok"), true);
+    out.insert(QStringLiteral("path"), target);
+    out.insert(QStringLiteral("slices"), static_cast<int>(m_slices.size()));
+    out.insert(QStringLiteral("mode"), displayModeText(m_config.mode));
+    out.insert(QStringLiteral("sliceIndex"), m_sliceIndex);
+    return out;
+}
+
+void FieldBackend::clearRunHints()
+{
+    // Входные параметры только что заменили (например, открыли сеанс), но
+    // срезы на карте — от прежнего расчёта. Оценки PML и предупреждение о
+    // границах относились к нему и к старым настройкам; новому состоянию они
+    // уже не соответствуют. Строку pmlUsedText оставляем: она описывает
+    // именно показанный результат.
+    m_runHintsValid = false;
+    m_pmlWidthUsed = 0;
+    m_advice = pwe::SolverAdvice{};
+    if (!m_warningText.isEmpty()) {
+        m_warningText.clear();
+        emit warningTextChanged();
+    }
+}
