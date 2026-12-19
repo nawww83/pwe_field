@@ -2249,6 +2249,104 @@ void runWideAngleAndSlope()
         check(res.ok && !res.slices.empty(),
               "Опорное поле: расчёт на сетке с затухающими модами завершён", res.error);
     }
+
+    // ------------------------------------------------------------------
+    // 7д. Сеточные моды от излома рельефа при широкоугольной коррекции.
+    //
+    // Клин поперёк трассы (angle = 90°) с подошвой на X = 70 м и срезом
+    // через 3 м после неё: излом возбуждает высокоугловые моды у
+    // κ ≈ 0.75–1.0·k0. Шаг Кранка–Николсона унитарен, PML в рабочей
+    // области их не гасит, а широкоугольная коррекция разносит их к верху
+    // карты: без поглощения высокоугловой части вверху по центру остаётся
+    // полоса −105…−120 дБ (на 103 дБ ниже максимума) с зубчатой рябью.
+    // После поглощения хвост спадает гладко, а верх карты (z' > 31 м)
+    // уходит ниже −110 дБ от максимума. Сетка облегчена по Y и ширине
+    // луча: клин поперёк трассы от Y не зависит, а артефакт по Z сохраняется.
+    // ------------------------------------------------------------------
+    {
+        SolverConfig cfg = baseConfig();
+        cfg.grid.ny = 128;
+        cfg.grid.nz = 512;
+        cfg.grid.dy = 0.2;
+        cfg.grid.dz = 0.0878146;
+        cfg.frequencyHz = 1.0e9;
+        cfg.x0 = 0.0;
+        cfg.xMax = 73.001;
+        cfg.dx = 0.895522;
+        cfg.earthRadiusFactor = 0.0;
+        cfg.refractivityM0 = 0.0;
+        cfg.epsR = 15.0;
+        cfg.sigma = 0.005;
+        cfg.polarization = Polarization::Horizontal;
+        cfg.autoPml = true;
+        cfg.pmlTargetDb = -60.0;
+        cfg.sorOmega = 1.0;
+        cfg.sorMaxIter = 80;
+        cfg.sorTol = 1.0e-5;
+        cfg.sliceRanges = {73.0};
+        cfg.mode = DisplayMode::FieldDb;
+        cfg.wideAngle = true;
+        cfg.spectralSlope = true;
+        cfg.exactReference = false;
+        cfg.antenna.pattern = AntennaPattern::Gaussian;
+        cfg.antenna.height = 10.0;
+        cfg.antenna.elevationDeg = 0.0;
+        cfg.antenna.azimuthDeg = 0.0;
+        cfg.antenna.beamWidthYDeg = 2.0;
+        cfg.antenna.beamWidthZDeg = 4.0;
+        cfg.antenna.cosinePower = 2.0;
+        cfg.terrain.kind = TerrainKind::Wedge;
+        cfg.terrain.amplitude = 10.0;
+        cfg.terrain.hillCenterX = 90.0;
+        cfg.terrain.hillCenterY = 0.0;
+        cfg.terrain.hillWidthX = 45.0;
+        cfg.terrain.hillWidth = 6.0;
+        cfg.terrain.wedgeBaseHalf = 20.0;
+        cfg.terrain.wedgeTopHalf = 0.0;
+        cfg.terrain.wedgeAngleDeg = 90.0;
+        cfg.terrain.roundRadius = 0.0;
+
+        const SolverResult result = PweSolver().run(cfg);
+        check(result.ok && !result.slices.empty(),
+              "Излом под широкоугольной коррекцией: расчёт завершён", result.error);
+        if (result.ok && !result.slices.empty()) {
+            const FieldSlice& s = result.slices.back();
+            double topMax = -1.0e300;
+            for (int j = 0; j < s.ny; ++j)
+                for (int m = 0; m < s.nz; ++m) {
+                    const double z = s.zMin + m * s.dz;
+                    if (z > 31.0)
+                        topMax = std::max(topMax,
+                                          s.values[static_cast<size_t>(j) * s.nz + m]);
+                }
+            const double relTop = topMax - s.maxDb;
+            check(relTop < -110.0,
+                  "Излом под широкоугольной коррекцией: верх карты свободен от сеточных мод",
+                  std::to_string(relTop) + " дБ от максимума (до гашения ≈ −103 дБ)");
+
+            // Зубчатость хвоста вдоль Z′ на центральной линии (z' = 29…36 м):
+            // вторая разность по узлам у мод с периодом 3–4 узла на порядок
+            // больше, чем у гладкого спада.
+            const int jc = s.ny / 2;
+            double diff2 = 0.0;
+            int count = 0;
+            for (int m = 1; m + 1 < s.nz; ++m) {
+                const double z = s.zMin + m * s.dz;
+                if (z < 29.0 || z > 36.0)
+                    continue;
+                const double a = s.values[static_cast<size_t>(jc) * s.nz + m - 1];
+                const double b = s.values[static_cast<size_t>(jc) * s.nz + m];
+                const double c = s.values[static_cast<size_t>(jc) * s.nz + m + 1];
+                const double d = a - 2.0 * b + c;
+                diff2 += d * d;
+                ++count;
+            }
+            const double rough = std::sqrt(diff2 / std::max(1, count));
+            check(rough < 10.0, "Излом под широкоугольной коррекцией: рябь хвоста подавлена",
+                  "среднеквадр. вторая разность " + std::to_string(rough) +
+                      " дБ (до гашения ≈ 18.5 дБ)");
+        }
+    }
 }
 
 void runBoundaryAndPolarization()

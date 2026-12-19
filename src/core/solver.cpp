@@ -786,6 +786,10 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
         };
 
         auto applyWideAngle = [&](std::vector<Complex>& field, double step) {
+            // Скорость поглощения высокоугловых мод у κ = k0 в единицах k0:
+            // exp(−step·kHighAngleK0·k0) на шаге. Физические волны до 47.7°
+            // (κ ≤ 0.74·k0) не затрагиваются вовсе.
+            constexpr double kHighAngleK0 = 0.5;
             const int workers = liveWorkers();
             const std::ptrdiff_t cells = static_cast<std::ptrdiff_t>(field.size());
             if (!wideMask.empty()) {
@@ -838,9 +842,30 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                     const int mm = (m < wideNz / 2) ? m : m - wideNz;
                     const double kz = mm * dkzWide;
                     const double kp2 = ky * ky + kz * kz;
-                    // Затухающие компоненты не трогаем: у них нет бегущей фазы.
-                    if (kp2 >= k0 * k0)
+                    Complex& v = wideBuf[prow + static_cast<size_t>(m)];
+                    const double kappa = std::sqrt(kp2);
+                    const double kCut0 = 0.74 * k0;
+                    const double kCut1 = 0.93 * k0;
+                    // Высокоугловую часть спектра мягко поглощаем. У самой
+                    // границы полосы пропускания дискретный оператор и PML
+                    // уже плохо описывают моду, и большая фазовая поправка
+                    // превращает рассеянное поле в паразитные полосы. Изломы
+                    // рельефа (подошва и вершина клина) возбуждают сеточные
+                    // моды с периодом 3–4 узла у κ ≈ 0.75–1.0·k0: CN-шаг
+                    // унитарен, PML их внутри рабочей области не трогает, и
+                    // с широкоугольной коррекцией они тянутся вдоль трассы
+                    // до верха карты полосой −105…−120 дБ. Скорость гашения
+                    // растёт гладко (3u²−2u³) от нуля на 0.74·k0 (47.7°) до
+                    // kHighAngleK0·k0 при κ = k0; волны до 47.7° не
+                    // затрагиваются. Для затухающих компонент (κ ≥ k0) к
+                    // этому добавляется точное exp(−step·√(κ²−k0²)).
+                    const double u = std::clamp((kappa - kCut0) / (k0 - kCut0), 0.0, 1.0);
+                    const double highAngleRate =
+                        kHighAngleK0 * k0 * u * u * (3.0 - 2.0 * u);
+                    if (kp2 >= k0 * k0) {
+                        v *= std::exp(-step * (highAngleRate + std::sqrt(kp2 - k0 * k0)));
                         continue;
+                    }
                     const double sz = std::sin(0.5 * kz * dz);
                     const double kd2 = kd2y + 4.0 * sz * sz / (dz * dz);
                     // Шаг Кранка–Николсона поворачивает фазу моды на
@@ -849,19 +874,14 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                     // компенсируем именно арктангенс.
                     const double s = step * kd2 / (4.0 * k0);
                     double phase = step * (std::sqrt(k0 * k0 - kp2) - k0) + 2.0 * std::atan(s);
-                    // Высокие углы гасим плавно: у самой границы полосы
-                    // пропускания дискретный оператор и PML уже плохо
-                    // описывают моду, и большая фазовая поправка превращает
-                    // рассеянное поле в паразитные полосы. До 48.6° поправка
-                    // полная, к 68.5° сходит на нет.
-                    const double kappa = std::sqrt(kp2);
-                    const double kCut0 = 0.75 * k0;
-                    const double kCut1 = 0.93 * k0;
+                    // Фазовая поправка полная до 47.7° и плавно сходит на
+                    // нет к 68.5° (0.93·k0).
                     if (kappa > kCut0) {
                         const double t = std::clamp((kappa - kCut0) / (kCut1 - kCut0), 0.0, 1.0);
                         phase *= 0.5 * (1.0 + std::cos(kPi * t));
                     }
-                    Complex& v = wideBuf[prow + static_cast<size_t>(m)];
+                    if (highAngleRate > 0.0)
+                        v *= std::exp(-step * highAngleRate);
                     v *= Complex(std::cos(phase), std::sin(phase));
                 }
             }
