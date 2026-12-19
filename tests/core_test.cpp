@@ -571,6 +571,57 @@ void runFftAndSource()
         check(negHighDb < -140.0,
               "Источник: отрицательный сдвиг не создаёт сеточных мод (k > 0.75·k0)",
               std::to_string(negHighDb) + " дБ");
+
+        // Узкий луч — широкая апертура — у низкой антенны и яма по бокам:
+        // при высоте h < 4·λ/(π·θ_z) хвост апертуры до сдвига заходит под
+        // z' = 0 и на периодической сетке заворачивается наверх; после
+        // сдвига колонки вниз он оказывался ложным пучком в середине поля.
+        // Теперь апертура строится на защитной высоте, а сдвиг вниз идёт с
+        // нулевым дополнением, поэтому в верхней половине колонки пусто.
+        {
+            AntennaConfig narrow = antenna;
+            narrow.height = 1.0;
+            narrow.beamWidthYDeg = 2.0;
+            narrow.beamWidthZDeg = 2.0;
+            std::vector<double> dip(static_cast<size_t>(grid.ny), 0.0);
+            for (int j = 0; j < grid.ny; ++j) {
+                const double y = (j - grid.ny / 2) * grid.dy;
+                dip[static_cast<size_t>(j)] =
+                    -5.0 * std::exp(-std::pow((std::abs(y) - 3.0) / 1.0, 2.0));
+            }
+            const SourceField narrowSource = buildSource(narrow, grid, 32, fft, &dip);
+            const int jDip = grid.ny / 2 + 30; // y = 3 м, сдвиг ≈ −5 м
+            double upperGhost = 0.0;
+            for (int m = grid.nz / 2; m < grid.nz; ++m) {
+                upperGhost = std::max(
+                    upperGhost,
+                    std::abs(narrowSource.field[static_cast<size_t>(jDip) * grid.nz + m]));
+            }
+            check(upperGhost < 1.0e-3,
+                  "Источник: сдвиг колонки вниз не заворачивает хвост апертуры наверх",
+                  "макс. |u| в верхней половине колонки = " + std::to_string(upperGhost));
+        }
+
+        // Сдвиг больше домена: колонка целиком уходит за пределы Z′, её
+        // нельзя заворачивать периодическим сдвигом обратно в поле.
+        {
+            AntennaConfig high = antenna;
+            high.height = 10.0;
+            std::vector<double> farShift(static_cast<size_t>(grid.ny), 0.0);
+            for (int j = grid.ny / 2; j < grid.ny; ++j)
+                farShift[static_cast<size_t>(j)] = -40.0;
+            const SourceField farSource = buildSource(high, grid, 32, fft, &farShift);
+            double farMax = 0.0;
+            for (int j = grid.ny / 2; j < grid.ny; ++j) {
+                for (int m = 0; m < grid.nz; ++m)
+                    farMax = std::max(
+                        farMax,
+                        std::abs(farSource.field[static_cast<size_t>(j) * grid.nz + m]));
+            }
+            check(farMax < 1.0e-12,
+                  "Источник: колонка со сдвигом больше домена обнуляется, а не заворачивается",
+                  "макс. |u| = " + std::to_string(farMax));
+        }
     }
 
     // ------------------------------------------------------------------
