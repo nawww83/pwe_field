@@ -15,10 +15,10 @@ CMake ≥ 3.25, Ninja, компилятор с OpenMP.
 Готовый архив для Windows (x86-64) лежит в папке релизов:
 <https://disk.yandex.ru/d/h8UiJfMIzN_ifw>.
 
-- `pwe_field_v1.0.0_bin.zip` — приложение со всеми библиотеками Qt,
+- `pwe_field_v1.1.0_bin.zip` — приложение со всеми библиотеками Qt,
   QML-модулями и `libomp.dll`; распаковывается в любой каталог, запуск —
   `apppwe_field.exe`.
-- `pwe_field_v1.0.0_bin.zip.sha256` — контрольная сумма SHA-256.
+- `pwe_field_v1.1.0_bin.zip.sha256` — контрольная сумма SHA-256.
 - `password.txt` — пароль архива (AES-256), нужен для распаковки.
 
 Установленный Qt не требуется. Нужен Windows x86-64 с AVX2 и FMA: поддержку
