@@ -158,7 +158,22 @@ Window {
                         "xMax": calcParams.xMax,
                         "ny": calcParams.ny,
                         "dy": calcParams.dy,
-                        "antennaHeight": calcParams.antennaHeight
+                        "antennaHeight": calcParams.antennaHeight,
+                        "frequencyMHz": calcParams.frequencyMHz,
+                        "objectEnabled": calcParams.objectEnabled,
+                        "objectShape": calcParams.objectShape,
+                        "objectCenterX": calcParams.objectCenterX,
+                        "objectCenterY": calcParams.objectCenterY,
+                        "objectBaseZ": calcParams.objectBaseZ,
+                        "objectFoundation": calcParams.objectFoundation,
+                        "objectSizeX": calcParams.objectSizeX,
+                        "objectSizeY": calcParams.objectSizeY,
+                        "objectSizeZ": calcParams.objectSizeZ,
+                        "objectYawDeg": calcParams.objectYawDeg,
+                        "objectRadius": calcParams.objectRadius,
+                        "objectEpsR": calcParams.objectEpsR,
+                        "objectSigma": calcParams.objectSigma,
+                        "objectOpaque": calcParams.objectOpaque
                     })
                 }
             }
@@ -174,7 +189,7 @@ Window {
                       ? (terrainWindow.calcPaused
                          ? "Пауза. Вид можно вращать и масштабировать; параметры рельефа разблокируются после завершения расчёта."
                          : "Идёт расчёт. Вид можно вращать и масштабировать; параметры рельефа разблокируются после его завершения.")
-                      : "ЛКМ — вращать, колесо — масштаб. Оранжевая стойка — антенна (источник поля); её высота нарисована в том же масштабе, что и неровности. Параметры меняются здесь же; для рельефа «Из файла высот» файл выбирается кнопкой. Карта поля обновится после «Рассчитать»."
+                      : "ЛКМ — вращать, колесо — масштаб. Оранжевая стойка — антенна (источник поля); её высота нарисована в том же масштабе, что и неровности. Объёмная фигура — крупный объект, если он включён в разделе «Объект»; её параметры правятся там же. Параметры рельефа меняются здесь; для рельефа «Из файла высот» файл выбирается кнопкой. Карта поля обновится после «Рассчитать»."
                 color: "#8f97a3"
                 font.pixelSize: 11
                 wrapMode: Text.WordWrap

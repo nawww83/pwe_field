@@ -1864,6 +1864,541 @@ void runTerrainAndMarching()
     }
 }
 
+// Крупный объект: геометрия, доля ячейки, тень непрозрачного объекта,
+// диэлектрическое включение, валидация и подсказки.
+void runObject()
+{
+    // ------------------------------------------------------------------
+    // Геометрия объекта: параллелепипед, поворот, сфера, привязка к рельефу
+    // ------------------------------------------------------------------
+    {
+        TerrainConfig flat;
+        flat.kind = TerrainKind::Flat;
+
+        ObjectConfig oc;
+        oc.enabled = true;
+        oc.shape = ObjectShape::Box;
+        oc.centerX = 90.0;
+        oc.centerY = 0.0;
+        oc.baseZ = 0.0;
+        oc.sizeX = 10.0;
+        oc.sizeY = 8.0;
+        oc.sizeZ = 6.0;
+        oc.yawDeg = 0.0;
+        oc.epsR = 4.0;
+        oc.sigma = 0.004;
+        const double freq = 1.0e9;
+        const double omega = 2.0 * kPi * freq;
+        const double expectImag = oc.sigma / (omega * kEps0);
+
+        const ObjectGeometry g = prepareObject(oc, flat, freq);
+        check(g.enabled && std::abs(g.minX - 85.0) < 1.0e-9 && std::abs(g.maxX - 95.0) < 1.0e-9 &&
+                  std::abs(g.minY + 4.0) < 1.0e-9 && std::abs(g.maxY - 4.0) < 1.0e-9 &&
+                  std::abs(g.minZ) < 1.0e-9 && std::abs(g.maxZ - 6.0) < 1.0e-9,
+              "Объект: габариты параллелепипеда");
+        check(std::abs(g.n2minus1.real() - 3.0) < 1.0e-12 &&
+                  std::abs(g.n2minus1.imag() - expectImag) <
+                      1.0e-12 * std::max(1.0, expectImag),
+              "Объект: n²−1 = (εr−1) + i·σ/(ωε₀)");
+        check(objectContains(g, 90.0, 0.0, 3.0) && !objectContains(g, 90.0, 0.0, 6.5) &&
+                  !objectContains(g, 80.0, 0.0, 3.0),
+              "Объект: точка внутри/снаружи параллелепипеда");
+        const double fIn = objectFraction(g, 90.0, 0.0, 0.0, 3.0, 0.2, 0.2);
+        const double fBase = objectFraction(g, 90.0, 0.0, 0.0, 0.0, 0.2, 0.2);
+        const double fOut = objectFraction(g, 80.0, 0.0, 0.0, 3.0, 0.2, 0.2);
+        check(std::abs(fIn - 1.0) < 1.0e-12 && std::abs(fBase - 0.5) < 1.0e-12 &&
+                  std::abs(fOut) < 1.0e-12,
+              "Объект: доля ячейки — 1 внутри, 0.5 на границе земли, 0 снаружи",
+              "f=" + std::to_string(fIn) + "/" + std::to_string(fBase) + "/" +
+                  std::to_string(fOut));
+
+        // Поворот на 90°: продольная ось становится поперечной.
+        ObjectConfig rot = oc;
+        rot.sizeY = 2.0;
+        rot.yawDeg = 90.0;
+        const ObjectGeometry gr = prepareObject(rot, flat, freq);
+        check(objectContains(gr, 90.0, 3.0, 3.0) && !objectContains(gr, 93.0, 0.0, 3.0) &&
+                  std::abs(gr.minX - 89.0) < 1.0e-9 && std::abs(gr.maxY - 5.0) < 1.0e-9,
+              "Объект: поворот на 90° меняет оси местами");
+
+        // Сфера: baseZ — высота нижней точки над рельефом.
+        ObjectConfig sp;
+        sp.enabled = true;
+        sp.shape = ObjectShape::Sphere;
+        sp.centerX = 50.0;
+        sp.centerY = 10.0;
+        sp.baseZ = 2.0;
+        sp.radius = 4.0;
+        const ObjectGeometry gs = prepareObject(sp, flat, freq);
+        check(gs.enabled && std::abs(gs.minZ - 2.0) < 1.0e-9 &&
+                  std::abs(gs.maxZ - 10.0) < 1.0e-9 && objectContains(gs, 50.0, 10.0, 6.0) &&
+                  objectContains(gs, 50.0, 10.0, 2.01) && !objectContains(gs, 50.0, 10.0, 1.99) &&
+                  !objectContains(gs, 54.01, 10.0, 6.0),
+              "Объект: геометрия сферы (низ на baseZ над рельефом)");
+
+        // Привязка к рельефу в точке центра.
+        TerrainConfig bump;
+        bump.kind = TerrainKind::GaussianBump;
+        bump.amplitude = 10.0;
+        bump.hillCenterX = 90.0;
+        bump.hillCenterY = 0.0;
+        bump.hillWidthX = 20.0;
+        bump.hillWidth = 10.0;
+        const ObjectGeometry gb = prepareObject(oc, bump, freq);
+        const double hC = sampleTerrain(bump, 90.0, 0.0).h;
+        check(hC > 1.0 && std::abs(gb.minZ - hC) < 1.0e-12 &&
+                  std::abs(gb.maxZ - (hC + 6.0)) < 1.0e-12,
+              "Объект: низ привязан к рельефу в точке центра",
+              "hC=" + std::to_string(hC));
+
+        // Фундамент по рельефу: низ следует местной земле, верх горизонтальный.
+        // Наклонная плоскость h = 10 + 0.2·y: в центре 10, при y = +3 выше
+        // (10.6), при y = -3 ниже (9.4).
+        TerrainConfig plane;
+        plane.kind = TerrainKind::Plane;
+        plane.amplitude = 10.0;
+        plane.slopeX = 0.0;
+        plane.slopeY = 0.2;
+        ObjectConfig fc = oc;
+        fc.terrainFoundation = true;
+        const ObjectGeometry gbSlope = prepareObject(oc, plane, freq);
+        const ObjectGeometry gf = prepareObject(fc, plane, freq);
+        const double hCenterPlane = sampleTerrain(plane, 90.0, 0.0).h;
+        const double hLow = sampleTerrain(plane, 90.0, -3.0).h;
+        const double hHigh = sampleTerrain(plane, 90.0, 3.0).h;
+        const double fRegLow = objectFraction(gbSlope, 90.0, -3.0, hLow, 0.0, 0.2, 0.2);
+        const double fFoundLow = objectFraction(gf, 90.0, -3.0, hLow, 0.0, 0.2, 0.2);
+        const double fRegHigh = objectFraction(gbSlope, 90.0, 3.0, hHigh, 0.0, 0.2, 0.2);
+        const double fFoundHigh = objectFraction(gf, 90.0, 3.0, hHigh, 0.0, 0.2, 0.2);
+        check(gf.enabled && gf.terrainFoundation &&
+                  std::abs(gf.zTop - (hCenterPlane + 6.0)) < 1.0e-12 &&
+                  std::abs(gf.maxZ - (hCenterPlane + 6.0)) < 1.0e-12 &&
+                  gf.minZ < hCenterPlane - 0.5 &&
+                  fRegLow == 0.0 && fFoundLow > 0.0 &&
+                  std::abs(fRegHigh - 1.0) < 1.0e-12 &&
+                  std::abs(fFoundHigh - 0.5) < 1.0e-12,
+              "Объект: фундамент следует рельефу, верх остаётся горизонтальным",
+              "minZ=" + std::to_string(gf.minZ) + ", fLow=" +
+                  std::to_string(fRegLow) + "/" + std::to_string(fFoundLow) +
+                  ", fHigh=" + std::to_string(fRegHigh) + "/" +
+                  std::to_string(fFoundHigh));
+        ObjectConfig spf = sp;
+        spf.terrainFoundation = true;
+        const ObjectGeometry gsf = prepareObject(spf, flat, freq);
+        check(!gsf.terrainFoundation,
+              "Объект: фундамент по рельефу не применяется к сфере");
+
+        ObjectConfig off = oc;
+        off.enabled = false;
+        const ObjectGeometry go = prepareObject(off, flat, freq);
+        check(!go.enabled && objectFraction(go, 90.0, 0.0, 0.0, 3.0, 0.2, 0.2) == 0.0,
+              "Объект: выключенный не занимает ячеек");
+    }
+
+    // ------------------------------------------------------------------
+    // Решатель: непрозрачный объект даёт тень, диэлектрик возмущает поле
+    // ------------------------------------------------------------------
+    {
+        SolverConfig base = baseConfig();
+        base.grid.ny = 128;
+        base.grid.nz = 128;
+        base.grid.dy = 0.2;
+        base.grid.dz = 0.2;
+        base.antenna.height = 10.0;
+        base.antenna.elevationDeg = 0.0;
+        base.antenna.beamWidthYDeg = 8.0;
+        base.antenna.beamWidthZDeg = 8.0;
+        base.xMax = 180.0;
+        base.sliceRanges = {120.0, 180.0};
+        base.sorMaxIter = 80;
+        // Здесь проверяется физика включения на базовой сетке; предел по
+        // памяти отключает авто-уточнение (иначе сильный диэлектрик при
+        // dx = 1 м дробит шаг и тест идёт очень долго). Авто-уточнение
+        // проверяется отдельным блоком ниже.
+        base.maxCells = static_cast<long long>(base.grid.ny) * base.grid.nz;
+
+        const SolverResult free = PweSolver().run(base);
+        check(free.ok && free.slices.size() == 2, "Объект: фоновый расчёт завершён",
+              free.error);
+
+        // Включённый, но выключенный флагом объект не меняет результат.
+        SolverConfig disabledCfg = base;
+        disabledCfg.object.enabled = false;
+        disabledCfg.object.centerX = 120.0;
+        const SolverResult disabled = PweSolver().run(disabledCfg);
+        bool identical = disabled.ok && free.ok && disabled.slices.size() == free.slices.size();
+        if (identical) {
+            for (size_t i = 0; i < disabled.slices.size() && identical; ++i)
+                identical = disabled.slices[i].values == free.slices[i].values;
+        }
+        check(identical, "Объект: выключенный объект не меняет поле");
+
+        SolverConfig opaqueCfg = base;
+        opaqueCfg.object.enabled = true;
+        opaqueCfg.object.shape = ObjectShape::Box;
+        opaqueCfg.object.centerX = 120.0;
+        opaqueCfg.object.centerY = 0.0;
+        opaqueCfg.object.baseZ = 0.0;
+        opaqueCfg.object.sizeX = 10.0;
+        opaqueCfg.object.sizeY = 16.0;
+        opaqueCfg.object.sizeZ = 16.0;
+        opaqueCfg.object.opaque = true;
+        const SolverResult opaque = PweSolver().run(opaqueCfg);
+        check(opaque.ok && opaque.slices.size() == 2, "Объект: непрозрачный расчёт завершён",
+              opaque.error);
+
+        if (free.ok && opaque.ok && free.slices.size() == 2 && opaque.slices.size() == 2) {
+            const FieldSlice& fs180 = free.slices[1];
+            const FieldSlice& os180 = opaque.slices[1];
+
+            auto regionMeanDb = [](const FieldSlice& s, double y0, double y1, double z0,
+                                   double z1) {
+                double sum = 0.0;
+                int count = 0;
+                for (int j = 0; j < s.ny; ++j) {
+                    const double y = s.yMin + j * s.dy;
+                    if (y < y0 || y > y1)
+                        continue;
+                    for (int m = 0; m < s.nz; ++m) {
+                        const double z = s.zMin + m * s.dz;
+                        if (z < z0 || z > z1)
+                            continue;
+                        sum += s.values[static_cast<size_t>(j) * s.nz + m];
+                        ++count;
+                    }
+                }
+                return count > 0 ? sum / count : -600.0;
+            };
+            const double shadowFree = regionMeanDb(fs180, -3.0, 3.0, 2.0, 12.0);
+            const double shadowOpaque = regionMeanDb(os180, -3.0, 3.0, 2.0, 12.0);
+            check(shadowOpaque < shadowFree - 6.0,
+                  "Объект: непрозрачный объект даёт тень за собой",
+                  "поле " + std::to_string(shadowFree) + " → " + std::to_string(shadowOpaque) +
+                      " дБ");
+
+            // Внутри непрозрачного объекта поле равно нулю (в дБ — нижний
+            // предел 1e-30). Срез x = 120 проходит через центр объекта.
+            const FieldSlice& os120 = opaque.slices[0];
+            const double inside = regionMeanDb(os120, -4.0, 4.0, 2.0, 14.0);
+            check(inside < -200.0, "Объект: внутри непрозрачного поля нет",
+                  "внутри " + std::to_string(inside) + " дБ");
+        }
+
+        // Диэлектрическое включение (εr = 4 без потерь): расчёт сходится,
+        // поле внутри не обнуляется, а за объектом отличается от свободного.
+        SolverConfig dielCfg = opaqueCfg;
+        dielCfg.object.opaque = false;
+        dielCfg.object.epsR = 4.0;
+        dielCfg.object.sigma = 0.0;
+        const SolverResult diel = PweSolver().run(dielCfg);
+        check(diel.ok && diel.slices.size() == 2, "Объект: диэлектрический расчёт завершён",
+              diel.error);
+        if (diel.ok && free.ok && diel.slices.size() == 2 && free.slices.size() == 2) {
+            const FieldSlice& ds120 = diel.slices[0];
+            const FieldSlice& ds180 = diel.slices[1];
+            const FieldSlice& fs180 = free.slices[1];
+
+            double insideMax = -1.0e300;
+            for (int j = 0; j < ds120.ny; ++j) {
+                const double y = ds120.yMin + j * ds120.dy;
+                if (std::abs(y) > 4.0)
+                    continue;
+                for (int m = 0; m < ds120.nz; ++m) {
+                    const double z = ds120.zMin + m * ds120.dz;
+                    if (z < 2.0 || z > 14.0)
+                        continue;
+                    insideMax = std::max(
+                        insideMax, ds120.values[static_cast<size_t>(j) * ds120.nz + m]);
+                }
+            }
+            check(insideMax > -100.0, "Объект: диэлектрик не обнуляет поле внутри",
+                  "макс внутри " + std::to_string(insideMax) + " дБ");
+
+            double maxDiff = 0.0;
+            for (int j = 0; j < ds180.ny; ++j) {
+                const double y = ds180.yMin + j * ds180.dy;
+                if (std::abs(y) > 4.0)
+                    continue;
+                for (int m = 0; m < ds180.nz; ++m) {
+                    const double z = ds180.zMin + m * ds180.dz;
+                    if (z < 2.0 || z > 12.0)
+                        continue;
+                    const size_t idx = static_cast<size_t>(j) * ds180.nz + m;
+                    maxDiff = std::max(maxDiff, std::abs(ds180.values[idx] - fs180.values[idx]));
+                }
+            }
+            check(maxDiff > 0.5, "Объект: диэлектрик меняет поле за собой",
+                  "макс изменение " + std::to_string(maxDiff) + " дБ");
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Фундамент на склоне: непрозрачный объект доходит до местной земли,
+    // поэтому у земли под ним поле обнулено; без фундамента там щель.
+    // ------------------------------------------------------------------
+    {
+        SolverConfig cfg = baseConfig();
+        cfg.grid.ny = 64;
+        cfg.grid.nz = 64;
+        cfg.grid.dy = 0.2;
+        cfg.grid.dz = 0.2;
+        cfg.xMax = 30.0;
+        cfg.dx = 1.0;
+        cfg.pmlWidth = 8;
+        cfg.antenna.height = 10.0;
+        cfg.antenna.elevationDeg = 0.0;
+        cfg.antenna.beamWidthYDeg = 20.0;
+        cfg.antenna.beamWidthZDeg = 20.0;
+        cfg.sliceRanges = {15.0};
+        cfg.terrain.kind = TerrainKind::Plane;
+        cfg.terrain.amplitude = 5.0;
+        cfg.terrain.slopeX = 0.0;
+        cfg.terrain.slopeY = 0.5;
+        cfg.sorMaxIter = 60;
+        cfg.object.enabled = true;
+        cfg.object.shape = ObjectShape::Box;
+        cfg.object.centerX = 15.0;
+        cfg.object.centerY = 0.0;
+        cfg.object.baseZ = 0.0;
+        cfg.object.sizeX = 4.0;
+        cfg.object.sizeY = 4.0;
+        cfg.object.sizeZ = 6.0;
+        cfg.object.opaque = true;
+
+        SolverConfig withFoundation = cfg;
+        withFoundation.object.terrainFoundation = true;
+        const SolverResult regular = PweSolver().run(cfg);
+        const SolverResult founded = PweSolver().run(withFoundation);
+        check(regular.ok && founded.ok && regular.slices.size() == 1 &&
+                  founded.slices.size() == 1,
+              "Объект: расчёт с фундаментом на склоне завершён",
+              regular.error + " / " + founded.error);
+        if (regular.ok && founded.ok && regular.slices.size() == 1 &&
+            founded.slices.size() == 1) {
+            auto regionMeanDb = [](const FieldSlice& s, double y0, double y1, double z0,
+                                   double z1) {
+                double sum = 0.0;
+                int count = 0;
+                for (int j = 0; j < s.ny; ++j) {
+                    const double y = s.yMin + j * s.dy;
+                    if (y < y0 || y > y1)
+                        continue;
+                    for (int m = 0; m < s.nz; ++m) {
+                        const double z = s.zMin + m * s.dz;
+                        if (z < z0 || z > z1)
+                            continue;
+                        sum += s.values[static_cast<size_t>(j) * s.nz + m];
+                        ++count;
+                    }
+                }
+                return count > 0 ? sum / count : -600.0;
+            };
+            // y < 0 — подветренная сторона склона, где без фундамента между
+            // низом объекта и землёй есть зазор.
+            const double regDb = regionMeanDb(regular.slices[0], -3.0, -1.0, 0.05, 0.9);
+            const double foundDb = regionMeanDb(founded.slices[0], -3.0, -1.0, 0.05, 0.9);
+            check(foundDb < -150.0 && regDb > foundDb + 20.0,
+                  "Объект: фундамент заполняет зазор у земли на склоне",
+                  "без фундамента " + std::to_string(regDb) + " дБ, с фундаментом " +
+                      std::to_string(foundDb) + " дБ");
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Авто-уточнение поперечной сетки внутри объекта и возврат на базовую
+    // ------------------------------------------------------------------
+    {
+        SolverConfig cfg = baseConfig();
+        cfg.grid.ny = 32;
+        cfg.grid.nz = 32;
+        cfg.grid.dy = 0.8;
+        cfg.grid.dz = 0.8;
+        cfg.frequencyHz = 1.0e8;
+        cfg.dx = 0.4;
+        cfg.xMax = 60.0;
+        cfg.pmlWidth = 4;
+        cfg.antenna.height = 20.0;
+        cfg.antenna.elevationDeg = 0.0;
+        cfg.antenna.beamWidthYDeg = 20.0;
+        cfg.antenna.beamWidthZDeg = 20.0;
+        cfg.sliceRanges = {50.0, 60.0};
+        cfg.object.enabled = true;
+        cfg.object.shape = ObjectShape::Box;
+        cfg.object.centerX = 50.0;
+        cfg.object.centerY = 0.0;
+        cfg.object.baseZ = 0.0;
+        cfg.object.sizeX = 2.0;
+        cfg.object.sizeY = 8.0;
+        cfg.object.sizeZ = 8.0;
+        cfg.object.epsR = 2.0;
+        cfg.object.sigma = 0.0;
+        const long long baseCells = 32LL * 32LL;
+
+        // Без ограничения: нужен фактор 4 (λ/(10·n) при dy=dz=0.8).
+        const SolverResult full = PweSolver().run(cfg);
+        check(full.ok && full.objectRefineFactor == 4 && !full.objectRefineLimited &&
+                  full.objectRefineSteps >= 5,
+              "Авто-сетка: объект уточняет сетку ×4 и возвращается на базовую",
+              "ok=" + std::to_string(full.ok ? 1 : 0) + ", factor=" +
+                  std::to_string(full.objectRefineFactor) + ", steps=" +
+                  std::to_string(full.objectRefineSteps) + ", err=" + full.error);
+        if (full.ok && full.slices.size() == 2) {
+            check(full.slices[0].ny == 32 - 2 * 4 && full.slices[0].nz == 32 - 4 &&
+                      std::abs(full.slices[0].dy - 0.8) < 1.0e-12 &&
+                      std::abs(full.slices[0].dz - 0.8) < 1.0e-12,
+                  "Авто-сетка: срезы остаются на базовой сетке");
+            bool finite = true;
+            for (double v : full.slices[1].values)
+                finite = finite && std::isfinite(v);
+            check(finite, "Авто-сетка: поле после выхода с объекта конечно");
+        }
+
+        // Предел памяти позволяет только ×2: фактор урезан, предупреждение
+        // (objectRefineLimited) выставлено.
+        SolverConfig cap = cfg;
+        cap.maxCells = baseCells + 4LL * baseCells;
+        const SolverResult capped = PweSolver().run(cap);
+        check(capped.ok && capped.objectRefineFactor == 2 && capped.objectRefineLimited &&
+                  capped.objectRefineSteps >= 5,
+              "Авто-сетка: предел памяти ограничивает фактор до ×2",
+              "factor=" + std::to_string(capped.objectRefineFactor) + ", limited=" +
+                  std::to_string(capped.objectRefineLimited ? 1 : 0) + ", steps=" +
+                  std::to_string(capped.objectRefineSteps));
+
+        // Уточнение не помещается вовсе: марш идёт на базовой сетке.
+        SolverConfig none = cfg;
+        none.maxCells = baseCells;
+        const SolverResult notFit = PweSolver().run(none);
+        check(notFit.ok && notFit.objectRefineFactor == 1 && notFit.objectRefineLimited &&
+                  notFit.objectRefineSteps == 0,
+              "Авто-сетка: при нехватке памяти остаётся базовая сетка",
+              "factor=" + std::to_string(notFit.objectRefineFactor) + ", steps=" +
+                  std::to_string(notFit.objectRefineSteps));
+
+        // Геометрическое разрешение работает и для непрозрачного объекта:
+        // поперечник 1.6 м на шаге 0.8 м — это 2 ячейки, нужно ×4.
+        SolverConfig opq = cfg;
+        opq.object.opaque = true;
+        opq.object.sizeY = 1.6;
+        opq.object.sizeZ = 1.6;
+        const SolverResult opqRes = PweSolver().run(opq);
+        check(opqRes.ok && opqRes.objectRefineFactor == 4 && !opqRes.objectRefineLimited,
+              "Авто-сетка: мелкий непрозрачный объект тоже уточняет сетку",
+              "factor=" + std::to_string(opqRes.objectRefineFactor) + ", err=" + opqRes.error);
+    }
+
+    // ------------------------------------------------------------------
+    // Валидация параметров объекта
+    // ------------------------------------------------------------------
+    {
+        auto badResult = [](const SolverConfig& cfg) {
+            return PweSolver().run(cfg);
+        };
+        SolverConfig cfg = baseConfig();
+        cfg.grid.ny = 32;
+        cfg.grid.nz = 32;
+        cfg.xMax = 10.0;
+        cfg.sliceRanges = {10.0};
+        cfg.sorMaxIter = 5;
+        cfg.object.enabled = true;
+
+        SolverConfig negRadius = cfg;
+        negRadius.object.shape = ObjectShape::Sphere;
+        negRadius.object.radius = 0.0;
+        check(!badResult(negRadius).ok, "Объект: нулевой радиус отклоняется");
+
+        SolverConfig negSize = cfg;
+        negSize.object.shape = ObjectShape::Box;
+        negSize.object.sizeX = -1.0;
+        check(!badResult(negSize).ok, "Объект: отрицательный размер отклоняется");
+
+        SolverConfig negEps = cfg;
+        negEps.object.epsR = 0.0;
+        check(!badResult(negEps).ok, "Объект: εr ≤ 0 отклоняется");
+
+        SolverConfig negSigma = cfg;
+        negSigma.object.sigma = -0.1;
+        check(!badResult(negSigma).ok, "Объект: отрицательная проводимость отклоняется");
+
+        SolverConfig negBase = cfg;
+        negBase.object.baseZ = -1.0;
+        check(!badResult(negBase).ok, "Объект: низ ниже рельефа отклоняется");
+    }
+
+    // ------------------------------------------------------------------
+    // Подсказки по объекту
+    // ------------------------------------------------------------------
+    {
+        SolverConfig cfg = baseConfig();
+        cfg.xMax = 300.0;
+        cfg.dx = 1.0;
+        cfg.object.enabled = true;
+        cfg.object.shape = ObjectShape::Box;
+        cfg.object.centerX = 90.0;
+        cfg.object.centerY = 0.0;
+        cfg.object.baseZ = 0.0;
+        cfg.object.sizeX = 20.0;
+        cfg.object.sizeY = 16.0;
+        cfg.object.sizeZ = 15.0;
+        cfg.object.epsR = 4.0;
+        cfg.object.sigma = 0.0;
+        const SolverAdvice a = adviseSolver(cfg);
+        check(a.objectResolutionLow,
+              "Объект: подсказка замечает грубую поперечную сетку",
+              "ячейка " + std::to_string(a.objectCellLimitM) + " м");
+
+        // Непрозрачному объекту разрешение диэлектрика не нужно.
+        SolverConfig opq = cfg;
+        opq.object.opaque = true;
+        const SolverAdvice ao = adviseSolver(opq);
+        check(!ao.objectResolutionLow,
+              "Объект: для непрозрачного разрешение диэлектрика не проверяется");
+
+        // Мелкий шаг и низкая частота: предупреждений о разрешении нет.
+        SolverConfig fine = cfg;
+        fine.frequencyHz = 1.0e8;
+        fine.dx = 0.1;
+        fine.object.sizeZ = 6.0;
+        const SolverAdvice af = adviseSolver(fine);
+        check(!af.objectResolutionLow && !af.objectOutsidePhysical && !af.objectInPml,
+              "Объект: корректная сетка и положение без предупреждений",
+              "ячейка " + std::to_string(af.objectCellLimitM) + " м");
+
+        // Подсказка сообщает запланированный фактор авто-уточнения и его
+        // ограничение памятью.
+        const SolverAdvice aa = adviseSolver(cfg);
+        check(aa.objectAutoRefineRequired > 1 && aa.objectAutoRefineFactor > 1 &&
+                  aa.objectAutoRefineLimited ==
+                      (aa.objectAutoRefineRequired > aa.objectAutoRefineFactor),
+              "Объект: подсказка сообщает фактор авто-уточнения",
+              "нужно ×" + std::to_string(aa.objectAutoRefineRequired) + ", фактор ×" +
+                  std::to_string(aa.objectAutoRefineFactor) + ", ограничено=" +
+                  std::to_string(aa.objectAutoRefineLimited ? 1 : 0));
+        SolverConfig limited = cfg;
+        limited.maxCells = static_cast<long long>(limited.grid.ny) * limited.grid.nz;
+        const SolverAdvice al = adviseSolver(limited);
+        check(al.objectAutoRefineFactor == 1 && al.objectAutoRefineLimited,
+              "Объект: подсказка замечает нехватку памяти для авто-уточнения");
+
+        SolverConfig out = cfg;
+        out.object.centerY = 100.0;
+        check(adviseSolver(out).objectOutsidePhysical,
+              "Объект: вне области по Y помечается");
+
+        SolverConfig far = cfg;
+        far.object.centerX = 1000.0;
+        check(adviseSolver(far).objectOutsidePhysical,
+              "Объект: за пределами xMax помечается");
+
+        SolverConfig pml = fine;
+        pml.object.centerY = 10.0;
+        pml.object.sizeY = 8.0;
+        const SolverAdvice ap = adviseSolver(pml);
+        check(!ap.objectOutsidePhysical && ap.objectInPml,
+              "Объект: заход в боковой PML помечается");
+    }
+}
+
 void runWideAngleAndSlope()
 {
     // ------------------------------------------------------------------
@@ -4091,6 +4626,7 @@ int main(int argc, char** argv)
     const bool all = group.empty();
     const char* names[] = {"fft_and_source",
                            "terrain_and_marching",
+                           "object",
                            "wide_angle_and_slope",
                            "boundary_and_polarization",
                            "pml_and_advice",
@@ -4114,6 +4650,8 @@ int main(int argc, char** argv)
         runFftAndSource();
     if (wanted("terrain_and_marching"))
         runTerrainAndMarching();
+    if (wanted("object"))
+        runObject();
     if (wanted("wide_angle_and_slope"))
         runWideAngleAndSlope();
     if (wanted("boundary_and_polarization"))

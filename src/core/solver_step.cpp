@@ -225,7 +225,8 @@ int sorStep(const SolverConfig& cfg, double k0, double dx, const std::vector<dou
             const std::vector<double>& hy, const std::vector<double>& hyy, const PmlStretch& pml,
             Complex eta, const std::vector<Complex>& u, std::vector<Complex>& un,
             double& maxFieldAbs, bool& converged, Profile& prof, SorScratch& scratch,
-            const std::atomic_bool* pause, const std::atomic_bool* cancel)
+            const std::atomic_bool* pause, const std::atomic_bool* cancel,
+            const ObjectGeometry& obj, const std::vector<double>* hNode, double xMid)
 {
     const int ny = cfg.grid.ny;
     const int nz = cfg.grid.nz;
@@ -264,6 +265,64 @@ int sorStep(const SolverConfig& cfg, double k0, double dx, const std::vector<dou
     const double tol = cfg.sorTol;
     const double tol2 = tol * tol;
     const double omega = cfg.sorOmega;
+
+    // Крупный объект: на этом шаге поле в точке (xMid, y_j, h + z') умножает
+    // либо объёмный член V = k0²·(n²−1) (диэлектрик), либо доля ячейки,
+    // занятая непрозрачным объектом. Буферы общие для всех шагов; при
+    // выключенном объекте не выделяются и не читаются.
+    const bool hasObject = obj.enabled;
+    const bool objectHere = hasObject && xMid >= obj.minX && xMid <= obj.maxX;
+    const bool opaqueObject = objectHere && obj.opaque;
+    const bool foundationObject = objectHere && obj.terrainFoundation;
+    std::vector<Complex>& objectV = scratch.objectV;
+    std::vector<float>& objectMask = scratch.objectMask;
+    if (objectHere) {
+        const size_t cells = static_cast<size_t>(ny) * static_cast<size_t>(nz);
+        if (opaqueObject) {
+            if (objectMask.size() != cells)
+                objectMask.assign(cells, 0.0f);
+            else
+                std::fill(objectMask.begin(), objectMask.end(), 0.0f);
+        } else {
+            if (objectV.size() != cells)
+                objectV.assign(cells, Complex(0.0, 0.0));
+            else
+                std::fill(objectV.begin(), objectV.end(), Complex(0.0, 0.0));
+        }
+        {
+            const double yLo = obj.minY - 0.25 * dy;
+            const double yHi = obj.maxY + 0.25 * dy;
+            const double centerJ = static_cast<double>(ny / 2);
+            const int jMin = std::max(1, static_cast<int>(std::ceil(centerJ + yLo / dy)));
+            const int jMax = std::min(ny - 2, static_cast<int>(std::floor(centerJ + yHi / dy)));
+            const Complex scale = a * (obj.k0 * obj.k0) * obj.n2minus1;
+            for (int j = jMin; j <= jMax; ++j) {
+                const double y = (j - ny / 2) * dy;
+                const double h = hNode ? (*hNode)[static_cast<size_t>(j)] : 0.0;
+                // Фундамент по рельефу: низ в этой строке идёт по местной
+                // земле (h + baseZ), а верх остаётся горизонтальным на zTop.
+                const double zBottom = foundationObject ? (h + obj.terrainGapM) : obj.minZ;
+                const double zTop = foundationObject ? obj.zTop : obj.maxZ;
+                const int mMin =
+                    std::max(0, static_cast<int>(std::ceil((zBottom - h - 0.25 * dz) / dz)));
+                const int mMax =
+                    std::min(nz - 2, static_cast<int>(std::floor((zTop - h + 0.25 * dz) / dz)));
+                if (mMin > mMax)
+                    continue;
+                const size_t row = static_cast<size_t>(j) * static_cast<size_t>(nz);
+                for (int m = mMin; m <= mMax; ++m) {
+                    const size_t idx = row + static_cast<size_t>(m);
+                    const double frac = objectFraction(obj, xMid, y, h, m * dz, dy, dz);
+                    if (frac <= 0.0)
+                        continue;
+                    if (opaqueObject)
+                        objectMask[idx] = static_cast<float>(frac);
+                    else
+                        objectV[idx] = scale * frac;
+                }
+            }
+        }
+    }
     // Число потоков может смениться на ходу: перечитываем liveThreads на
     // каждой итерации и не выходим за заранее выделенное число буферов.
     // Уменьшение или увеличение действует со следующей итерации, а на паузе —
@@ -348,10 +407,28 @@ int sorStep(const SolverConfig& cfg, double k0, double dx, const std::vector<dou
                 diagX = -2.0 * axv * invSz;
             }
             Complex B = 1.0 - aD + diagX + Complex(0.0, -beta * curve * m * dz);
+            if (objectHere) {
+                if (opaqueObject) {
+                    // Смесь уравнения с жёстким условием u = 0: доля f
+                    // ячейки внутри объекта, w = 1 − f — вне его.
+                    const double f = static_cast<double>(objectMask[idx]);
+                    const double w = 1.0 - f;
+                    A *= w;
+                    C *= w;
+                    B = w * B + f;
+                } else {
+                    B -= objectV[idx];
+                }
+            }
             if (m == 1) {
                 // Исключаем u_0 с помощью нижнего ГУ Леонтовича. Коэффициент
                 // при u_0 запоминаем: он же умножает поперечную поправку γ
-                // в правой части (см. solveZLine).
+                // в правой части (см. solveZLine). Для непрозрачной маски
+                // значение у земли ослаблено долей w0 вне объекта:
+                // u_0 = w0·(α·u_1 + β·u_2 + γ).
+                const double w0 =
+                    opaqueObject ? 1.0 - static_cast<double>(objectMask[row]) : 1.0;
+                A *= w0;
                 AcoefBC[static_cast<size_t>(j)] = A;
                 B += A * alphaBC[static_cast<size_t>(j)];
                 C += A * betaBC[static_cast<size_t>(j)];
@@ -403,9 +480,22 @@ int sorStep(const SolverConfig& cfg, double k0, double dx, const std::vector<dou
             else if (hxv < 0.0)
                 diagX = -2.0 * axv * invSz;
 
-            const Complex B = 1.0 - aD + diagX + Complex(0.0, -beta * curve * m * dz);
-            const Complex denom = B - AySub[static_cast<size_t>(j)] * cpPrev;
-            cpY[idx] = AySup[static_cast<size_t>(j)] / denom;
+            Complex B = 1.0 - aD + diagX + Complex(0.0, -beta * curve * m * dz);
+            Complex Asub = AySub[static_cast<size_t>(j)];
+            Complex Asup = AySup[static_cast<size_t>(j)];
+            if (objectHere) {
+                if (opaqueObject) {
+                    const double f = static_cast<double>(objectMask[idx]);
+                    const double w = 1.0 - f;
+                    Asub *= w;
+                    Asup *= w;
+                    B = w * B + f;
+                } else {
+                    B -= objectV[idx];
+                }
+            }
+            const Complex denom = B - Asub * cpPrev;
+            cpY[idx] = Asup / denom;
             invY[idx] = Complex(1.0, 0.0) / denom;
             cpPrev = cpY[idx];
         }
@@ -518,8 +608,14 @@ int sorStep(const SolverConfig& cfg, double k0, double dx, const std::vector<dou
                 else if (hxv < 0.0)
                     explX = 2.0 * axv * invSz * (u[idx] - u[idx - 1]);
 
-                const Complex rhs = u[idx] * (Complex(1.0, beta * curve * m * dz) + aD) +
-                                    a * oCurr + a * yNew + explX;
+                Complex rhs = u[idx] * (Complex(1.0, beta * curve * m * dz) + aD) +
+                              a * oCurr + a * yNew + explX;
+                if (objectHere) {
+                    if (opaqueObject)
+                        rhs *= 1.0 - static_cast<double>(objectMask[idx]);
+                    else
+                        rhs += objectV[idx] * u[idx];
+                }
                 // Поперечная поправка к u₀: u₀ = α·u₁ + β·u₂ + γ, поэтому при
                 // подстановке в уравнение m = 1 (A·u₀ + … = rhs) в правую
                 // часть уходит −A·γ. Та же γ добавляется к граничному
@@ -543,6 +639,8 @@ int sorStep(const SolverConfig& cfg, double k0, double dx, const std::vector<dou
                     cpZ[row + static_cast<size_t>(m)] * line[static_cast<size_t>(m + 1)];
             line[0] = alphaBC[static_cast<size_t>(j)] * line[1] +
                       betaBC[static_cast<size_t>(j)] * line[2] + gammaTrans;
+            if (opaqueObject)
+                line[0] *= 1.0 - static_cast<double>(objectMask[row]);
             line[static_cast<size_t>(nz - 1)] = Complex(0.0, 0.0);
 
             // Релаксация вдоль линии.
@@ -648,11 +746,20 @@ int sorStep(const SolverConfig& cfg, double k0, double dx, const std::vector<dou
                 else if (hxv < 0.0)
                     explX = 2.0 * axv * invSz * (u[idx] - u[idx - 1]);
 
-                const Complex rhs = u[idx] * (Complex(1.0, beta * curve * m * dz) + aD) +
-                                    a * oCurr + a * oNextZc + explX;
+                const double w = opaqueObject
+                                     ? 1.0 - static_cast<double>(objectMask[idx])
+                                     : 1.0;
+                Complex rhs = u[idx] * (Complex(1.0, beta * curve * m * dz) + aD) +
+                              a * oCurr + a * oNextZc + explX;
+                if (objectHere) {
+                    if (opaqueObject)
+                        rhs *= w;
+                    else
+                        rhs += objectV[idx] * u[idx];
+                }
 
                 dpY[static_cast<size_t>(j)] =
-                    (rhs - AySub[static_cast<size_t>(j)] * dpY[static_cast<size_t>(j - 1)]) *
+                    (rhs - AySub[static_cast<size_t>(j)] * w * dpY[static_cast<size_t>(j - 1)]) *
                     invY[idx];
             }
 

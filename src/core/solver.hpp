@@ -2,6 +2,7 @@
 
 #include "antenna.hpp"
 #include "common.hpp"
+#include "object.hpp"
 #include "terrain.hpp"
 
 #include <atomic>
@@ -54,6 +55,19 @@ struct SolverConfig {
     double epsR = 15.0; // относительная диэлектрическая проницаемость почвы
     double sigma = 0.005; // проводимость почвы, См/м
     Polarization polarization = Polarization::Horizontal;
+
+    // Крупный объект в области расчёта (здание, сфера и т. п.): объёмное
+    // включение с электрофизическими свойствами либо непрозрачная маска.
+    // См. src/core/object.hpp.
+    ObjectConfig object;
+
+    // Пределы для авто-уточнения поперечной сетки внутри объекта (задаёт
+    // backend по доступной памяти). 0 — без ограничения. maxCells — суммарное
+    // число ячеек базовой и уточнённой сеток; maxGridNy/maxGridNz — пределы
+    // размеров уточнённой сетки.
+    long long maxCells = 0;
+    int maxGridNy = 0;
+    int maxGridNz = 0;
 
     int pmlWidth = 16; // ширина PML-слоя, узлов
     double pmlStrength = 8.0; // максимальная мнимая часть растяжения координаты
@@ -146,6 +160,19 @@ struct SolverConfig {
     // режим вывода без повторного счёта. nullptr — считать всегда.
     const std::atomic_bool* skipLiveReference = nullptr;
 };
+
+// План автоматического уточнения поперечной сетки (Y–Z) внутри крупного
+// объекта. Пока волна идёт вне объекта, марш идёт на базовой сетке; при
+// входе в диапазон x объекта поле интерполируется на сетку, уплотнённую в
+// scale раз по каждой поперечной оси (физическая область и толщина PML
+// сохраняются), а при выходе возвращается на базовую. См. src/core/solver.cpp.
+struct ObjectRefinement {
+    bool active = false;       // уточнение будет применяться
+    int requiredScale = 1;     // требуемый фактор (степень двойки)
+    int scale = 1;             // фактический фактор с учётом пределов
+    bool limited = false;      // пределы не позволяют взять requiredScale
+};
+ObjectRefinement planObjectRefinement(const SolverConfig& cfg, const ObjectGeometry& g);
 
 // Результат автонастройки PML: что выбрано и при каком расчётном угле.
 struct PmlAutoResult {
@@ -240,6 +267,18 @@ struct SolverAdvice {
     double beamTopZM = 0.0;
     bool beamClippedY = false;
     bool beamClippedZ = false;
+
+    // Крупный объект: разрешение поперечной сетки внутри диэлектрика и
+    // предупреждения о положении. Шаг по X отдельного ограничения не имеет:
+    // ПУ моделирует медленно меняющуюся амплитуду, а схема Кранка–Николсона
+    // для объёмного члена безусловно устойчива.
+    bool objectResolutionLow = false; // dy или dz больше λ/(10·n)
+    bool objectOutsidePhysical = false; // объект не попадает в видимую область
+    bool objectInPml = false;           // объект попадает в поглощающий слой
+    double objectCellLimitM = 0.0;      // λ/(10·n)
+    int objectAutoRefineRequired = 1;   // нужный фактор уточнения сетки
+    int objectAutoRefineFactor = 1;     // фактический фактор (1 — без уточнения)
+    bool objectAutoRefineLimited = false; // пределы памяти/размеров не дают нужный
 };
 
 // См. src/core/advice.cpp.
@@ -322,6 +361,12 @@ struct SolverResult {
     // Сколько шагов по X не сошлось по итерациям SOR. Обычно 0: если
     // итерации расходятся, шаг дробится (см. effectiveDx/refinedSteps).
     int sorFailures = 0;
+
+    // Авто-уточнение поперечной сетки внутри крупного объекта: фактический
+    // фактор, число шагов на уточнённой сетке и был ли фактор ограничен.
+    int objectRefineFactor = 1;
+    int objectRefineSteps = 0;
+    bool objectRefineLimited = false;
 
     // Предохранитель пассивности PML: сколько шагов он срабатывал и сколько
     // гашений столбцов (верхний слой) и полос (боковые) сделал всего. Счёт по

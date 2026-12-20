@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.25)
 
-project(pwe_field VERSION 1.0.0 LANGUAGES CXX)
+project(pwe_field VERSION 1.1.0 LANGUAGES CXX)
 
 # ---------------------------------------------------------------------------
 # Номер сборки
@@ -81,6 +81,7 @@ add_library(pwe_core STATIC
     src/core/fft2.cpp
     src/core/antenna.cpp
     src/core/terrain.cpp
+    src/core/object.cpp
     src/core/solver.cpp
     src/core/solver_step.cpp
     src/core/solver_threads.cpp
@@ -291,6 +292,7 @@ enable_testing()
 set(_pwe_core_groups
     fft_and_source
     terrain_and_marching
+    object
     wide_angle_and_slope
     boundary_and_polarization
     pml_and_advice

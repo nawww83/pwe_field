@@ -1,0 +1,229 @@
+#include "object.hpp"
+
+#include "solver.hpp"
+
+#include <algorithm>
+#include <cmath>
+
+namespace pwe {
+namespace {
+
+bool pointInBoxFootprint(const ObjectGeometry& g, double x, double y)
+{
+    if (x < g.minX || x > g.maxX || y < g.minY || y > g.maxY)
+        return false;
+    const double du = x - g.centerX;
+    const double dv = y - g.centerY;
+    const double u = g.cosYaw * du + g.sinYaw * dv;
+    const double v = -g.sinYaw * du + g.cosYaw * dv;
+    return std::abs(u) <= g.halfX && std::abs(v) <= g.halfY;
+}
+
+bool pointInsideBox(const ObjectGeometry& g, double x, double y, double z)
+{
+    if (!pointInBoxFootprint(g, x, y))
+        return false;
+    return z >= g.zBase && z <= g.zBase + 2.0 * g.halfZ;
+}
+
+bool pointInsideSphere(const ObjectGeometry& g, double x, double y, double z)
+{
+    const double dx = x - g.centerX;
+    const double dy = y - g.centerY;
+    const double dz = z - g.zBase; // для сферы zBase — центр по Z
+    return dx * dx + dy * dy + dz * dz <= g.radius * g.radius;
+}
+
+} // namespace
+
+ObjectGeometry prepareObject(const ObjectConfig& obj, const TerrainConfig& terrain,
+                             double frequencyHz)
+{
+    ObjectGeometry g;
+    if (!obj.enabled)
+        return g;
+
+    g.enabled = true;
+    g.shape = obj.shape;
+    g.centerX = obj.centerX;
+    g.centerY = obj.centerY;
+    g.epsR = obj.epsR;
+    g.sigma = obj.sigma;
+    g.opaque = obj.opaque;
+
+    const double f = (std::isfinite(frequencyHz) && frequencyHz > 0.0) ? frequencyHz : 1.0;
+    const double k0 = 2.0 * kPi * f / kSpeedOfLight;
+    g.k0 = k0;
+    const double omega = 2.0 * kPi * f;
+    g.n2minus1 = Complex(obj.epsR - 1.0, obj.sigma / (omega * kEps0));
+
+    const double hCenter = sampleTerrain(terrain, obj.centerX, obj.centerY).h;
+
+    if (obj.shape == ObjectShape::Sphere) {
+        g.radius = std::max(obj.radius, 0.0);
+        // Нижняя точка сферы — на baseZ над рельефом в центре.
+        g.zBase = hCenter + obj.baseZ + g.radius; // центр сферы по Z
+        g.minZ = g.zBase - g.radius;
+        g.maxZ = g.zBase + g.radius;
+        g.minX = g.centerX - g.radius;
+        g.maxX = g.centerX + g.radius;
+        g.minY = g.centerY - g.radius;
+        g.maxY = g.centerY + g.radius;
+        return g;
+    }
+
+    g.halfX = 0.5 * std::max(obj.sizeX, 0.0);
+    g.halfY = 0.5 * std::max(obj.sizeY, 0.0);
+    g.halfZ = 0.5 * std::max(obj.sizeZ, 0.0);
+    const double yaw = obj.yawDeg * kPi / 180.0;
+    g.cosYaw = std::cos(yaw);
+    g.sinYaw = std::sin(yaw);
+    g.zBase = hCenter + obj.baseZ; // абсолютная нижняя грань в центре
+    g.zTop = g.zBase + 2.0 * g.halfZ;
+    g.maxZ = g.zTop;
+    // Проекция повёрнутого прямоугольника на оси X и Y.
+    const double ex = std::abs(g.cosYaw) * g.halfX + std::abs(g.sinYaw) * g.halfY;
+    const double ey = std::abs(g.sinYaw) * g.halfX + std::abs(g.cosYaw) * g.halfY;
+    g.minX = g.centerX - ex;
+    g.maxX = g.centerX + ex;
+    g.minY = g.centerY - ey;
+    g.maxY = g.centerY + ey;
+
+    g.terrainFoundation = obj.terrainFoundation;
+    g.terrainGapM = obj.baseZ;
+    if (g.terrainFoundation) {
+        // Габарит по низу: самый низкий рельеф под пятном объекта. Нужен для
+        // подсказок и оценки поперечного размера, сам расчёт берёт h(x,y)
+        // построчно. Сэмплируем сетку 9×9 по повёрнутому основанию.
+        double hMin = hCenter;
+        constexpr int kSamples = 4;
+        for (int iu = -kSamples; iu <= kSamples; ++iu) {
+            for (int iv = -kSamples; iv <= kSamples; ++iv) {
+                const double u = g.halfX * static_cast<double>(iu) / kSamples;
+                const double v = g.halfY * static_cast<double>(iv) / kSamples;
+                const double x = g.centerX + g.cosYaw * u - g.sinYaw * v;
+                const double y = g.centerY + g.sinYaw * u + g.cosYaw * v;
+                hMin = std::min(hMin, sampleTerrain(terrain, x, y).h);
+            }
+        }
+        g.minZ = hMin + obj.baseZ;
+    } else {
+        g.minZ = g.zBase;
+    }
+    return g;
+}
+
+bool objectContains(const ObjectGeometry& g, double x, double y, double z)
+{
+    if (!g.enabled)
+        return false;
+    if (g.terrainFoundation)
+        return objectContains(g, x, y, z, g.zBase - g.terrainGapM);
+    if (x < g.minX || x > g.maxX || y < g.minY || y > g.maxY || z < g.minZ || z > g.maxZ)
+        return false;
+    return g.shape == ObjectShape::Sphere ? pointInsideSphere(g, x, y, z)
+                                          : pointInsideBox(g, x, y, z);
+}
+
+bool objectContains(const ObjectGeometry& g, double x, double y, double z, double terrainH)
+{
+    if (!g.enabled)
+        return false;
+    if (!g.terrainFoundation)
+        return objectContains(g, x, y, z);
+    if (g.shape != ObjectShape::Box || !pointInBoxFootprint(g, x, y))
+        return false;
+    const double bottom = terrainH + g.terrainGapM;
+    return z >= bottom - 1.0e-12 && z <= g.zTop + 1.0e-12;
+}
+
+ObjectRefinement planObjectRefinement(const SolverConfig& cfg, const ObjectGeometry& g)
+{
+    ObjectRefinement out;
+    if (!g.enabled)
+        return out;
+    // Вне диапазона марша по X объект не встречается: уточнять нечего.
+    if (!(g.maxX > cfg.x0 && g.minX < cfg.xMax))
+        return out;
+
+    const double hmax = std::max(cfg.grid.dy, cfg.grid.dz);
+    if (!(hmax > 0.0))
+        return out;
+
+    const double lambda = kSpeedOfLight / std::max(cfg.frequencyHz, 1.0e-9);
+    double req = 1.0;
+    if (!cfg.object.opaque) {
+        // Внутри диэлектрика длина волны λ/n: шаг должен быть не больше
+        // λ/(10·n). n берётся по модулю комплексной ε, чтобы потери тоже
+        // учитывались в оценке длины волны.
+        const double omega = 2.0 * kPi * cfg.frequencyHz;
+        const Complex eps(cfg.object.epsR, cfg.object.sigma / (omega * kEps0));
+        const double n = std::sqrt(std::max(std::abs(eps), 1.0e-12));
+        const double limit = lambda / (10.0 * n);
+        req = std::max(req, hmax / limit);
+    }
+    // Геометрическое разрешение: хотя бы 8 ячеек по меньшему поперечному
+    // размеру объекта. Это нужно и непрозрачной маске, чтобы её граница не
+    // была ступенькой в одну ячейку.
+    const double extY = g.maxY - g.minY;
+    const double extZ = g.maxZ - g.minZ;
+    const double minExt = std::min(extY, extZ);
+    if (minExt > 1.0e-9)
+        req = std::max(req, hmax * 8.0 / minExt);
+
+    int need = 1;
+    while (static_cast<double>(need) < req * (1.0 - 1.0e-9) && need < 64)
+        need <<= 1;
+    out.requiredScale = need;
+    if (need <= 1)
+        return out;
+
+    // Не больше четырёх раз по каждой оси: выше начинают расти и число
+    // ячеек, и время SOR, а нужное разрешение разумнее получить базовой
+    // сеткой. Фактический фактор дополнительно ограничивается памятью.
+    constexpr int kMaxRefineScale = 4;
+    int s = std::min(need, kMaxRefineScale);
+    const long long baseCells =
+        static_cast<long long>(cfg.grid.ny) * static_cast<long long>(cfg.grid.nz);
+    auto fits = [&](int cand) {
+        if (cand <= 1)
+            return true;
+        const long long fny = static_cast<long long>(cfg.grid.ny) * cand;
+        const long long fnz = static_cast<long long>(cfg.grid.nz) * cand;
+        if (cfg.maxGridNy > 0 && fny > cfg.maxGridNy)
+            return false;
+        if (cfg.maxGridNz > 0 && fnz > cfg.maxGridNz)
+            return false;
+        if (cfg.maxCells > 0 && baseCells + fny * fnz > cfg.maxCells)
+            return false;
+        return true;
+    };
+    while (s > 1 && !fits(s))
+        s >>= 1;
+    out.scale = s;
+    out.limited = (s < out.requiredScale);
+    out.active = (s > 1);
+    return out;
+}
+
+double objectFraction(const ObjectGeometry& g, double x, double y, double h, double zPrime,
+                      double dy, double dz)
+{
+    if (!g.enabled)
+        return 0.0;
+
+    // 2×2 подвыборки в пределах ячейки вокруг узла: граница объекта
+    // пересекает ячейку, и доля занятого объёма получается дробной.
+    const double oy = 0.25 * dy;
+    const double oz = 0.25 * dz;
+    const double ys[2] = {y - oy, y + oy};
+    const double zs[2] = {zPrime - oz, zPrime + oz};
+    int hit = 0;
+    for (int iy = 0; iy < 2; ++iy)
+        for (int iz = 0; iz < 2; ++iz)
+            if (objectContains(g, x, ys[iy], h + zs[iz], h))
+                ++hit;
+    return 0.25 * static_cast<double>(hit);
+}
+
+} // namespace pwe

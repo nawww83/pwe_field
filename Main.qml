@@ -188,6 +188,27 @@ ApplicationWindow {
         property real epsR: 15.0
         property real groundSigma: 0.005
         property string polarization: "horizontal"
+
+        // Крупный объект в области расчёта (здание, сфера и т. п.): объёмное
+        // включение с электрофизическими свойствами или непрозрачная маска.
+        // См. src/core/object.hpp и docs/model.md.
+        property bool objectEnabled: false
+        property string objectShape: "box"
+        property real objectCenterX: 90.0
+        property real objectCenterY: 0.0
+        // Box: высота нижней грани над рельефом в центре; Sphere: низ сферы.
+        property real objectBaseZ: 0.0
+        // Box: фундамент по рельефу — низ следует местной земле, верх
+        // остаётся горизонтальным на отметке центра.
+        property bool objectFoundation: false
+        property real objectSizeX: 20.0
+        property real objectSizeY: 16.0
+        property real objectSizeZ: 15.0
+        property real objectYawDeg: 0.0
+        property real objectRadius: 8.0
+        property real objectEpsR: 4.0
+        property real objectSigma: 0.001
+        property bool objectOpaque: false
         // Рефракция в атмосфере: эффективный радиус Земли R_eff = k·R⊕.
         property bool earthRefraction: false
         property real earthRadiusFactor: 1.3333333
@@ -231,6 +252,9 @@ ApplicationWindow {
     // короткой трассе ещё в ближней зоне). Показывается нейтральным цветом и
     // не включает значок «не оптимально».
     property string adviceInfo: ""
+    // Подсказки по крупному объекту: показываются в разделе «Объект».
+    property string objectAdviceNote: ""
+    property string objectAdviceInfo: ""
     // Оценка максимальной крутизны рельефа по осям, °. Приходит из той же
     // оценки, что и подсказка: максимум |∂h/∂x| и |∂h/∂y| по области
     // расчёта. Пересчитывается вместе с adviceKey, в том числе для рельефа
@@ -251,8 +275,12 @@ ApplicationWindow {
         p.wedgeBaseHalf, p.wedgeTopHalf,
         p.wedgeAngleDeg, p.wedgeOffset, p.roughModes,
         p.seaDirectionDeg, p.seaSpreadDeg, p.seaModes, p.terrainFile,
-        p.terrainFileRevision, p.ny, p.nz,
-        p.dy, p.dz, p.pmlWidth, p.pmlStrength, p.pmlTargetDb, p.autoPml, p.wideAngle
+        p.terrainFileRevision, p.ny, p.nz, p.dx,
+        p.dy, p.dz, p.pmlWidth, p.pmlStrength, p.pmlTargetDb, p.autoPml, p.wideAngle,
+        p.objectEnabled, p.objectShape, p.objectCenterX, p.objectCenterY, p.objectBaseZ,
+        p.objectFoundation,
+        p.objectSizeX, p.objectSizeY, p.objectSizeZ, p.objectYawDeg, p.objectRadius,
+        p.objectEpsR, p.objectSigma, p.objectOpaque
     ].join("|")
     // На первичной инициализации таймер может быть ещё не создан.
     onAdviceKeyChanged: if (adviceTimer) adviceTimer.restart()
@@ -364,6 +392,7 @@ ApplicationWindow {
                                               && !terrainSection.expanded
                                               && !atmosphereSection.expanded
                                               && !soilSection.expanded
+                                              && !objectSection.expanded
                                               && !solverSection.expanded
 
     function toggleSections() {
@@ -374,6 +403,7 @@ ApplicationWindow {
         terrainSection.expanded = expand
         atmosphereSection.expanded = expand
         soilSection.expanded = expand
+        objectSection.expanded = expand
         solverSection.expanded = expand
     }
 
@@ -586,7 +616,21 @@ ApplicationWindow {
             "liveMap": p.liveMap,
             "slices": p.slices,
             "mode": p.mode,
-            "wideAngle": p.wideAngle
+            "wideAngle": p.wideAngle,
+            "objectEnabled": p.objectEnabled ? 1 : 0,
+            "objectShape": p.objectShape,
+            "objectCenterX": p.objectCenterX,
+            "objectCenterY": p.objectCenterY,
+            "objectBaseZ": p.objectBaseZ,
+            "objectFoundation": p.objectFoundation ? 1 : 0,
+            "objectSizeX": p.objectSizeX,
+            "objectSizeY": p.objectSizeY,
+            "objectSizeZ": p.objectSizeZ,
+            "objectYawDeg": p.objectYawDeg,
+            "objectRadius": p.objectRadius,
+            "objectEpsR": p.objectEpsR,
+            "objectSigma": p.objectSigma,
+            "objectOpaque": p.objectOpaque ? 1 : 0
         };
     }
 
@@ -614,6 +658,8 @@ ApplicationWindow {
         const a = backend.advise(calcParams())
         window.adviceNote = (a && a.note !== undefined) ? a.note : ""
         window.adviceInfo = (a && a.info !== undefined) ? a.info : ""
+        window.objectAdviceNote = (a && a.objectNote !== undefined) ? a.objectNote : ""
+        window.objectAdviceInfo = (a && a.objectInfo !== undefined) ? a.objectInfo : ""
         window.terrainSlopesReady = !!(a && a.ok)
         if (window.terrainSlopesReady) {
             window.terrainSlopeXDeg = a.maxSlopeDeg
@@ -687,6 +733,20 @@ ApplicationWindow {
             "epsR": p.epsR,
             "groundSigma": p.groundSigma,
             "polarization": p.polarization,
+            "objectEnabled": p.objectEnabled,
+            "objectShape": p.objectShape,
+            "objectCenterX": p.objectCenterX,
+            "objectCenterY": p.objectCenterY,
+            "objectBaseZ": p.objectBaseZ,
+            "objectFoundation": p.objectFoundation,
+            "objectSizeX": p.objectSizeX,
+            "objectSizeY": p.objectSizeY,
+            "objectSizeZ": p.objectSizeZ,
+            "objectYawDeg": p.objectYawDeg,
+            "objectRadius": p.objectRadius,
+            "objectEpsR": p.objectEpsR,
+            "objectSigma": p.objectSigma,
+            "objectOpaque": p.objectOpaque,
             "earthRefraction": p.earthRefraction,
             "earthRadiusFactor": p.earthRadiusFactor,
             "earthM0": p.earthM0,
@@ -825,7 +885,21 @@ ApplicationWindow {
                 "liveMap": p.liveMap,
                 "slices": p.slices,
                 "mode": p.mode,
-                "wideAngle": p.wideAngle
+                "wideAngle": p.wideAngle,
+                "objectEnabled": p.objectEnabled,
+                "objectShape": p.objectShape,
+                "objectCenterX": p.objectCenterX,
+                "objectCenterY": p.objectCenterY,
+                "objectBaseZ": p.objectBaseZ,
+                "objectFoundation": p.objectFoundation,
+                "objectSizeX": p.objectSizeX,
+                "objectSizeY": p.objectSizeY,
+                "objectSizeZ": p.objectSizeZ,
+                "objectYawDeg": p.objectYawDeg,
+                "objectRadius": p.objectRadius,
+                "objectEpsR": p.objectEpsR,
+                "objectSigma": p.objectSigma,
+                "objectOpaque": p.objectOpaque
             },
             "grid": {
                 "auto": autoGrid.checked,
@@ -1051,6 +1125,20 @@ ApplicationWindow {
         p.earthRefraction = q.earthRefraction === true
         p.earthRadiusFactor = sessionNumber(q.earthRadiusFactor, p.earthRadiusFactor, 0.5, 4)
         p.earthM0 = sessionNumber(q.refractivityM0, p.earthM0, 0, 500)
+        p.objectEnabled = q.objectEnabled === true
+        p.objectShape = sessionChoice(q.objectShape, ["box", "sphere"], p.objectShape)
+        p.objectCenterX = sessionNumber(q.objectCenterX, p.objectCenterX, -100000, 100000)
+        p.objectCenterY = sessionNumber(q.objectCenterY, p.objectCenterY, -1000, 1000)
+        p.objectBaseZ = sessionNumber(q.objectBaseZ, p.objectBaseZ, 0, 5000)
+        p.objectFoundation = q.objectFoundation === true
+        p.objectSizeX = sessionNumber(q.objectSizeX, p.objectSizeX, 0.1, 5000)
+        p.objectSizeY = sessionNumber(q.objectSizeY, p.objectSizeY, 0.1, 5000)
+        p.objectSizeZ = sessionNumber(q.objectSizeZ, p.objectSizeZ, 0.1, 5000)
+        p.objectYawDeg = sessionNumber(q.objectYawDeg, p.objectYawDeg, -180, 180)
+        p.objectRadius = sessionNumber(q.objectRadius, p.objectRadius, 0.1, 2500)
+        p.objectEpsR = sessionNumber(q.objectEpsR, p.objectEpsR, 1.01, 100)
+        p.objectSigma = sessionNumber(q.objectSigma, p.objectSigma, 0, 10)
+        p.objectOpaque = q.objectOpaque === true
         p.pmlWidth = sessionInteger(q.pmlWidth, p.pmlWidth, 0, 48)
         p.pmlStrength = sessionNumber(q.pmlStrength, p.pmlStrength, 0.5, 30)
         // Авто PML включено по умолчанию: отсутствие ключа в старом сеансе
@@ -1150,6 +1238,20 @@ ApplicationWindow {
         earthM0Param.value = p.earthM0
         epsParam.value = p.epsR
         sigmaParam.value = p.groundSigma
+        objectEnabledBox.checked = p.objectEnabled
+        objectShapeCombo.currentIndex = p.objectShape === "sphere" ? 1 : 0
+        objectCenterXParam.value = p.objectCenterX
+        objectCenterYParam.value = p.objectCenterY
+        objectBaseZParam.value = p.objectBaseZ
+        objectFoundationBox.checked = p.objectFoundation
+        objectSizeXParam.value = p.objectSizeX
+        objectSizeYParam.value = p.objectSizeY
+        objectSizeZParam.value = p.objectSizeZ
+        objectYawParam.value = p.objectYawDeg
+        objectRadiusParam.value = p.objectRadius
+        objectEpsRParam.value = p.objectEpsR
+        objectSigmaParam.value = p.objectSigma
+        objectOpaqueBox.checked = p.objectOpaque
         pmlWidthParam.value = p.pmlWidth
         pmlStrengthParam.value = p.pmlStrength
         autoPmlBox.checked = p.autoPml
@@ -1187,6 +1289,16 @@ ApplicationWindow {
         function onEarthM0Changed() { earthM0Param.value = p.earthM0 }
         function onEpsRChanged() { epsParam.value = p.epsR }
         function onGroundSigmaChanged() { sigmaParam.value = p.groundSigma }
+        function onObjectCenterXChanged() { objectCenterXParam.value = p.objectCenterX }
+        function onObjectCenterYChanged() { objectCenterYParam.value = p.objectCenterY }
+        function onObjectBaseZChanged() { objectBaseZParam.value = p.objectBaseZ }
+        function onObjectSizeXChanged() { objectSizeXParam.value = p.objectSizeX }
+        function onObjectSizeYChanged() { objectSizeYParam.value = p.objectSizeY }
+        function onObjectSizeZChanged() { objectSizeZParam.value = p.objectSizeZ }
+        function onObjectYawDegChanged() { objectYawParam.value = p.objectYawDeg }
+        function onObjectRadiusChanged() { objectRadiusParam.value = p.objectRadius }
+        function onObjectEpsRChanged() { objectEpsRParam.value = p.objectEpsR }
+        function onObjectSigmaChanged() { objectSigmaParam.value = p.objectSigma }
         function onPmlWidthChanged() { pmlWidthParam.value = p.pmlWidth }
         function onPmlStrengthChanged() { pmlStrengthParam.value = p.pmlStrength }
         function onSorOmegaChanged() { sorOmegaParam.value = p.sorOmega }
@@ -2442,6 +2554,229 @@ ApplicationWindow {
                                 stepSize: 0.5
                                 decimals: 1
                                 onValueModified: p.pmlStrength = value
+                            }
+                        }
+
+                        Section {
+                            id: objectSection
+                            title: "Объект"
+                            warning: window.objectAdviceNote
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 8
+
+                                HoverHandler {
+                                    id: objectEnabledHover
+                                    acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                                }
+
+                                ToolTip.visible: objectEnabledHover.hovered
+                                ToolTip.delay: 400
+                                ToolTip.text: "Учитывать крупный объект (здание, сфера и т. п.) в области расчёта.\n\nОбъект — объёмное включение с заданными εr и σ: в параболическом уравнении ему отвечает член k₀²(n² − 1)·u, где n² = εr + i·σ/(ω·ε₀). Непрозрачный объект задаётся жёстким нулём поля внутри (идеальная тень).\n\nОбъект должен быть заметно больше длины волны; внутри диэлектрика сетка должна разрешать длину волны λ/n."
+
+                                CheckBox {
+                                    id: objectEnabledBox
+                                    text: "Крупный объект"
+                                    checked: p.objectEnabled
+                                    onToggled: p.objectEnabled = checked
+                                }
+                            }
+
+                            CParam {
+                                id: objectShapeCombo
+                                enabled: p.objectEnabled
+                                title: "Форма"
+                                hint: "Форма объекта: параллелепипед (здание) с размерами вдоль собственных осей или сфера заданного радиуса.\nБез фундамента объект привязан к рельефу в точке своего центра: при подъёме рельефа он поднимается вместе с ним. Для параллелепипеда можно включить «Фундамент по рельефу»."
+                                model: ["Параллелепипед (здание)", "Сфера"]
+                                currentIndex: p.objectShape === "sphere" ? 1 : 0
+                                onActivated: (index) => p.objectShape = index === 1 ? "sphere" : "box"
+                            }
+
+                            DParam {
+                                id: objectCenterXParam
+                                enabled: p.objectEnabled
+                                title: "Центр X, м"
+                                hint: "Положение центра объекта в плане вдоль трассы, м (от начала трассы)."
+                                from: -100000
+                                to: 100000
+                                stepSize: 1
+                                decimals: 1
+                                onValueModified: p.objectCenterX = value
+                            }
+
+                            DParam {
+                                id: objectCenterYParam
+                                enabled: p.objectEnabled
+                                title: "Центр Y, м"
+                                hint: "Положение центра объекта в плане поперёк трассы, м (0 — ось трассы)."
+                                from: -1000
+                                to: 1000
+                                stepSize: 0.5
+                                decimals: 1
+                                onValueModified: p.objectCenterY = value
+                            }
+
+                            DParam {
+                                id: objectBaseZParam
+                                enabled: p.objectEnabled
+                                richTitle: true
+                                title: "Низ над рельефом, м"
+                                hint: "Высота нижней точки объекта над рельефом, м.\nБез фундамента — над рельефом в точке центра (0 — касание в центре).\nС фундаментом по рельефу — зазор нижней грани над местной землёй в каждой точке (0 — объект стоит на земле)."
+                                from: 0
+                                to: 5000
+                                stepSize: 0.5
+                                decimals: 2
+                                onValueModified: p.objectBaseZ = value
+                            }
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 8
+                                visible: p.objectEnabled && p.objectShape !== "sphere"
+
+                                HoverHandler {
+                                    id: objectFoundationHover
+                                    acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                                }
+
+                                ToolTip.visible: objectFoundationHover.hovered
+                                ToolTip.delay: 400
+                                ToolTip.text: "Фундамент по рельефу: нижняя грань в каждой точке следует местной земле (z = h(x,y) + «Низ над рельефом»), а верх остаётся горизонтальным на отметке «Низ над рельефом» + «Высота Z» над рельефом в центре.\n\nНа склоне объект не висит над впадиной и не уходит в грунт: с наветренной стороны он становится ниже, с подветренной — получает фундамент. Если рельеф поднимается выше верха, объект в этом месте отсутствует."
+
+                                CheckBox {
+                                    id: objectFoundationBox
+                                    text: "Фундамент по рельефу"
+                                    checked: p.objectFoundation
+                                    onToggled: p.objectFoundation = checked
+                                }
+                            }
+
+                            DParam {
+                                id: objectSizeXParam
+                                visible: p.objectEnabled && p.objectShape !== "sphere"
+                                title: "Размер X, м"
+                                hint: "Полный размер параллелепипеда вдоль собственной оси X, м (до поворота на угол Yaw)."
+                                from: 0.1
+                                to: 5000
+                                stepSize: 0.5
+                                decimals: 2
+                                onValueModified: p.objectSizeX = value
+                            }
+
+                            DParam {
+                                id: objectSizeYParam
+                                visible: p.objectEnabled && p.objectShape !== "sphere"
+                                title: "Размер Y, м"
+                                hint: "Полный размер параллелепипеда вдоль собственной оси Y, м (до поворота на угол Yaw)."
+                                from: 0.1
+                                to: 5000
+                                stepSize: 0.5
+                                decimals: 2
+                                onValueModified: p.objectSizeY = value
+                            }
+
+                            DParam {
+                                id: objectSizeZParam
+                                visible: p.objectEnabled && p.objectShape !== "sphere"
+                                title: "Высота Z, м"
+                                hint: "Полный вертикальный размер параллелепипеда (высота здания), м."
+                                from: 0.1
+                                to: 5000
+                                stepSize: 0.5
+                                decimals: 2
+                                onValueModified: p.objectSizeZ = value
+                            }
+
+                            DParam {
+                                id: objectYawParam
+                                visible: p.objectEnabled && p.objectShape !== "sphere"
+                                title: "Поворот, °"
+                                hint: "Поворот параллелепипеда вокруг вертикальной оси, °.\n0 — оси совпадают с осями X и Y трассы."
+                                from: -180
+                                to: 180
+                                stepSize: 1
+                                decimals: 1
+                                onValueModified: p.objectYawDeg = value
+                            }
+
+                            DParam {
+                                id: objectRadiusParam
+                                visible: p.objectEnabled && p.objectShape === "sphere"
+                                title: "Радиус, м"
+                                hint: "Радиус сферы, м."
+                                from: 0.1
+                                to: 2500
+                                stepSize: 0.5
+                                decimals: 2
+                                onValueModified: p.objectRadius = value
+                            }
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 8
+                                visible: p.objectEnabled
+
+                                HoverHandler {
+                                    id: objectOpaqueHover
+                                    acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                                }
+
+                                ToolTip.visible: objectOpaqueHover.hovered
+                                ToolTip.delay: 400
+                                ToolTip.text: "Непрозрачный объект: поле внутри принудительно равно нулю (идеальная тень, идеально проводящее препятствие).\n\nεr и σ непрозрачного объекта не используются: он полностью вытесняет поле."
+
+                                CheckBox {
+                                    id: objectOpaqueBox
+                                    text: "Непрозрачный (u = 0)"
+                                    checked: p.objectOpaque
+                                    onToggled: p.objectOpaque = checked
+                                }
+                            }
+
+                            DParam {
+                                id: objectEpsRParam
+                                visible: p.objectEnabled && !p.objectOpaque
+                                richTitle: true
+                                title: "<i>ε</i><sub>r</sub> объекта"
+                                hint: "Относительная диэлектрическая проницаемость материала объекта.\nВместе с проводимостью задаёт ε = εr + i·σ/(ω·ε₀) и n = √ε.\nОриентиры: кирпич и бетон 4–6, стекло 6–8, вода 80."
+                                from: 1.01
+                                to: 100
+                                stepSize: 0.1
+                                decimals: 2
+                                onValueModified: p.objectEpsR = value
+                            }
+
+                            DParam {
+                                id: objectSigmaParam
+                                visible: p.objectEnabled && !p.objectOpaque
+                                title: "Проводимость объекта, См/м"
+                                hint: "Удельная проводимость материала объекта, См/м.\n0 — диэлектрик без потерь. Ориентиры: сухой бетон 0.001–0.01, влажный бетон 0.01–0.1, металл ≫ 1000."
+                                from: 0
+                                to: 100000
+                                stepSize: 0.001
+                                decimals: 4
+                                onValueModified: p.objectSigma = value
+                            }
+
+                            Label {
+                                Layout.fillWidth: true
+                                Layout.preferredWidth: 0
+                                visible: window.objectAdviceNote.length > 0
+                                text: window.objectAdviceNote
+                                color: "#ffb74d"
+                                font.pixelSize: 11
+                                wrapMode: Text.WordWrap
+                            }
+
+                            Label {
+                                Layout.fillWidth: true
+                                Layout.preferredWidth: 0
+                                visible: window.objectAdviceInfo.length > 0
+                                text: window.objectAdviceInfo
+                                color: "#90a4ae"
+                                font.pixelSize: 11
+                                wrapMode: Text.WordWrap
                             }
                         }
 

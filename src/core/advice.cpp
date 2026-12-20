@@ -231,6 +231,43 @@ SolverAdvice adviseSolver(const SolverConfig& cfg)
     adv.beamClippedY = adv.beamHalfYM > adv.physicalHalfYM + 1.0e-9;
     adv.beamClippedZ = adv.beamTopZM > adv.physicalTopZM + 1.0e-9;
 
+    // --- Крупный объект ----------------------------------------------------
+    // Внутри диэлектрика длина волны λ/n, поэтому поперечная сетка должна
+    // разрешать хотя бы λ/(10·n). Ограничения на шаг по X нет: ПУ считает
+    // медленно меняющуюся комплексную амплитуду, а объёмный член в схеме
+    // Кранка–Николсона безусловно устойчив при любом dx.
+    if (cfg.object.enabled) {
+        const ObjectGeometry g = prepareObject(cfg.object, cfg.terrain, cfg.frequencyHz);
+        if (g.enabled) {
+            const ObjectRefinement refine = planObjectRefinement(cfg, g);
+            adv.objectAutoRefineRequired = refine.requiredScale;
+            adv.objectAutoRefineFactor = refine.scale;
+            adv.objectAutoRefineLimited = refine.limited;
+            const double omega = 2.0 * kPi * cfg.frequencyHz;
+            const Complex eps(cfg.object.epsR, cfg.object.sigma / (omega * kEps0));
+            const double n = std::sqrt(std::max(std::abs(eps), 1.0e-12));
+            adv.objectCellLimitM = lambda / (10.0 * n);
+            if (!cfg.object.opaque) {
+                const double hCell = std::max(cfg.grid.dy, cfg.grid.dz);
+                adv.objectResolutionLow = hCell > adv.objectCellLimitM * (1.0 + 1.0e-9);
+            }
+            const double physYMin =
+                (static_cast<double>(crop) - cfg.grid.ny / 2.0) * cfg.grid.dy;
+            const double physYMax = (static_cast<double>(cfg.grid.ny - crop - 1) -
+                                     cfg.grid.ny / 2.0) *
+                                    cfg.grid.dy;
+            const double hCenter = sampleTerrain(cfg.terrain, g.centerX, g.centerY).h;
+            const bool overlapsX = g.maxX > cfg.x0 && g.minX < cfg.xMax;
+            const bool overlapsY = g.maxY > physYMin && g.minY < physYMax;
+            const bool belowGround = g.maxZ < 0.0;
+            const bool aboveTop = g.minZ > hCenter + adv.physicalTopZM + 1.0e-9;
+            adv.objectOutsidePhysical = !overlapsX || !overlapsY || belowGround || aboveTop;
+            const bool sideInPml = overlapsY && (g.minY < physYMin || g.maxY > physYMax);
+            const bool topInPml = g.maxZ > hCenter + adv.physicalTopZM + 1.0e-9;
+            adv.objectInPml = !adv.objectOutsidePhysical && (sideInPml || topInPml);
+        }
+    }
+
     return adv;
 }
 

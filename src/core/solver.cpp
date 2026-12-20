@@ -11,9 +11,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <memory>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace pwe {
 namespace {
@@ -75,6 +78,476 @@ Complex groundImpedance(const SolverConfig& cfg)
 
 using namespace detail;
 
+namespace {
+
+// ---------------------------------------------------------------------------
+// Сеточный блок марша: всё, что зависит от поперечной сетки (ny, nz, dy, dz,
+// PML, производные рельефа, буферы SOR и спектральных поправок). Марш обычно
+// идёт на базовом блоке; внутри крупного объекта он переключается на
+// уточнённый блок (та же физическая область, шаги dy/S, dz/S, размеры
+// ny·S, nz·S, толщина PML в узлах тоже ×S) и возвращается на базовый после
+// выхода из объекта. См. planObjectRefinement и MarchGrid.
+// ---------------------------------------------------------------------------
+struct GridBlock {
+    SolverConfig cfg; // копия конфига с подменёнными grid и pmlWidth
+    int ny = 0;
+    int nz = 0;
+    double dy = 0.0;
+    double dz = 0.0;
+    int pmlWidth = 0;
+
+    PmlStretch pml;
+    std::vector<double> hx, hy, hyy, hNode, hSmooth, hxSmooth;
+    SorScratch scratch;
+
+    std::vector<double> wideMask;
+    std::vector<Complex> wideOrig;
+    std::vector<Complex> wideBuf;
+    std::unique_ptr<Fft2D> wideFft;
+    int wideNz = 0;
+    int widePad = 0;
+
+    std::unique_ptr<Fft2D> shearFft;
+    std::vector<Complex> shearBuf;
+    int shearNz = 0;
+    int shearPad = 0;
+
+    std::vector<Complex> pmlFilterBuf;
+
+    double k0Block = 0.0;
+
+    // s — целочисленный фактор уточнения (1 — базовая сетка). objectHere —
+    // будет ли этот блок считать шаги внутри объекта (тогда заранее
+    // выделяются буферы объекта).
+    void setup(const SolverConfig& base, int s, bool objectHere, double k0)
+    {
+        k0Block = k0;
+        cfg = base;
+        ny = base.grid.ny * s;
+        nz = base.grid.nz * s;
+        dy = base.grid.dy / static_cast<double>(s);
+        dz = base.grid.dz / static_cast<double>(s);
+        pmlWidth = base.pmlWidth * s;
+        cfg.grid.ny = ny;
+        cfg.grid.nz = nz;
+        cfg.grid.dy = dy;
+        cfg.grid.dz = dz;
+        cfg.pmlWidth = pmlWidth;
+
+        hx.assign(static_cast<size_t>(ny), 0.0);
+        hy.assign(static_cast<size_t>(ny), 0.0);
+        hyy.assign(static_cast<size_t>(ny), 0.0);
+        hNode.assign(static_cast<size_t>(ny), 0.0);
+        hSmooth.assign(static_cast<size_t>(ny), 0.0);
+        hxSmooth.assign(static_cast<size_t>(ny), 0.0);
+
+        pml = makePmlStretch(cfg, ny, nz);
+
+        // Скрчатч-буферы SOR — один набор на возможный поток.
+        {
+            const int wLive = liveWorkerCount(cfg, ny, nz);
+            const int wMax = workerCount(kMaxLiveThreads, ny, nz);
+            const int maxWorkers = std::max(wLive, wMax);
+            const size_t cells = static_cast<size_t>(ny) * static_cast<size_t>(nz);
+            scratch.maxWorkers = maxWorkers;
+            scratch.cpZ.resize(cells);
+            scratch.invZ.resize(cells);
+            scratch.AcoefZ.resize(cells);
+            scratch.alphaBC.resize(static_cast<size_t>(ny));
+            scratch.betaBC.resize(static_cast<size_t>(ny));
+            scratch.gammaBC.resize(static_cast<size_t>(ny));
+            scratch.AcoefBC.resize(static_cast<size_t>(ny));
+            scratch.cpY.resize(cells);
+            scratch.invY.resize(cells);
+            scratch.AySub.resize(static_cast<size_t>(ny));
+            scratch.AySup.resize(static_cast<size_t>(ny));
+            scratch.dpBuf.assign(static_cast<size_t>(maxWorkers),
+                                 std::vector<Complex>(static_cast<size_t>(nz)));
+            scratch.lineBuf.assign(static_cast<size_t>(maxWorkers),
+                                   std::vector<Complex>(static_cast<size_t>(nz)));
+            scratch.dpYBuf.assign(static_cast<size_t>(maxWorkers),
+                                  std::vector<Complex>(static_cast<size_t>(ny)));
+            scratch.lineYBuf.assign(static_cast<size_t>(maxWorkers),
+                                    std::vector<Complex>(static_cast<size_t>(ny)));
+            if (objectHere) {
+                if (cfg.object.opaque)
+                    scratch.objectMask.assign(cells, 0.0f);
+                else
+                    scratch.objectV.assign(cells, Complex(0.0, 0.0));
+            }
+        }
+
+        // Маска широкоугольной коррекции у PML.
+        wideMask.clear();
+        wideOrig.clear();
+        if (cfg.wideAngle && cfg.wideAnglePmlMask && pmlWidth > 0) {
+            wideMask.assign(static_cast<size_t>(ny) * nz, 1.0);
+            auto smooth = [](double t) {
+                t = std::clamp(t, 0.0, 1.0);
+                return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+            };
+            const int rampSide =
+                std::clamp((ny - 2 * pmlWidth) / 4, 1, std::max(1, 2 * pmlWidth));
+            const int rampTop = std::clamp((nz - pmlWidth) / 4, 1, std::max(1, 2 * pmlWidth));
+            auto sideWeight = [&](int i, int n) {
+                if (i < pmlWidth || i >= n - pmlWidth)
+                    return 0.0;
+                if (i < pmlWidth + rampSide)
+                    return smooth(static_cast<double>(i - pmlWidth) / rampSide);
+                if (i > n - pmlWidth - rampSide)
+                    return smooth(static_cast<double>(n - pmlWidth - i) / rampSide);
+                return 1.0;
+            };
+            auto topWeight = [&](int m) {
+                if (m >= nz - pmlWidth)
+                    return 0.0;
+                if (m > nz - pmlWidth - rampTop)
+                    return smooth(static_cast<double>(nz - pmlWidth - m) / rampTop);
+                return 1.0;
+            };
+            for (int j = 0; j < ny; ++j)
+                for (int m = 0; m < nz; ++m)
+                    wideMask[static_cast<size_t>(j) * nz + m] =
+                        sideWeight(j, ny) * topWeight(m);
+            wideOrig.resize(static_cast<size_t>(ny) * nz);
+        }
+    }
+
+    // Производные рельефа по Y на текущем шаге марша (как в исходном
+    // решателе): сглаживание h(y), затем hy и hyy конечными разностями.
+    void sampleStepTerrain(double xMid, Profile& prof)
+    {
+        const auto tTerrain = Clock::now();
+        for (int j = 0; j < ny; ++j) {
+            const TerrainSample t = sampleTerrain(cfg.terrain, xMid, (j - ny / 2) * dy);
+            if (t.h < -1.0e-9)
+                throw std::invalid_argument("Рельеф h(x,y) должен быть неотрицательным");
+            hx[static_cast<size_t>(j)] = t.hx;
+            hNode[static_cast<size_t>(j)] = t.h;
+        }
+        constexpr double w0 = 0.20416;
+        constexpr double w1 = 0.18017;
+        constexpr double w2 = 0.12383;
+        constexpr double w3 = 0.06628;
+        constexpr double w4 = 0.02763;
+        for (int j = 0; j < ny; ++j) {
+            const int jm1 = std::max(0, j - 1);
+            const int jp1 = std::min(ny - 1, j + 1);
+            const int jm2 = std::max(0, j - 2);
+            const int jp2 = std::min(ny - 1, j + 2);
+            const int jm3 = std::max(0, j - 3);
+            const int jp3 = std::min(ny - 1, j + 3);
+            const int jm4 = std::max(0, j - 4);
+            const int jp4 = std::min(ny - 1, j + 4);
+            hSmooth[static_cast<size_t>(j)] =
+                w0 * hNode[static_cast<size_t>(j)] +
+                w1 * (hNode[static_cast<size_t>(jm1)] + hNode[static_cast<size_t>(jp1)]) +
+                w2 * (hNode[static_cast<size_t>(jm2)] + hNode[static_cast<size_t>(jp2)]) +
+                w3 * (hNode[static_cast<size_t>(jm3)] + hNode[static_cast<size_t>(jp3)]) +
+                w4 * (hNode[static_cast<size_t>(jm4)] + hNode[static_cast<size_t>(jp4)]);
+            hxSmooth[static_cast<size_t>(j)] =
+                w0 * hx[static_cast<size_t>(j)] +
+                w1 * (hx[static_cast<size_t>(jm1)] + hx[static_cast<size_t>(jp1)]) +
+                w2 * (hx[static_cast<size_t>(jm2)] + hx[static_cast<size_t>(jp2)]) +
+                w3 * (hx[static_cast<size_t>(jm3)] + hx[static_cast<size_t>(jp3)]) +
+                w4 * (hx[static_cast<size_t>(jm4)] + hx[static_cast<size_t>(jp4)]);
+        }
+        for (int j = 0; j < ny; ++j)
+            hx[static_cast<size_t>(j)] = hxSmooth[static_cast<size_t>(j)];
+        for (int j = 0; j < ny; ++j) {
+            const int jm = std::max(0, j - 1);
+            const int jp = std::min(ny - 1, j + 1);
+            hy[static_cast<size_t>(j)] =
+                (hSmooth[static_cast<size_t>(jp)] - hSmooth[static_cast<size_t>(jm)]) /
+                ((jp - jm) * dy);
+            hyy[static_cast<size_t>(j)] =
+                (jp > j && j > jm)
+                    ? (hSmooth[static_cast<size_t>(jp)] -
+                       2.0 * hSmooth[static_cast<size_t>(j)] + hSmooth[static_cast<size_t>(jm)]) /
+                          (dy * dy)
+                    : 0.0;
+        }
+        prof.terrain += since(tTerrain);
+    }
+
+    // Спектральный сдвиг по наклону рельефа вдоль трассы (точный наклон).
+    void applySlopeShear(std::vector<Complex>& field, double step, Profile& prof)
+    {
+        const auto tSlope = Clock::now();
+        bool any = false;
+        for (int j = 0; j < ny; ++j) {
+            if (hx[static_cast<size_t>(j)] != 0.0) {
+                any = true;
+                break;
+            }
+        }
+        if (!any) {
+            prof.slope += since(tSlope);
+            return;
+        }
+
+        const int workers = std::max(1, liveWorkerCount(cfg, ny, nz));
+        if (!shearFft) {
+            const int padNeeded = std::max(16, nz / 8 + 8);
+            int nzp = 16;
+            while (nzp < nz + 2 * padNeeded)
+                nzp <<= 1;
+            shearNz = nzp;
+            shearPad = (shearNz - nz) / 2;
+            shearFft = std::make_unique<Fft2D>(shearNz, workers);
+            shearBuf.assign(static_cast<size_t>(ny) * shearNz, Complex(0.0, 0.0));
+        }
+        shearFft->setThreads(workers);
+
+        const int limit = std::max(1, nz / 8);
+        int maxCells = 0;
+        for (int j = 0; j < ny; ++j)
+            maxCells = std::max(
+                maxCells,
+                static_cast<int>(std::ceil(std::abs(hx[static_cast<size_t>(j)]) * step / dz)));
+        const int parts = std::max(1, (maxCells + limit - 1) / limit);
+        const double sub = step / static_cast<double>(parts);
+        const double dkzP = 2.0 * kPi / (static_cast<double>(shearNz) * dz);
+        const double sNyq = 0.5 * static_cast<double>(shearNz);
+        constexpr double kShearDamp = 40.0;
+
+        for (int part = 0; part < parts; ++part) {
+#pragma omp parallel for schedule(static) num_threads(workers) if (workers > 1)
+            for (int j = 0; j < ny; ++j) {
+                const size_t row = static_cast<size_t>(j) * nz;
+                const size_t prow = static_cast<size_t>(j) * shearNz;
+                const Complex ground = field[row];
+                for (int k = 0; k < shearPad; ++k)
+                    shearBuf[prow + static_cast<size_t>(k)] = ground;
+                for (int m = 0; m < nz; ++m)
+                    shearBuf[prow + static_cast<size_t>(shearPad + m)] =
+                        field[row + static_cast<size_t>(m)];
+                for (int k = shearPad + nz; k < shearNz; ++k)
+                    shearBuf[prow + static_cast<size_t>(k)] = Complex(0.0, 0.0);
+            }
+            shearFft->forwardAlongZ(shearBuf, ny, shearNz);
+#pragma omp parallel for schedule(static) num_threads(workers) if (workers > 1)
+            for (int j = 0; j < ny; ++j) {
+                const double hxv = hx[static_cast<size_t>(j)];
+                if (hxv == 0.0)
+                    continue;
+                const size_t prow = static_cast<size_t>(j) * shearNz;
+                for (int m = 0; m < shearNz; ++m) {
+                    const int mm = (m < shearNz / 2) ? m : m - shearNz;
+                    const double phase = mm * dkzP * hxv * sub;
+                    Complex shift(std::cos(phase), std::sin(phase));
+                    const double s = std::abs(mm) / sNyq;
+                    if (s > 0.4) {
+                        const double s2 = s * s;
+                        const double s8 = s2 * s2 * s2 * s2;
+                        shift *= std::exp(-kShearDamp * std::abs(hxv) * sub * s8);
+                    }
+                    shearBuf[prow + static_cast<size_t>(m)] *= shift;
+                }
+            }
+            shearFft->inverseAlongZ(shearBuf, ny, shearNz);
+#pragma omp parallel for schedule(static) num_threads(workers) if (workers > 1)
+            for (int j = 0; j < ny; ++j) {
+                const size_t row = static_cast<size_t>(j) * nz;
+                const size_t prow = static_cast<size_t>(j) * shearNz;
+                for (int m = 0; m < nz; ++m)
+                    field[row + static_cast<size_t>(m)] =
+                        shearBuf[prow + static_cast<size_t>(shearPad + m)];
+            }
+        }
+        prof.slope += since(tSlope);
+    }
+
+    // Широкоугольная коррекция (split-step) в поперечном спектре.
+    void applyWideAngle(std::vector<Complex>& field, double step, Profile& prof)
+    {
+        const auto tWide = Clock::now();
+        constexpr double kHighAngleK0 = 0.5;
+        const int workers = std::max(1, liveWorkerCount(cfg, ny, nz));
+        const std::ptrdiff_t cells = static_cast<std::ptrdiff_t>(field.size());
+        if (!wideMask.empty()) {
+#pragma omp parallel for schedule(static) num_threads(workers) if (workers > 1)
+            for (std::ptrdiff_t i = 0; i < cells; ++i)
+                wideOrig[static_cast<size_t>(i)] = field[static_cast<size_t>(i)];
+        }
+        if (!wideFft) {
+            const int padNeeded = std::max(16, nz / 8 + 8);
+            int nzp = 16;
+            while (nzp < nz + 2 * padNeeded)
+                nzp <<= 1;
+            wideNz = nzp;
+            widePad = (wideNz - nz) / 2;
+            wideFft = std::make_unique<Fft2D>(std::max(ny, wideNz), workers);
+            wideBuf.assign(static_cast<size_t>(ny) * wideNz, Complex(0.0, 0.0));
+        }
+        wideFft->setThreads(workers);
+
+#pragma omp parallel for schedule(static) num_threads(workers) if (workers > 1)
+        for (int j = 0; j < ny; ++j) {
+            const size_t row = static_cast<size_t>(j) * nz;
+            const size_t prow = static_cast<size_t>(j) * wideNz;
+            for (int k = 0; k < widePad; ++k)
+                wideBuf[prow + static_cast<size_t>(k)] = Complex(0.0, 0.0);
+            for (int m = 0; m < nz; ++m)
+                wideBuf[prow + static_cast<size_t>(widePad + m)] = field[row + m];
+            for (int k = widePad + nz; k < wideNz; ++k)
+                wideBuf[prow + static_cast<size_t>(k)] = Complex(0.0, 0.0);
+        }
+        wideFft->forward(wideBuf, ny, wideNz);
+        const double dky = 2.0 * kPi / (static_cast<double>(ny) * dy);
+        const double dkzWide = 2.0 * kPi / (static_cast<double>(wideNz) * dz);
+#pragma omp parallel for schedule(static) num_threads(workers) if (workers > 1)
+        for (int j = 0; j < ny; ++j) {
+            const int jj = (j < ny / 2) ? j : j - ny;
+            const double ky = jj * dky;
+            const double sy = std::sin(0.5 * ky * dy);
+            const double kd2y = 4.0 * sy * sy / (dy * dy);
+            const size_t prow = static_cast<size_t>(j) * wideNz;
+            for (int m = 0; m < wideNz; ++m) {
+                const int mm = (m < wideNz / 2) ? m : m - wideNz;
+                const double kz = mm * dkzWide;
+                const double kp2 = ky * ky + kz * kz;
+                Complex& v = wideBuf[prow + static_cast<size_t>(m)];
+                const double kappa = std::sqrt(kp2);
+                const double kCut0 = 0.74 * k0Block;
+                const double kCut1 = 0.93 * k0Block;
+                const double u = std::clamp((kappa - kCut0) / (k0Block - kCut0), 0.0, 1.0);
+                const double highAngleRate = kHighAngleK0 * k0Block * u * u * (3.0 - 2.0 * u);
+                if (kp2 >= k0Block * k0Block) {
+                    v *= std::exp(-step * (highAngleRate + std::sqrt(kp2 - k0Block * k0Block)));
+                    continue;
+                }
+                const double sz = std::sin(0.5 * kz * dz);
+                const double kd2 = kd2y + 4.0 * sz * sz / (dz * dz);
+                const double s = step * kd2 / (4.0 * k0Block);
+                double phase = step * (std::sqrt(k0Block * k0Block - kp2) - k0Block) +
+                               2.0 * std::atan(s);
+                if (kappa > kCut0) {
+                    const double t = std::clamp((kappa - kCut0) / (kCut1 - kCut0), 0.0, 1.0);
+                    phase *= 0.5 * (1.0 + std::cos(kPi * t));
+                }
+                if (highAngleRate > 0.0)
+                    v *= std::exp(-step * highAngleRate);
+                v *= Complex(std::cos(phase), std::sin(phase));
+            }
+        }
+        wideFft->inverse(wideBuf, ny, wideNz);
+#pragma omp parallel for schedule(static) num_threads(workers) if (workers > 1)
+        for (int j = 0; j < ny; ++j) {
+            const size_t row = static_cast<size_t>(j) * nz;
+            const size_t prow = static_cast<size_t>(j) * wideNz;
+            if (wideMask.empty()) {
+                for (int m = 0; m < nz; ++m)
+                    field[row + static_cast<size_t>(m)] =
+                        wideBuf[prow + static_cast<size_t>(widePad + m)];
+            } else {
+                for (int m = 0; m < nz; ++m) {
+                    const size_t k = row + static_cast<size_t>(m);
+                    const Complex corrected = wideBuf[prow + static_cast<size_t>(widePad + m)];
+                    field[k] = wideOrig[k] + wideMask[k] * (corrected - wideOrig[k]);
+                }
+            }
+        }
+        prof.wide += since(tWide);
+    }
+};
+
+// Перенос поля между сетками одной физической области (обе — степени
+// двойки) через спектр: повышение — дополнение спектра нулями (с делением
+// найквистовской моды), понижение — отбрасывание частот выше новой
+// найквистовой. Такой перенос точен для полей, разрешённых базовой сеткой.
+struct FreqBins {
+    int dst[2] = {0, 0};
+    double w[2] = {0.0, 0.0};
+    int count = 0;
+    void add(int d, double weight)
+    {
+        if (count < 2) {
+            dst[count] = d;
+            w[count] = weight;
+            ++count;
+        }
+    }
+};
+
+std::vector<FreqBins> freqBinMap(int srcN, int dstN)
+{
+    std::vector<FreqBins> map(static_cast<size_t>(srcN));
+    if (srcN == dstN) {
+        for (int a = 0; a < srcN; ++a)
+            map[static_cast<size_t>(a)].add(a, 1.0);
+        return map;
+    }
+    if (dstN > srcN) {
+        for (int a = 0; a < srcN; ++a) {
+            FreqBins& b = map[static_cast<size_t>(a)];
+            if (a == srcN / 2) {
+                // Найквистовская мода: половина на +N/2, половина на -N/2.
+                b.add(srcN / 2, 0.5);
+                b.add(dstN - srcN / 2, 0.5);
+            } else if (a < srcN / 2) {
+                b.add(a, 1.0);
+            } else {
+                b.add(dstN - (srcN - a), 1.0);
+            }
+        }
+        return map;
+    }
+    for (int a = 0; a < srcN; ++a) {
+        const int fa = (a < srcN / 2) ? a : a - srcN;
+        if (fa >= 0 && fa < dstN / 2)
+            map[static_cast<size_t>(a)].add(fa, 1.0);
+        else if (fa < 0 && fa > -(dstN / 2))
+            map[static_cast<size_t>(a)].add(dstN + fa, 1.0);
+    }
+    return map;
+}
+
+void resampleGridField(const std::vector<Complex>& src, int sNy, int sNz,
+                       std::vector<Complex>& dst, int dNy, int dNz, int threads)
+{
+    dst.assign(static_cast<size_t>(dNy) * static_cast<size_t>(dNz), Complex(0.0, 0.0));
+    if (sNy == dNy && sNz == dNz) {
+        dst = src;
+        return;
+    }
+    std::vector<Complex> spec = src;
+    Fft2D fft(std::max(std::max(sNy, sNz), std::max(dNy, dNz)), std::max(1, threads));
+    fft.forward(spec, sNy, sNz);
+    const std::vector<FreqBins> jm = freqBinMap(sNy, dNy);
+    const std::vector<FreqBins> mm = freqBinMap(sNz, dNz);
+    const double scale = (static_cast<double>(dNy) * dNz) /
+                         (static_cast<double>(sNy) * sNz);
+    for (int j = 0; j < sNy; ++j) {
+        const FreqBins& jb = jm[static_cast<size_t>(j)];
+        if (jb.count == 0)
+            continue;
+        for (int m = 0; m < sNz; ++m) {
+            const FreqBins& mb = mm[static_cast<size_t>(m)];
+            if (mb.count == 0)
+                continue;
+            const Complex v = spec[static_cast<size_t>(j) * sNz + m] * scale;
+            for (int ij = 0; ij < jb.count; ++ij)
+                for (int im = 0; im < mb.count; ++im)
+                    dst[static_cast<size_t>(jb.dst[ij]) * dNz + mb.dst[im]] +=
+                        v * (jb.w[ij] * mb.w[im]);
+        }
+    }
+    fft.inverse(dst, dNy, dNz);
+}
+
+void zeroFieldEdges(std::vector<Complex>& f, int ny, int nz)
+{
+    for (int m = 0; m < nz; ++m) {
+        f[static_cast<size_t>(m)] = Complex(0.0, 0.0);
+        f[static_cast<size_t>(ny - 1) * nz + m] = Complex(0.0, 0.0);
+    }
+    for (int j = 0; j < ny; ++j)
+        f[static_cast<size_t>(j) * nz + (nz - 1)] = Complex(0.0, 0.0);
+}
+
+} // namespace
+
 SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* cancel,
                             const ProgressFn& progress, const LiveFn& live,
                             const std::atomic_bool* pause) const
@@ -111,6 +584,14 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
         }
         res.pml = pmlInfo;
         validate(cfg);
+
+        // Геометрия крупного объекта привязана к рельефу в его центре, поэтому
+        // готовится один раз перед маршем (см. src/core/object.cpp).
+        const ObjectGeometry object = prepareObject(cfg.object, cfg.terrain, cfg.frequencyHz);
+
+        // План авто-уточнения поперечной сетки внутри объекта (если она
+        // требуется и помещается в пределы памяти).
+        const ObjectRefinement refinePlan = planObjectRefinement(cfg, object);
 
         const int ny = cfg.grid.ny;
         const int nz = cfg.grid.nz;
@@ -163,6 +644,28 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                << ", wideAngle=" << (cfg.wideAngle ? 1 : 0)
                << ", spectralSlope=" << (cfg.spectralSlope ? 1 : 0)
                << ", exactReference=" << (cfg.exactReference ? 1 : 0);
+            if (object.enabled) {
+                os << ", объект="
+                   << (object.shape == ObjectShape::Sphere ? "сфера" : "параллелепипед")
+                   << (object.opaque ? " (непрозрачный)" : "") << ", центр=(" << object.centerX
+                   << ", " << object.centerY << "), zBase=" << object.zBase;
+                if (object.terrainFoundation)
+                    os << " (фундамент по рельефу)";
+                if (object.shape == ObjectShape::Sphere)
+                    os << ", R=" << object.radius;
+                else
+                    os << ", размеры=" << (2.0 * object.halfX) << "×" << (2.0 * object.halfY)
+                       << "×" << (2.0 * object.halfZ);
+                if (!object.opaque)
+                    os << ", epsR=" << object.epsR << ", sigma=" << object.sigma;
+                if (refinePlan.active)
+                    os << ", автоуточнение сетки в объекте=×" << refinePlan.scale << " (сетка "
+                       << (ny * refinePlan.scale) << "×" << (nz * refinePlan.scale) << ", dy="
+                       << (dy / refinePlan.scale) << " м, dz=" << (dz / refinePlan.scale) << " м)";
+                else if (refinePlan.limited)
+                    os << ", автоуточнение сетки ограничено (нужно ×" << refinePlan.requiredScale
+                       << ")";
+            }
             pwe::logging::event(os.str());
         }
 
@@ -233,20 +736,39 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
             }
         }
 
-        // Поперечное волновое число по Y — для широкоугольной коррекции.
-        // По Z коррекция работает на расширенной сетке, поэтому шаг по k_z
-        // считается там, где создаётся буфер (dkzWide).
-        const double dky = 2.0 * kPi / (static_cast<double>(ny) * dy);
+        res.objectRefineFactor = refinePlan.scale;
+        res.objectRefineLimited = refinePlan.limited;
 
         // Комплексный импеданс почвы для условия Леонтовича (см.
         // detail::groundImpedance и docs/model.md, §5.8).
         const Complex eta = groundImpedance(cfg);
 
-        const PmlStretch pml = makePmlStretch(cfg, ny, nz);
+        // Базовый блок — сетка, выбранная пользователем/авто-сеткой (она не
+        // зависит от объекта). Уточнённый блок строится по плану и живёт
+        // только пока марш находится в диапазоне x объекта.
+        GridBlock baseBlock;
+        baseBlock.setup(cfg, 1, cfg.object.enabled && !refinePlan.active, k0);
+        GridBlock fineBlock;
+        if (refinePlan.active)
+            fineBlock.setup(cfg, refinePlan.scale, true, k0);
 
         std::vector<Complex> u = source.field;
         std::vector<Complex> un = u;
+        // Поле на базовой сетке для срезов и живой карты: после каждого
+        // принятого шага синхронизируется с активной сеткой (внутри объекта
+        // — понижением уточнённого поля). prev/curr — на xPrev/x.
+        std::vector<Complex> basePrev = u;
+        std::vector<Complex> baseCurr = u;
         prof.setup += since(tSetup);
+
+        // Состояние переключения сетки. adaptive — уточнение включено;
+        // enterX/exitX — границы (по X) участка, где марш идёт на fineBlock.
+        const bool adaptive = refinePlan.active;
+        const double enterX = std::clamp(object.minX, cfg.x0, cfg.xMax);
+        const double exitX = std::clamp(object.maxX, cfg.x0, cfg.xMax);
+        bool fineActive = false;
+        GridBlock* active = &baseBlock;
+        int objectRefineSteps = 0;
 
         // Дальности срезов.
         std::vector<double> targets;
@@ -266,15 +788,57 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
         const int cny = ny - 2 * crop;
         const int cnz = nz - crop;
 
-        std::vector<double> hx(ny), hy(ny), hyy(ny);
-        std::vector<double> hNode(ny);
-        std::vector<double> hSmooth(ny);
-        std::vector<double> hxSmooth(ny);
         size_t nextTarget = 0;
         double x = cfg.x0;
         int steps = 0;
         double totalIterations = 0.0;
         const double epsX = 1.0e-9;
+
+        // Переключение активной сетки в границах x объекта. Поле переносится
+        // между сетками через спектр (нулевое дополнение/усечение), поэтому
+        // физическая область и PML сохраняются, а поле базовой сетки
+        // остаётся согласованным до и после уточнённого участка.
+        auto switchToFine = [&]() {
+            const auto tSwitch = Clock::now();
+            const int workers = std::max(1, liveWorkers());
+            std::vector<Complex> fine;
+            resampleGridField(u, baseBlock.ny, baseBlock.nz, fine, fineBlock.ny, fineBlock.nz,
+                              workers);
+            zeroFieldEdges(fine, fineBlock.ny, fineBlock.nz);
+            u.swap(fine);
+            un = u;
+            basePrev = baseCurr;
+            active = &fineBlock;
+            fineActive = true;
+            {
+                std::ostringstream os;
+                os << "Решатель: уточнение сетки включено на x=" << x << " м: "
+                   << fineBlock.ny << "×" << fineBlock.nz << ", dy=" << fineBlock.dy
+                   << " м, dz=" << fineBlock.dz << " м (фактор ×" << refinePlan.scale << ")";
+                pwe::logging::event(os.str());
+            }
+            prof.setup += since(tSwitch);
+        };
+        auto switchToBase = [&]() {
+            const auto tSwitch = Clock::now();
+            const int workers = std::max(1, liveWorkers());
+            std::vector<Complex> base;
+            resampleGridField(u, fineBlock.ny, fineBlock.nz, base, baseBlock.ny, baseBlock.nz,
+                              workers);
+            zeroFieldEdges(base, baseBlock.ny, baseBlock.nz);
+            u.swap(base);
+            un = u;
+            baseCurr = u;
+            active = &baseBlock;
+            fineActive = false;
+            {
+                std::ostringstream os;
+                os << "Решатель: возврат на базовую сетку " << baseBlock.ny << "×"
+                   << baseBlock.nz << " на x=" << x << " м (после объекта)";
+                pwe::logging::event(os.str());
+            }
+            prof.setup += since(tSwitch);
+        };
 
         // Порог предупреждения о сильном поле. |u| нормировано на источник,
         // поэтому +30 дБ (|u| = 30) — уже много, но ещё не приговор:
@@ -336,7 +900,7 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
             // dx = 0.7 м срез «40 м» попадал бы на 40.6 м (первый узел за
             // целью), и подпись обещала бы не то, что посчитано.
             auto fieldAt = [&](size_t idx) -> Complex {
-                return (1.0 - w) * un[idx] + w * u[idx];
+                return (1.0 - w) * basePrev[idx] + w * baseCurr[idx];
             };
 
             // Опорное поле в свободном пространстве: аналитическое
@@ -523,440 +1087,35 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
             }
         }
 
-        // Производные рельефа по Y берём из того же сеточного профиля h(y),
-        // который видит схема, а не из аналитических формул типа рельефа. На
-        // изломе (вершина и подошва клина, гребень) наклон меняется скачком:
-        // аналитическая h_yy там равна нулю, хотя для сетки это дельта
-        // кривизны. Пропущенная дельта делает разностный оператор
-        // несамосопряжённым, и на крутых изломах поле экспоненциально растёт
-        // вдоль X — у клина по умолчанию это давало +100 дБ над вершиной.
-        // Конечные разности по h дают согласованные h_y и h_yy: рост исчезает,
-        // а на гладком рельефе результат не меняется.
-        auto sampleStepTerrain = [&](double xMid) {
-            const auto tTerrain = Clock::now();
-            for (int j = 0; j < ny; ++j) {
-                const TerrainSample t = sampleTerrain(cfg.terrain, xMid, (j - ny / 2) * dy);
-                if (t.h < -1.0e-9)
-                    throw std::invalid_argument("Рельеф h(x,y) должен быть неотрицательным");
-                hx[j] = t.hx;
-                hNode[j] = t.h;
-            }
-
-            // Сглаживаем h(y) на масштабе пары ячеек, прежде чем считать
-            // производные. Математический излом (острие и подошва клина,
-            // гребень) на сетке выглядит как дельта-кривизна в одном узле:
-            // её спектр — broadband, вплоть до шага сетки. Схема Кранка–
-            // Николсона такие поперечные волны не затухает, и вдоль трассы
-            // остаются «зубчики» с периодом 2–4 узла. Гауссово ядро
-            // (σ ≈ 2·dy, радиус 4 узла) размазывает дельту по девяти узлам:
-            // геометрия склона не меняется, а сеточный источник исчезает.
-            // Радиус 3σ важен: обрезанное по ±2 ячейки ядро само даёт
-            // высокочастотные боковые лепестки и почти не помогает.
-            // h, hy и hyy берутся из одного сглаженного профиля, поэтому
-            // разностный оператор остаётся согласованным.
-            constexpr double w0 = 0.20416;
-            constexpr double w1 = 0.18017;
-            constexpr double w2 = 0.12383;
-            constexpr double w3 = 0.06628;
-            constexpr double w4 = 0.02763;
-            for (int j = 0; j < ny; ++j) {
-                const int jm1 = std::max(0, j - 1);
-                const int jp1 = std::min(ny - 1, j + 1);
-                const int jm2 = std::max(0, j - 2);
-                const int jp2 = std::min(ny - 1, j + 2);
-                const int jm3 = std::max(0, j - 3);
-                const int jp3 = std::min(ny - 1, j + 3);
-                const int jm4 = std::max(0, j - 4);
-                const int jp4 = std::min(ny - 1, j + 4);
-                hSmooth[j] = w0 * hNode[j] + w1 * (hNode[jm1] + hNode[jp1]) +
-                             w2 * (hNode[jm2] + hNode[jp2]) + w3 * (hNode[jm3] + hNode[jp3]) +
-                             w4 * (hNode[jm4] + hNode[jp4]);
-                // Наклон вдоль трассы тоже сглаживаем по Y: у повёрнутого
-                // клина линия излома пересекает сетку, и hx(y) меняется
-                // скачком. В согласовании hy/hyy он не участвует, поэтому
-                // отдельное сглаживание не ломает самосопряжённость.
-                hxSmooth[j] = w0 * hx[j] + w1 * (hx[jm1] + hx[jp1]) + w2 * (hx[jm2] + hx[jp2]) +
-                              w3 * (hx[jm3] + hx[jp3]) + w4 * (hx[jm4] + hx[jp4]);
-            }
-            for (int j = 0; j < ny; ++j)
-                hx[j] = hxSmooth[j];
-
-            for (int j = 0; j < ny; ++j) {
-                const int jm = std::max(0, j - 1);
-                const int jp = std::min(ny - 1, j + 1);
-                hy[j] = (hSmooth[jp] - hSmooth[jm]) / ((jp - jm) * dy);
-                hyy[j] = (jp > j && j > jm)
-                             ? (hSmooth[jp] - 2.0 * hSmooth[j] + hSmooth[jm]) / (dy * dy)
-                             : 0.0;
-            }
-            prof.terrain += since(tTerrain);
-        };
-
-        // Широкоугольная коррекция: недостающая фаза точного распространения
-        // добавляется не в схему шага, а отдельным спектральным множителем
-        // после него. Для моды с поперечным волновым числом κ:
-        //   точная фаза за шаг      exp(i·dx·(√(k0²−κ²) − k0)),
-        //   параксиальный шаг       exp(−i·dx·κ_d²/(2k0)),
-        // поэтому коррекция       exp(i·dx·[(√(k0²−κ²) − k0) + κ_d²/(2k0)]),
-        // где κ_d² — символ дискретного лапласиана на сетке. Второе слагаемое
-        // попутно убирает поперечную сеточную дисперсию в свободном поле;
-        // на рельефе и в PML оператор не диагонален, и это приближение.
-        //
-        // Куда именно применяется коррекция, решает wideAnglePmlMask. По
-        // умолчанию (true) внутри PML она не применяется вовсе: там координата
-        // растянута, и свободная фаза неверна. Резкая граница «коррекция
-        // есть / нет» — это скачок фазы на несколько радиан за шаг для крутых
-        // мод, то есть отражающая поверхность (именно она давала ложные
-        // отражения у верхнего края карты), поэтому коррекция плавно
-        // выключается ещё в физической области — на smootherstep-переходе
-        // шириной до 2·PML узлов (см. wideMask ниже). При
-        // wideAnglePmlMask = false коррекция применяется ко всему полю,
-        // включая PML; это оставлено только для сравнения и на практике даёт
-        // паразитные волны у границ.
-        std::vector<double> wideMask;
-        if (cfg.wideAngle && cfg.wideAnglePmlMask && cfg.pmlWidth > 0) {
-            wideMask.assign(static_cast<size_t>(ny) * nz, 1.0);
-            // Плавная ступень C² (smootherstep): нулевые первая и вторая
-            // производные на концах. Обычный smoothstep C¹ оставляет излом
-            // второй производной, и тот на крутых углах даёт слабую рябь у
-            // верхнего края.
-            auto smooth = [](double t) {
-                t = std::clamp(t, 0.0, 1.0);
-                return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
-            };
-            // Переход растянут на 2·PML узлов в физической области, где поле
-            // у границы уже мало (почему нельзя резать резко — см. выше).
-            const int pmlWidth = cfg.pmlWidth;
-            // Ширина перехода — до 2·PML, но не больше четверти физической
-            // ширины: иначе встречные пожелания с боков накладываются друг
-            // на друга, и коррекция оказывается неполной в середине области
-            // (важно для узких сеток).
-            const int rampSide = std::clamp((ny - 2 * pmlWidth) / 4, 1, std::max(1, 2 * pmlWidth));
-            const int rampTop = std::clamp((nz - pmlWidth) / 4, 1, std::max(1, 2 * pmlWidth));
-            auto sideWeight = [&](int i, int n) {
-                if (i < pmlWidth || i >= n - pmlWidth)
-                    return 0.0;
-                if (i < pmlWidth + rampSide)
-                    return smooth(static_cast<double>(i - pmlWidth) / rampSide);
-                if (i > n - pmlWidth - rampSide)
-                    return smooth(static_cast<double>(n - pmlWidth - i) / rampSide);
-                return 1.0;
-            };
-            // По Z PML только сверху: снизу физическая земля.
-            auto topWeight = [&](int m) {
-                if (m >= nz - pmlWidth)
-                    return 0.0;
-                if (m > nz - pmlWidth - rampTop)
-                    return smooth(static_cast<double>(nz - pmlWidth - m) / rampTop);
-                return 1.0;
-            };
-            for (int j = 0; j < ny; ++j)
-                for (int m = 0; m < nz; ++m)
-                    wideMask[static_cast<size_t>(j) * nz + m] = sideWeight(j, ny) * topWeight(m);
-        }
-        std::vector<Complex> wideOrig;
-        if (!wideMask.empty())
-            wideOrig.resize(static_cast<size_t>(ny) * nz);
-
-        // Буфер фильтра сеточных мод внутри PML (см. ниже). Размер — по
-        // слою и двум строкам запаса; выделяется один раз на прогон.
-        std::vector<Complex> pmlFilterBuf;
-
-        // Широкоугольная коррекция считается на расширенной по Z сетке, как и
-        // сдвиг по наклону. БПФ периодично, а поле на верхней границе (PML и
-        // жёсткий ноль) совсем не равно полю у земли. Без запаса сильное поле
-        // в PML при каждом шаге «заворачивалось» бы к земле: замер на узком
-        // пакете у стенки даёт −46 дБ от его амплитуды прямо в рабочей
-        // области. Запас — максимум сдвига за подшаг по Z, как в
-        // applySlopeShear; сверху и снизу дополняем нулём.
-        std::unique_ptr<Fft2D> wideFft;
-        std::vector<Complex> wideBuf;
-        int wideNz = 0;
-        int widePad = 0;
-
-        // Точный наклон рельефа вдоль трассы: член −2ik0 hx ∂u/∂z' в
-        // выпрямленных координатах — это перенос поля по z' со скоростью hx.
-        // В спектре по z' он диагонален (exp(i·hx·k_z·dx)) и унитарен, поэтому
-        // не накладывает ограничений ни на шаг, ни на крутизну склона.
-        // В прогонке при spectralSlope этот член выключен, иначе он вошёл бы
-        // в расчёт дважды.
-        //
-        // Сдвиг считается на расширенной по z' сетке: снизу поле продолжено
-        // постоянным (земля), сверху — нулём (PML). Без этого БПФ периодично,
-        // и сильное поле у земли при сдвиге вниз заворачивалось бы наверх,
-        // создавая ложные отражения у верхнего края. Запас по краям больше
-        // максимального сдвига за один подшаг. Буфер выделяется при первом
-        // реальном сдвиге: на плоском рельефе и гребне вдоль X (hx = 0)
-        // платить за него не нужно.
-        std::unique_ptr<Fft2D> shearFft;
-        std::vector<Complex> shearBuf;
-        int shearNz = 0;
-        int shearPad = 0;
-
-        auto applySlopeShear = [&](std::vector<Complex>& field, double step) {
-            bool any = false;
-            for (int j = 0; j < ny; ++j) {
-                if (hx[static_cast<size_t>(j)] != 0.0) {
-                    any = true;
-                    break;
-                }
-            }
-            if (!any)
-                return;
-
-            const int workers = liveWorkers();
-            if (!shearFft) {
-                const int padNeeded = std::max(16, nz / 8 + 8);
-                int nzp = 16;
-                while (nzp < nz + 2 * padNeeded)
-                    nzp <<= 1;
-                shearNz = nzp;
-                shearPad = (shearNz - nz) / 2;
-                shearFft = std::make_unique<Fft2D>(shearNz, workers);
-                shearBuf.assign(static_cast<size_t>(ny) * shearNz, Complex(0.0, 0.0));
-            }
-            shearFft->setThreads(workers);
-
-            // Сдвиг за подшаг не должен выходить за запас расширения; при
-            // экстремальных dx/dz и наклоне дробим сдвиг на части.
-            const int limit = std::max(1, nz / 8);
-            int maxCells = 0;
-            for (int j = 0; j < ny; ++j)
-                maxCells = std::max(
-                    maxCells,
-                    static_cast<int>(std::ceil(std::abs(hx[static_cast<size_t>(j)]) * step / dz)));
-            const int parts = std::max(1, (maxCells + limit - 1) / limit);
-            const double sub = step / static_cast<double>(parts);
-            const double dkzP = 2.0 * kPi / (static_cast<double>(shearNz) * dz);
-            // Сеточные моды по Z′ нужно гасить: сдвиг унитарен, и, в отличие
-            // от разности против потока, не вносит численной диффузии. Без
-            // неё изломы рельефа (вершина и подошва клина, гребень) возбуждают
-            // моды с периодом 2–4 узла, и те тянутся вдоль трассы полосами.
-            // Окно s⁸ действует только у шага сетки: при s = 0.5 (κ_z ≈ k0)
-            // оно даёт ~0.4 % за шаг, а ниже 0.4 — практически ноль, поэтому
-            // распространяющиеся волны не страдают. Гашение пропорционально
-            // наклону: шум рождается там, где он есть.
-            const double sNyq = 0.5 * static_cast<double>(shearNz);
-            constexpr double kShearDamp = 40.0;
-
-            for (int part = 0; part < parts; ++part) {
-#pragma omp parallel for schedule(static) num_threads(workers) if (workers > 1)
-                for (int j = 0; j < ny; ++j) {
-                    const size_t row = static_cast<size_t>(j) * nz;
-                    const size_t prow = static_cast<size_t>(j) * shearNz;
-                    const Complex ground = field[row];
-                    for (int k = 0; k < shearPad; ++k)
-                        shearBuf[prow + static_cast<size_t>(k)] = ground;
-                    for (int m = 0; m < nz; ++m)
-                        shearBuf[prow + static_cast<size_t>(shearPad + m)] =
-                            field[row + static_cast<size_t>(m)];
-                    for (int k = shearPad + nz; k < shearNz; ++k)
-                        shearBuf[prow + static_cast<size_t>(k)] = Complex(0.0, 0.0);
-                }
-                shearFft->forwardAlongZ(shearBuf, ny, shearNz);
-#pragma omp parallel for schedule(static) num_threads(workers) if (workers > 1)
-                for (int j = 0; j < ny; ++j) {
-                    const double hxv = hx[static_cast<size_t>(j)];
-                    if (hxv == 0.0)
-                        continue;
-                    const size_t prow = static_cast<size_t>(j) * shearNz;
-                    for (int m = 0; m < shearNz; ++m) {
-                        const int mm = (m < shearNz / 2) ? m : m - shearNz;
-                        const double phase = mm * dkzP * hxv * sub;
-                        Complex shift(std::cos(phase), std::sin(phase));
-                        const double s = std::abs(mm) / sNyq;
-                        if (s > 0.4) {
-                            const double s2 = s * s;
-                            const double s8 = s2 * s2 * s2 * s2;
-                            shift *= std::exp(-kShearDamp * std::abs(hxv) * sub * s8);
-                        }
-                        shearBuf[prow + static_cast<size_t>(m)] *= shift;
-                    }
-                }
-                shearFft->inverseAlongZ(shearBuf, ny, shearNz);
-#pragma omp parallel for schedule(static) num_threads(workers) if (workers > 1)
-                for (int j = 0; j < ny; ++j) {
-                    const size_t row = static_cast<size_t>(j) * nz;
-                    const size_t prow = static_cast<size_t>(j) * shearNz;
-                    for (int m = 0; m < nz; ++m)
-                        field[row + static_cast<size_t>(m)] =
-                            shearBuf[prow + static_cast<size_t>(shearPad + m)];
-                }
-            }
-        };
-
-        auto applyWideAngle = [&](std::vector<Complex>& field, double step) {
-            // Скорость поглощения высокоугловых мод у κ = k0 в единицах k0:
-            // exp(−step·kHighAngleK0·k0) на шаге. Физические волны до 47.7°
-            // (κ ≤ 0.74·k0) не затрагиваются вовсе.
-            constexpr double kHighAngleK0 = 0.5;
-            const int workers = liveWorkers();
-            const std::ptrdiff_t cells = static_cast<std::ptrdiff_t>(field.size());
-            if (!wideMask.empty()) {
-#pragma omp parallel for schedule(static) num_threads(workers) if (workers > 1)
-                for (std::ptrdiff_t i = 0; i < cells; ++i)
-                    wideOrig[static_cast<size_t>(i)] = field[static_cast<size_t>(i)];
-            }
-
-            if (!wideFft) {
-                const int padNeeded = std::max(16, nz / 8 + 8);
-                int nzp = 16;
-                while (nzp < nz + 2 * padNeeded)
-                    nzp <<= 1;
-                wideNz = nzp;
-                widePad = (wideNz - nz) / 2;
-                // forward()/inverse() — двумерные: движок должен уметь и ny, и
-                // wideNz. У широкой по Y сетки (например, 2048×512) запас по
-                // Z′ даёт wideNz = 1024 < ny, и maxN = wideNz ронял первый же
-                // шаг с «transform is larger than maxN».
-                wideFft = std::make_unique<Fft2D>(std::max(ny, wideNz), workers);
-                wideBuf.assign(static_cast<size_t>(ny) * wideNz, Complex(0.0, 0.0));
-            }
-            wideFft->setThreads(workers);
-
-            // Копия с запасом: снизу и сверху — нули. Поле у земли в рабочей
-            // области не продолжается вниз, а PML сверху и так почти нулевое
-            // на границе; маска всё равно гасит коррекцию у обоих краёв.
-#pragma omp parallel for schedule(static) num_threads(workers) if (workers > 1)
-            for (int j = 0; j < ny; ++j) {
-                const size_t row = static_cast<size_t>(j) * nz;
-                const size_t prow = static_cast<size_t>(j) * wideNz;
-                for (int k = 0; k < widePad; ++k)
-                    wideBuf[prow + static_cast<size_t>(k)] = Complex(0.0, 0.0);
-                for (int m = 0; m < nz; ++m)
-                    wideBuf[prow + static_cast<size_t>(widePad + m)] = field[row + m];
-                for (int k = widePad + nz; k < wideNz; ++k)
-                    wideBuf[prow + static_cast<size_t>(k)] = Complex(0.0, 0.0);
-            }
-
-            wideFft->forward(wideBuf, ny, wideNz);
-            const double dkzWide = 2.0 * kPi / (static_cast<double>(wideNz) * dz);
-#pragma omp parallel for schedule(static) num_threads(workers) if (workers > 1)
-            for (int j = 0; j < ny; ++j) {
-                const int jj = (j < ny / 2) ? j : j - ny;
-                const double ky = jj * dky;
-                const double sy = std::sin(0.5 * ky * dy);
-                const double kd2y = 4.0 * sy * sy / (dy * dy);
-                const size_t prow = static_cast<size_t>(j) * wideNz;
-                for (int m = 0; m < wideNz; ++m) {
-                    const int mm = (m < wideNz / 2) ? m : m - wideNz;
-                    const double kz = mm * dkzWide;
-                    const double kp2 = ky * ky + kz * kz;
-                    Complex& v = wideBuf[prow + static_cast<size_t>(m)];
-                    const double kappa = std::sqrt(kp2);
-                    const double kCut0 = 0.74 * k0;
-                    const double kCut1 = 0.93 * k0;
-                    // Высокоугловую часть спектра мягко поглощаем. У самой
-                    // границы полосы пропускания дискретный оператор и PML
-                    // уже плохо описывают моду, и большая фазовая поправка
-                    // превращает рассеянное поле в паразитные полосы. Изломы
-                    // рельефа (подошва и вершина клина) возбуждают сеточные
-                    // моды с периодом 3–4 узла у κ ≈ 0.75–1.0·k0: CN-шаг
-                    // унитарен, PML их внутри рабочей области не трогает, и
-                    // с широкоугольной коррекцией они тянутся вдоль трассы
-                    // до верха карты полосой −105…−120 дБ. Скорость гашения
-                    // растёт гладко (3u²−2u³) от нуля на 0.74·k0 (47.7°) до
-                    // kHighAngleK0·k0 при κ = k0; волны до 47.7° не
-                    // затрагиваются. Для затухающих компонент (κ ≥ k0) к
-                    // этому добавляется точное exp(−step·√(κ²−k0²)).
-                    const double u = std::clamp((kappa - kCut0) / (k0 - kCut0), 0.0, 1.0);
-                    const double highAngleRate =
-                        kHighAngleK0 * k0 * u * u * (3.0 - 2.0 * u);
-                    if (kp2 >= k0 * k0) {
-                        v *= std::exp(-step * (highAngleRate + std::sqrt(kp2 - k0 * k0)));
-                        continue;
-                    }
-                    const double sz = std::sin(0.5 * kz * dz);
-                    const double kd2 = kd2y + 4.0 * sz * sz / (dz * dz);
-                    // Шаг Кранка–Николсона поворачивает фазу моды на
-                    // −2·atan(dx·κ_d²/(4k0)), а не на −dx·κ_d²/(2k0): при
-                    // больших κ второе уже далеко от истины. Поэтому
-                    // компенсируем именно арктангенс.
-                    const double s = step * kd2 / (4.0 * k0);
-                    double phase = step * (std::sqrt(k0 * k0 - kp2) - k0) + 2.0 * std::atan(s);
-                    // Фазовая поправка полная до 47.7° и плавно сходит на
-                    // нет к 68.5° (0.93·k0).
-                    if (kappa > kCut0) {
-                        const double t = std::clamp((kappa - kCut0) / (kCut1 - kCut0), 0.0, 1.0);
-                        phase *= 0.5 * (1.0 + std::cos(kPi * t));
-                    }
-                    if (highAngleRate > 0.0)
-                        v *= std::exp(-step * highAngleRate);
-                    v *= Complex(std::cos(phase), std::sin(phase));
-                }
-            }
-            wideFft->inverse(wideBuf, ny, wideNz);
-            // Смешиваем с исходным полем по маске: в PML и у его края
-            // остаётся то, что дал шаг (там растянутая координата, и
-            // свободная фаза неверна), внутри — скорректированное поле.
-#pragma omp parallel for schedule(static) num_threads(workers) if (workers > 1)
-            for (int j = 0; j < ny; ++j) {
-                const size_t row = static_cast<size_t>(j) * nz;
-                const size_t prow = static_cast<size_t>(j) * wideNz;
-                if (wideMask.empty()) {
-                    for (int m = 0; m < nz; ++m)
-                        field[row + static_cast<size_t>(m)] =
-                            wideBuf[prow + static_cast<size_t>(widePad + m)];
-                } else {
-                    for (int m = 0; m < nz; ++m) {
-                        const size_t k = row + static_cast<size_t>(m);
-                        const Complex corrected = wideBuf[prow + static_cast<size_t>(widePad + m)];
-                        field[k] = wideOrig[k] + wideMask[k] * (corrected - wideOrig[k]);
-                    }
-                }
-            }
-        };
-
-        // Скрчатч-буферы SOR: выделяем один раз на прогон, а не на каждый шаг.
-        SorScratch scratch;
-        {
-            const auto tAlloc = Clock::now();
-            // Буферы прогонок — по одному набору на возможный поток. Даже если
-            // потоков на ходу станет больше, перевыделять память в горячем
-            // цикле не придётся; текущее число ограничивается maxWorkers.
-            const int maxWorkers = std::max(res.threads, workerCount(kMaxLiveThreads, ny, nz));
-            const size_t cells = static_cast<size_t>(ny) * nz;
-            scratch.maxWorkers = maxWorkers;
-            scratch.cpZ.resize(cells);
-            scratch.invZ.resize(cells);
-            scratch.AcoefZ.resize(cells);
-            scratch.alphaBC.resize(static_cast<size_t>(ny));
-            scratch.betaBC.resize(static_cast<size_t>(ny));
-            scratch.gammaBC.resize(static_cast<size_t>(ny));
-            scratch.AcoefBC.resize(static_cast<size_t>(ny));
-            scratch.cpY.resize(cells);
-            scratch.invY.resize(cells);
-            scratch.AySub.resize(static_cast<size_t>(ny));
-            scratch.AySup.resize(static_cast<size_t>(ny));
-            scratch.dpBuf.assign(static_cast<size_t>(maxWorkers),
-                                 std::vector<Complex>(static_cast<size_t>(nz)));
-            scratch.lineBuf.assign(static_cast<size_t>(maxWorkers),
-                                   std::vector<Complex>(static_cast<size_t>(nz)));
-            scratch.dpYBuf.assign(static_cast<size_t>(maxWorkers),
-                                  std::vector<Complex>(static_cast<size_t>(ny)));
-            scratch.lineYBuf.assign(static_cast<size_t>(maxWorkers),
-                                    std::vector<Complex>(static_cast<size_t>(ny)));
-            prof.alloc += since(tAlloc);
+        // Начальное переключение сетки, если объект начинается у источника.
+        if (adaptive && !fineActive && x <= cfg.x0 + epsX && enterX <= x + epsX &&
+            x < exitX - epsX) {
+            switchToFine();
         }
 
         // Краткое описание максимума поля для журнала и сообщения об отказе.
         // Отдельно считаем максимум вне PML: если весь рост сидит в
         // поглощающем слое, ссылаться на крутизну рельефа бессмысленно — это
         // счётная неустойчивость границы.
-        const int pmlW = std::max(0, cfg.pmlWidth);
-        const int pmlTopZ = nz - pmlW;
-        auto inPml = [&](int j, int m) {
-            if (pmlW <= 0)
-                return false;
-            return j < pmlW || j >= ny - pmlW || m >= pmlTopZ;
-        };
-        auto describePeak = [&](const std::vector<Complex>& f, bool& inPmlFlag) {
+        auto describePeak = [&](const GridBlock& blk, const std::vector<Complex>& f,
+                                bool& inPmlFlag) {
+            const int bny = blk.ny;
+            const int bnz = blk.nz;
+            const double bdy = blk.dy;
+            const double bdz = blk.dz;
+            const int pmlW = std::max(0, blk.pmlWidth);
+            const int pmlTopZ = bnz - pmlW;
+            auto inPml = [&](int j, int m) {
+                if (pmlW <= 0)
+                    return false;
+                return j < pmlW || j >= bny - pmlW || m >= pmlTopZ;
+            };
             int peakJ = 0;
             int peakM = 0;
             double peak2 = 0.0;
-            for (int j = 1; j < ny - 1; ++j)
-                for (int m = 1; m < nz - 1; ++m) {
-                    const double a2 = std::norm(f[static_cast<size_t>(j) * nz + m]);
+            for (int j = 1; j < bny - 1; ++j)
+                for (int m = 1; m < bnz - 1; ++m) {
+                    const double a2 = std::norm(f[static_cast<size_t>(j) * bnz + m]);
                     if (a2 > peak2) {
                         peak2 = a2;
                         peakJ = j;
@@ -966,19 +1125,19 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
             // Ширина по уровню −3 дБ: широкое пятно — многолучевая
             // интерференция, одна-две ячейки — счётный выброс.
             int cells3Db = 0;
-            for (int j = 1; j < ny - 1; ++j)
-                for (int m = 1; m < nz - 1; ++m)
-                    if (std::norm(f[static_cast<size_t>(j) * nz + m]) > 0.5 * peak2)
+            for (int j = 1; j < bny - 1; ++j)
+                for (int m = 1; m < bnz - 1; ++m)
+                    if (std::norm(f[static_cast<size_t>(j) * bnz + m]) > 0.5 * peak2)
                         ++cells3Db;
 
             int outJ = 0;
             int outM = 0;
             double out2 = 0.0;
-            for (int j = 1; j < ny - 1; ++j)
-                for (int m = 1; m < nz - 1; ++m) {
+            for (int j = 1; j < bny - 1; ++j)
+                for (int m = 1; m < bnz - 1; ++m) {
                     if (inPml(j, m))
                         continue;
-                    const double a2 = std::norm(f[static_cast<size_t>(j) * nz + m]);
+                    const double a2 = std::norm(f[static_cast<size_t>(j) * bnz + m]);
                     if (a2 > out2) {
                         out2 = a2;
                         outJ = j;
@@ -994,12 +1153,12 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                 where = "в боковом PML";
 
             std::ostringstream os;
-            os << "максимум при y = " << ((peakJ - ny / 2) * dy) << " м, z = " << (peakM * dz)
+            os << "максимум при y = " << ((peakJ - bny / 2) * bdy) << " м, z = " << (peakM * bdz)
                << " м (" << where << "), ячеек в пределах 3 дБ: " << cells3Db;
             if (pmlW > 0) {
                 if (out2 > 0.0)
                     os << ", вне PML максимум " << (10.0 * std::log10(out2))
-                       << " дБ при y = " << ((outJ - ny / 2) * dy) << " м, z = " << (outM * dz)
+                       << " дБ при y = " << ((outJ - bny / 2) * bdy) << " м, z = " << (outM * bdz)
                        << " м";
                 else
                     os << ", вне PML поля нет";
@@ -1045,8 +1204,17 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
             // после дробления шага поле уже продолжается с текущего x, и
             // перетирать его строку ГУ для x0 нельзя.
             if (x <= cfg.x0 + epsX) {
-                sampleStepTerrain(cfg.x0);
-                detail::applyGroundBoundary(cfg, k0, pml, eta, hx, hy, u);
+                active->sampleStepTerrain(cfg.x0, prof);
+                detail::applyGroundBoundary(active->cfg, k0, active->pml, eta, active->hx,
+                                            active->hy, u);
+                if (fineActive) {
+                    std::vector<Complex> base;
+                    resampleGridField(u, fineBlock.ny, fineBlock.nz, base, baseBlock.ny,
+                                      baseBlock.nz, std::max(1, liveWorkers()));
+                    zeroFieldEdges(base, baseBlock.ny, baseBlock.nz);
+                    baseCurr.swap(base);
+                    basePrev = baseCurr;
+                }
             }
 
             while (x < cfg.xMax - epsX) {
@@ -1061,20 +1229,40 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                     return false;
                 }
 
+                // Переключение сетки на границах x объекта: внутри объекта
+                // марш идёт на уточнённом блоке, вне — на базовом.
+                if (adaptive) {
+                    if (!fineActive && x >= enterX - epsX && x < exitX - epsX)
+                        switchToFine();
+                    else if (fineActive && x >= exitX - epsX)
+                        switchToBase();
+                }
+                GridBlock& blk = *active;
+
                 const double xPrev = x;
                 const double stepMax = std::min(dxStep, cfg.xMax - x);
                 double step = std::min(stepHint, stepMax);
+                // Шаги выравниваются по границам объекта, чтобы переход
+                // сетки приходился точно на узел марша.
+                if (adaptive) {
+                    if (!fineActive && x < enterX - epsX)
+                        step = std::min(step, enterX - x);
+                    else if (fineActive && x < exitX - epsX)
+                        step = std::min(step, exitX - x);
+                }
+                const bool stepOnFine = fineActive;
                 double maxAbs = 0.0;
                 bool converged = false;
                 int iters = 0;
                 int subdiv = 0;
 
                 for (;;) {
-                    sampleStepTerrain(x + 0.5 * step);
+                    blk.sampleStepTerrain(x + 0.5 * step, prof);
                     un = u;
                     maxAbs = 0.0;
-                    iters = sorStep(cfg, k0, step, hx, hy, hyy, pml, eta, u, un, maxAbs, converged,
-                                    prof, scratch, pause, cancel);
+                    iters = sorStep(blk.cfg, k0, step, blk.hx, blk.hy, blk.hyy, blk.pml, eta, u,
+                                    un, maxAbs, converged, prof, blk.scratch, pause, cancel,
+                                    object, &blk.hNode, x + 0.5 * step);
                     // Отмена могла прийти во время итераций: шаг не принят,
                     // и дробить его, чтобы потом всё равно остановиться,
                     // незачем.
@@ -1093,7 +1281,7 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                             lastFailureX = x + step;
                             maxFieldSeen = std::max(maxFieldSeen, maxAbs);
                             failedStep = step;
-                            lastPeakDesc = describePeak(un, lastPeakInPml);
+                            lastPeakDesc = describePeak(blk, un, lastPeakInPml);
                             std::ostringstream os;
                             os << "Поле на " << (x + step)
                                << " м: |u| = " << (20.0 * std::log10(maxAbs)) << " дБ, "
@@ -1106,7 +1294,7 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                             std::ostringstream os;
                             os << "Поле на " << (x + step)
                                << " м: |u| = " << (20.0 * std::log10(maxAbs)) << " дБ, "
-                               << describePeak(un, inPmlFlag)
+                               << describePeak(blk, un, inPmlFlag)
                                << "; шаг принят (сильное поле может быть физическим)";
                             pwe::logging::warn(os.str());
                             lastFieldWarnX = x + step;
@@ -1138,16 +1326,12 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                 }
 
                 u.swap(un);
-                if (cfg.spectralSlope) {
-                    const auto tSlope = Clock::now();
-                    applySlopeShear(u, step);
-                    prof.slope += since(tSlope);
-                }
-                if (cfg.wideAngle) {
-                    const auto tWide = Clock::now();
-                    applyWideAngle(u, step);
-                    prof.wide += since(tWide);
-                }
+                if (cfg.spectralSlope)
+                    blk.applySlopeShear(u, step, prof);
+                if (cfg.wideAngle)
+                    blk.applyWideAngle(u, step, prof);
+                const int pmlW = std::max(0, blk.pmlWidth);
+                const int pmlTopZ = blk.nz - pmlW;
                 // Сеточная «шахматка» в верхнем PML. Сдвиг по наклону
                 // рельефа на дробное число узлов даёт у кромок «звон», а в
                 // слое моды периода 2–4 узла не поглощают: после пирамиды
@@ -1158,18 +1342,21 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                 // длиной в 10+ узлов (g·F ≤ 0.005 за шаг) и снимает до
                 // половины «шахматки» за шаг. Вес g растёт от нуля на входе в
                 // слой, поэтому резкой границы у фильтра нет.
-                if (pmlW > 0 && nz > 8) {
+                if (pmlW > 0 && blk.nz > 8) {
+                    const int bNy = blk.ny;
+                    const int bNz = blk.nz;
                     const int first = std::max(1, pmlTopZ);
-                    const int last = nz - 2;
+                    const int last = bNz - 2;
                     const int base = std::max(0, first - 2);
-                    const int count = nz - base;
-                    const size_t need = static_cast<size_t>(ny) * static_cast<size_t>(count);
+                    const int count = bNz - base;
+                    const size_t need = static_cast<size_t>(bNy) * static_cast<size_t>(count);
+                    std::vector<Complex>& pmlFilterBuf = blk.pmlFilterBuf;
                     if (pmlFilterBuf.size() != need)
                         pmlFilterBuf.assign(need, Complex(0.0, 0.0));
-                    for (int j = 0; j < ny; ++j) {
-                        const size_t src = static_cast<size_t>(j) * nz;
+                    for (int j = 0; j < bNy; ++j) {
+                        const size_t src = static_cast<size_t>(j) * bNz;
                         const size_t dst = static_cast<size_t>(j) * count;
-                        for (int m = base; m < nz; ++m)
+                        for (int m = base; m < bNz; ++m)
                             pmlFilterBuf[dst + static_cast<size_t>(m - base)] =
                                 u[src + static_cast<size_t>(m)];
                     }
@@ -1177,16 +1364,16 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                         return pmlFilterBuf[static_cast<size_t>(j) * count +
                                             static_cast<size_t>(m - base)];
                     };
-                    const double rows = std::max(1, nz - first);
+                    const double rows = std::max(1, bNz - first);
                     for (int m = first; m <= last; ++m) {
                         const double t = static_cast<double>(m - first + 1) / rows;
                         const double g = 0.5 * t * t;
                         const int m0 = std::max(base, m - 2);
                         const int m1 = std::max(base, m - 1);
-                        const int m2 = std::min(nz - 1, m + 1);
-                        const int m3 = std::min(nz - 1, m + 2);
-                        for (int j = 1; j < ny - 1; ++j) {
-                            const size_t idx = static_cast<size_t>(j) * nz + m;
+                        const int m2 = std::min(bNz - 1, m + 1);
+                        const int m3 = std::min(bNz - 1, m + 2);
+                        for (int j = 1; j < bNy - 1; ++j) {
+                            const size_t idx = static_cast<size_t>(j) * bNz + m;
                             const Complex v = u[idx];
                             const Complex f = (at(j, m0) - 4.0 * at(j, m1) + 6.0 * v -
                                                4.0 * at(j, m2) + at(j, m3)) /
@@ -1198,7 +1385,8 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                 // Предохранитель пассивности PML: гасит разгон в слое, не
                 // трогая рабочую область (см. detail::applyPmlGuard). Размеры
                 // сетки он проверяет сам и молчит, если слоя нет.
-                const detail::PmlGuardStats gs = detail::applyPmlGuard(u, ny, nz, pmlW, pmlTopZ);
+                const detail::PmlGuardStats gs =
+                    detail::applyPmlGuard(u, blk.ny, blk.nz, pmlW, pmlTopZ);
                 if (gs.columns > 0) {
                     ++res.pmlGuardEvents;
                     res.pmlGuardHits += gs.columns;
@@ -1218,6 +1406,45 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                         os << " (опора — нижний предел: вход в столбцах ниже порога)";
                     pwe::logging::warn(os.str());
                     lastPmlGuardX = x + step;
+                }
+
+                // Непрозрачный объект: спектральные поправки и предохранитель
+                // могли внести поле внутрь маски; полностью занятые ячейки
+                // обнуляем, чтобы тень оставалась чистой в срезах и на
+                // следующем шаге. Дробные пограничные ячейки не трогаем:
+                // их уже учла смешанная строка схемы, а повторное умножение
+                // на (1−f) каждый шаг работало бы как лишнее поглощение.
+                // Маска актуальна только для шага, середина которого внутри
+                // объекта (вне объекта буфер мог остаться с прошлого шага).
+                const double xMidStep = x + 0.5 * step;
+                const bool objectAtStep =
+                    object.enabled && xMidStep >= object.minX && xMidStep <= object.maxX;
+                if (objectAtStep && object.opaque && !blk.scratch.objectMask.empty()) {
+                    const int bNy = blk.ny;
+                    const int bNz = blk.nz;
+                    const std::vector<float>& objectMask = blk.scratch.objectMask;
+                    for (int j = 1; j < bNy - 1; ++j) {
+                        const size_t row = static_cast<size_t>(j) * bNz;
+                        for (int m = 0; m <= bNz - 2; ++m) {
+                            const size_t idx = row + static_cast<size_t>(m);
+                            if (objectMask[idx] >= 1.0f - 1.0e-6f)
+                                u[idx] = Complex(0.0, 0.0);
+                        }
+                    }
+                }
+
+                // Синхронизация поля базовой сетки для срезов и живой карты.
+                if (stepOnFine) {
+                    basePrev = baseCurr;
+                    std::vector<Complex> base;
+                    resampleGridField(u, fineBlock.ny, fineBlock.nz, base, baseBlock.ny,
+                                      baseBlock.nz, std::max(1, liveWorkers()));
+                    zeroFieldEdges(base, baseBlock.ny, baseBlock.nz);
+                    baseCurr.swap(base);
+                    ++objectRefineSteps;
+                } else {
+                    basePrev = un;
+                    baseCurr = u;
                 }
 
                 x += step;
@@ -1335,6 +1562,7 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
         }
 
         res.steps = steps;
+        res.objectRefineSteps = objectRefineSteps;
         res.avgSorIterations = (steps > 0) ? totalIterations / steps : 0.0;
         res.sorFailures = sorFailures;
         res.ok = !res.canceled;

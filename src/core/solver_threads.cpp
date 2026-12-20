@@ -166,6 +166,28 @@ void validate(const SolverConfig& cfg)
         throw std::invalid_argument("Относительная проницаемость почвы должна быть > 1");
     if (!(std::isfinite(cfg.sigma) && cfg.sigma >= 0.0))
         throw std::invalid_argument("Проводимость почвы не может быть отрицательной");
+    if (cfg.object.enabled) {
+        const ObjectConfig& o = cfg.object;
+        if (!std::isfinite(o.centerX) || !std::isfinite(o.centerY) || !std::isfinite(o.baseZ))
+            throw std::invalid_argument("Положение объекта должно быть конечным");
+        if (o.baseZ < 0.0)
+            throw std::invalid_argument("Высота низа объекта над рельефом не может быть отрицательной");
+        if (o.shape == ObjectShape::Sphere) {
+            if (!(std::isfinite(o.radius) && o.radius > 0.0))
+                throw std::invalid_argument("Радиус сферы должен быть положительным");
+        } else {
+            if (!(std::isfinite(o.sizeX) && o.sizeX > 0.0) ||
+                !(std::isfinite(o.sizeY) && o.sizeY > 0.0) ||
+                !(std::isfinite(o.sizeZ) && o.sizeZ > 0.0))
+                throw std::invalid_argument("Размеры параллелепипеда должны быть положительными");
+            if (!std::isfinite(o.yawDeg))
+                throw std::invalid_argument("Угол поворота объекта должен быть конечным");
+        }
+        if (!(std::isfinite(o.epsR) && o.epsR > 0.0))
+            throw std::invalid_argument("Проницаемость объекта должна быть положительной");
+        if (!(std::isfinite(o.sigma) && o.sigma >= 0.0))
+            throw std::invalid_argument("Проводимость объекта не может быть отрицательной");
+    }
     if (!std::isfinite(cfg.earthRadiusFactor) || cfg.earthRadiusFactor < 0.0 ||
         !std::isfinite(cfg.refractivityM0))
         throw std::invalid_argument("Параметры рефракции должны быть конечными");

@@ -604,6 +604,32 @@ bool FieldBackend::configFromParams(const QVariantMap& params, pwe::SolverConfig
                            ? pwe::Polarization::Vertical
                            : pwe::Polarization::Horizontal;
 
+    // Крупный объект в области расчёта (см. src/core/object.hpp): объёмное
+    // включение с электрофизическими свойствами или непрозрачная маска.
+    cfg.object.enabled = paramInt(params, "objectEnabled", 0) != 0;
+    cfg.object.shape = (paramString(params, "objectShape", QStringLiteral("box")) ==
+                        QStringLiteral("sphere"))
+                           ? pwe::ObjectShape::Sphere
+                           : pwe::ObjectShape::Box;
+    cfg.object.centerX = paramDouble(params, "objectCenterX", 90.0);
+    cfg.object.centerY = paramDouble(params, "objectCenterY", 0.0);
+    cfg.object.baseZ = paramDouble(params, "objectBaseZ", 0.0);
+    cfg.object.terrainFoundation = paramInt(params, "objectFoundation", 0) != 0;
+    cfg.object.sizeX = paramDouble(params, "objectSizeX", 20.0);
+    cfg.object.sizeY = paramDouble(params, "objectSizeY", 16.0);
+    cfg.object.sizeZ = paramDouble(params, "objectSizeZ", 15.0);
+    cfg.object.yawDeg = paramDouble(params, "objectYawDeg", 0.0);
+    cfg.object.radius = paramDouble(params, "objectRadius", 8.0);
+    cfg.object.epsR = paramDouble(params, "objectEpsR", 4.0);
+    cfg.object.sigma = paramDouble(params, "objectSigma", 0.001);
+    cfg.object.opaque = paramInt(params, "objectOpaque", 0) != 0;
+
+    // Пределы авто-уточнения сетки внутри объекта: суммарно базовая и
+    // уточнённая сетки должны оставаться в бюджете по числу ячеек.
+    cfg.maxCells = m_maxCells;
+    cfg.maxGridNy = m_maxNy;
+    cfg.maxGridNz = m_maxNz;
+
     cfg.pmlWidth = paramInt(params, "pmlWidth", 16);
     cfg.pmlStrength = paramDouble(params, "pmlStrength", 8.0);
     cfg.autoPml = paramInt(params, "autoPml", 0) != 0;
@@ -703,7 +729,10 @@ void FieldBackend::start(const QVariantMap& params)
     const long long sliceCount = static_cast<long long>(cfg.sliceRanges.size());
     const double totalBytes =
         static_cast<double>(cells) *
-        (kBytesPerCell + kBytesPerSliceCell * static_cast<double>(sliceCount));
+            (kBytesPerCell + kBytesPerSliceCell * static_cast<double>(sliceCount)) +
+        (cfg.object.enabled ? static_cast<double>(cells) *
+                                  (cfg.object.opaque ? 4.0 : 16.0)
+                            : 0.0);
     if (cells > m_maxCells) {
         setStatus(QStringLiteral("Расчёт не запущен"));
         setErrorText(QStringLiteral("Сетка %1 × %2 = %3 ячеек превышает предел по памяти "
@@ -746,6 +775,12 @@ void FieldBackend::start(const QVariantMap& params)
            << ", анимация=" << (paramInt(params, "liveMap", 1) != 0 ? 1 : 0);
         if (!newTerrainFileName.isEmpty())
             os << ", файл высот: " << newTerrainFileName.toStdString();
+        if (cfg.object.enabled) {
+            os << ", объект="
+               << (cfg.object.shape == pwe::ObjectShape::Sphere ? "сфера" : "параллелепипед")
+               << (cfg.object.opaque ? " (непрозрачный)" : "") << " в ("
+               << cfg.object.centerX << ", " << cfg.object.centerY << ")";
+        }
         if (m_budgetBytes > 0.0)
             os << ", бюджет ОЗУ=" << formatBytes(m_budgetBytes).toStdString();
         pwe::logging::event(os.str());
@@ -1686,7 +1721,56 @@ QVariantMap FieldBackend::advise(const QVariantMap& params) const
                      .arg(parts.join(QStringLiteral("; ")));
     }
 
+    // --- Крупный объект -----------------------------------------------------
+    // Отдельный список: подсказки по объекту показываются в его разделе
+    // панели, а не в общем предупреждении решателя.
+    QStringList objectLines;
+    QStringList objectInfoLines;
+    if (cfg.object.enabled) {
+        if (a.objectAutoRefineFactor > 1 || a.objectAutoRefineRequired > 1) {
+            if (a.objectAutoRefineFactor > 1) {
+                const int f = a.objectAutoRefineFactor;
+                objectInfoLines << QStringLiteral(
+                                       "Внутри объекта поперечная сетка автоматически "
+                                       "уточняется ×%1 (%2 × %3, dy = %4 м, dz = %5 м), "
+                                       "а после выхода возвращается к базовой %6 × %7.")
+                                       .arg(f)
+                                       .arg(cfg.grid.ny * f)
+                                       .arg(cfg.grid.nz * f)
+                                       .arg(numfmt::number(cfg.grid.dy / f, 4))
+                                       .arg(numfmt::number(cfg.grid.dz / f, 4))
+                                       .arg(cfg.grid.ny)
+                                       .arg(cfg.grid.nz);
+            }
+            if (a.objectAutoRefineLimited) {
+                objectInfoLines << QStringLiteral(
+                                       "Нужное разрешение в объекте — ×%1 по каждой "
+                                       "поперечной оси, но предел памяти или размера сетки "
+                                       "позволяет только ×%2.")
+                                       .arg(a.objectAutoRefineRequired)
+                                       .arg(a.objectAutoRefineFactor);
+            }
+        }
+        if (a.objectOutsidePhysical) {
+            objectLines << QStringLiteral("Объект не попадает в видимую область расчёта: "
+                                          "проверьте центр, размеры, высоту и дальность xMax.");
+        }
+        if (cfg.object.terrainFoundation && cfg.object.shape == pwe::ObjectShape::Box) {
+            objectInfoLines << QStringLiteral(
+                "Фундамент по рельефу: низ объекта следует местной земле, а верх "
+                "остаётся горизонтальным на заданной отметке.");
+        }
+        if (a.objectInPml) {
+            objectLines << QStringLiteral("Объект заходит в поглощающий PML-слой: часть его "
+                                          "геометрии поглощается. Увеличьте область или "
+                                          "сдвиньте объект.");
+        }
+    }
+
     out.insert(QStringLiteral("ok"), true);
+    out.insert(QStringLiteral("objectNote"), objectLines.join(QLatin1Char('\n')));
+    out.insert(QStringLiteral("objectInfo"), objectInfoLines.join(QLatin1Char('\n')));
+    out.insert(QStringLiteral("objectWarning"), !objectLines.isEmpty());
     out.insert(QStringLiteral("maxSlopeDeg"), a.maxSlopeDeg);
     out.insert(QStringLiteral("maxSlopeYDeg"), a.maxSlopeYDeg);
     out.insert(QStringLiteral("slopeShearM"), a.slopeShearM);

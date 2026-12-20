@@ -3,6 +3,7 @@
 // Преобразование параметров интерфейса (QVariantMap) в pwe::TerrainConfig.
 // Один источник правды для расчёта (backend) и для 3D-просмотра поверхности.
 
+#include "object.hpp"
 #include "terrain.hpp"
 
 #include <QString>
@@ -41,6 +42,14 @@ inline QString text(const QVariantMap& p, const char* key, const QString& def)
     if (it == p.constEnd())
         return def;
     return it->toString();
+}
+
+inline bool flag(const QVariantMap& p, const char* key, bool def)
+{
+    const auto it = p.constFind(QString::fromLatin1(key));
+    if (it == p.constEnd())
+        return def;
+    return it->toBool();
 }
 
 // Тип рельефа: ключ — то, что лежит в параметрах QML и в сеансе, подпись —
@@ -135,6 +144,30 @@ inline pwe::TerrainConfig config(const QVariantMap& p)
         c.hillCenterX = -offset * std::sin(a);
         c.hillCenterY = offset * std::cos(a);
     }
+    return c;
+}
+
+// Крупный объект в области расчёта — те же ключи и значения по умолчанию,
+// что разбирает backend, чтобы 3D-вид показывал ровно то, что считается.
+inline pwe::ObjectConfig objectConfig(const QVariantMap& p)
+{
+    pwe::ObjectConfig c;
+    c.enabled = flag(p, "objectEnabled", false);
+    c.shape = (text(p, "objectShape", QStringLiteral("box")) == QStringLiteral("sphere"))
+                  ? pwe::ObjectShape::Sphere
+                  : pwe::ObjectShape::Box;
+    c.centerX = number(p, "objectCenterX", 90.0);
+    c.centerY = number(p, "objectCenterY", 0.0);
+    c.baseZ = number(p, "objectBaseZ", 0.0);
+    c.terrainFoundation = flag(p, "objectFoundation", false);
+    c.sizeX = number(p, "objectSizeX", 20.0);
+    c.sizeY = number(p, "objectSizeY", 16.0);
+    c.sizeZ = number(p, "objectSizeZ", 15.0);
+    c.yawDeg = number(p, "objectYawDeg", 0.0);
+    c.radius = number(p, "objectRadius", 8.0);
+    c.epsR = number(p, "objectEpsR", 4.0);
+    c.sigma = number(p, "objectSigma", 0.001);
+    c.opaque = flag(p, "objectOpaque", false);
     return c;
 }
 

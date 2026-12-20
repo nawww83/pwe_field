@@ -387,6 +387,11 @@ struct SorScratch {
     std::vector<std::vector<Complex>> lineBuf;
     std::vector<std::vector<Complex>> dpYBuf;
     std::vector<std::vector<Complex>> lineYBuf;
+    // Вклад крупного объекта на шаге: либо V = a·k0²·(n²−1)·f, либо
+    // доля ячейки, занятая непрозрачным объектом (маска). Заполняются в
+    // sorStep при включённом объекте; размер — ny×nz.
+    std::vector<Complex> objectV;
+    std::vector<float> objectMask;
 };
 
 // Один шаг Кранка-Николсона с продольно-строчной релаксацией (line SOR).
@@ -395,7 +400,9 @@ int sorStep(const SolverConfig& cfg, double k0, double dx, const std::vector<dou
             const std::vector<double>& hy, const std::vector<double>& hyy, const PmlStretch& pml,
             Complex eta, const std::vector<Complex>& u, std::vector<Complex>& un,
             double& maxFieldAbs, bool& converged, Profile& prof, SorScratch& scratch,
-            const std::atomic_bool* pause, const std::atomic_bool* cancel);
+            const std::atomic_bool* pause, const std::atomic_bool* cancel,
+            const ObjectGeometry& obj = ObjectGeometry{},
+            const std::vector<double>* hNode = nullptr, double xMid = 0.0);
 
 } // namespace detail
 } // namespace pwe
