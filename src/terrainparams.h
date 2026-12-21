@@ -168,6 +168,7 @@ inline pwe::ObjectConfig objectConfig(const QVariantMap& p)
     c.epsR = number(p, "objectEpsR", 4.0);
     c.sigma = number(p, "objectSigma", 0.001);
     c.opaque = flag(p, "objectOpaque", false);
+    c.reflectionPasses = std::clamp(integer(p, "objectReflectionPasses", 1), 1, 3);
     return c;
 }
 

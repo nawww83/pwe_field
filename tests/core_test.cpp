@@ -2323,6 +2323,59 @@ void runObject()
         SolverConfig negBase = cfg;
         negBase.object.baseZ = -1.0;
         check(!badResult(negBase).ok, "Объект: низ ниже рельефа отклоняется");
+
+        SolverConfig badPass0 = cfg;
+        badPass0.object.reflectionPasses = 0;
+        check(!badResult(badPass0).ok, "Объект: 0 проходов отражения отклоняется");
+
+        SolverConfig badPass4 = cfg;
+        badPass4.object.reflectionPasses = 4;
+        check(!badResult(badPass4).ok, "Объект: 4 прохода отражения отклоняются");
+
+        // Нормали и коэффициент отражения: непрозрачная передняя грань
+        // даёт R = −1 при падении на неё и 0 для уходящей волны; диэлектрик
+        // при нормальном падении — R = (1 − √ε)/(1 + √ε).
+        SolverConfig reflCfg = baseConfig();
+        reflCfg.frequencyHz = 1.0e9;
+        reflCfg.object.enabled = true;
+        reflCfg.object.shape = ObjectShape::Box;
+        reflCfg.object.centerX = 15.0;
+        reflCfg.object.centerY = 0.0;
+        reflCfg.object.baseZ = 0.0;
+        reflCfg.object.sizeX = 4.0;
+        reflCfg.object.sizeY = 10.0;
+        reflCfg.object.sizeZ = 12.0;
+        reflCfg.object.epsR = 4.0;
+        reflCfg.object.sigma = 0.0;
+        reflCfg.object.opaque = true;
+        const ObjectGeometry rg = prepareObject(reflCfg.object, reflCfg.terrain,
+                                                reflCfg.frequencyHz);
+        const Vec3 nFront = objectNormal(rg, 13.0, 0.0, 5.0, 0.0);
+        const Vec3 nBack = objectNormal(rg, 17.0, 0.0, 5.0, 0.0);
+        const Complex rOpaque =
+            objectReflectionCoeff(rg, Polarization::Horizontal, nFront, Vec3{1.0, 0.0, 0.0});
+        const Complex rAway =
+            objectReflectionCoeff(rg, Polarization::Horizontal, nBack, Vec3{1.0, 0.0, 0.0});
+        check(std::abs(nFront.x + 1.0) < 1.0e-12 && std::abs(nFront.y) < 1.0e-12 &&
+                  std::abs(nFront.z) < 1.0e-12 &&
+                  std::abs(rOpaque - Complex(-1.0, 0.0)) < 1.0e-12 &&
+                  std::abs(rAway) < 1.0e-12,
+              "Объект: нормаль и R = −1 непрозрачной грани");
+        ObjectConfig diel = reflCfg.object;
+        diel.opaque = false;
+        const ObjectGeometry dg = prepareObject(diel, reflCfg.terrain, reflCfg.frequencyHz);
+        const Complex rDiel = objectReflectionCoeff(dg, Polarization::Vertical, nFront,
+                                                    Vec3{1.0, 0.0, 0.0});
+        check(std::abs(rDiel - Complex(-1.0 / 3.0, 0.0)) < 1.0e-12,
+              "Объект: R диэлектрика при нормальном падении");
+        ObjectConfig sph = reflCfg.object;
+        sph.shape = ObjectShape::Sphere;
+        sph.radius = 5.0;
+        const ObjectGeometry sg = prepareObject(sph, reflCfg.terrain, reflCfg.frequencyHz);
+        const Vec3 nSphere = objectNormal(sg, sg.centerX + sg.radius, sg.centerY, sg.zBase, 0.0);
+        check(std::abs(nSphere.x - 1.0) < 1.0e-12 && std::abs(nSphere.y) < 1.0e-12 &&
+                  std::abs(nSphere.z) < 1.0e-12,
+              "Объект: нормаль сферы — радиус-вектор");
     }
 
     // ------------------------------------------------------------------
@@ -2396,6 +2449,279 @@ void runObject()
         const SolverAdvice ap = adviseSolver(pml);
         check(!ap.objectOutsidePhysical && ap.objectInPml,
               "Объект: заход в боковой PML помечается");
+
+        SolverConfig refl = cfg;
+        refl.object.reflectionPasses = 3;
+        const SolverAdvice ar = adviseSolver(refl);
+        check(ar.objectReflectionPasses == 3,
+              "Объект: подсказка получает эффективное число проходов",
+              "проходов=" + std::to_string(ar.objectReflectionPasses));
+        SolverConfig reflOff = refl;
+        reflOff.object.enabled = false;
+        check(adviseSolver(reflOff).objectReflectionPasses == 1,
+              "Объект: без объекта эффективно один проход");
+    }
+
+    // ------------------------------------------------------------------
+    // Отражения от объекта: один, два и три прохода
+    // ------------------------------------------------------------------
+    {
+        SolverConfig cfg = baseConfig();
+        cfg.grid.ny = 64;
+        cfg.grid.nz = 64;
+        cfg.grid.dy = 0.2;
+        cfg.grid.dz = 0.2;
+        cfg.xMax = 30.0;
+        cfg.dx = 1.0;
+        cfg.pmlWidth = 8;
+        cfg.antenna.height = 10.0;
+        cfg.antenna.elevationDeg = 0.0;
+        cfg.antenna.beamWidthYDeg = 12.0;
+        cfg.antenna.beamWidthZDeg = 12.0;
+        cfg.sorMaxIter = 80;
+        cfg.sliceRanges = {11.0};
+        cfg.object.enabled = true;
+        cfg.object.shape = ObjectShape::Box;
+        cfg.object.centerX = 15.0;
+        cfg.object.centerY = 0.0;
+        cfg.object.baseZ = 0.0;
+        cfg.object.sizeX = 4.0;
+        cfg.object.sizeY = 10.0;
+        cfg.object.sizeZ = 12.0;
+        cfg.object.opaque = true;
+
+        const SolverConfig oneCfg = cfg;
+        const SolverResult one = PweSolver().run(oneCfg);
+        SolverConfig explicitOne = cfg;
+        explicitOne.object.reflectionPasses = 1;
+        const SolverResult oneExplicit = PweSolver().run(explicitOne);
+        bool oneSame = one.ok && oneExplicit.ok && one.slices.size() == 1 &&
+                       oneExplicit.slices.size() == 1 &&
+                       one.slices[0].values == oneExplicit.slices[0].values;
+        check(oneSame, "Отражения: один проход не меняет расчёт",
+              one.error + " / " + oneExplicit.error);
+
+        // Два прохода на плоской земле: перед вертикальной непрозрачной
+        // стенкой прямая и отражённая волны образуют стоячую волну с
+        // периодом λ/2 ≈ 15 см.
+        SolverConfig twoCfg = cfg;
+        twoCfg.object.reflectionPasses = 2;
+        const double lambda = 299792458.0 / 1.0e9;
+        const double halfLambda = 0.5 * lambda;
+        const double sampleStep = lambda / 16.0;
+        twoCfg.sliceRanges.clear();
+        for (int i = 0; i < 33; ++i)
+            twoCfg.sliceRanges.push_back(11.0 + i * sampleStep);
+        const SolverResult two = PweSolver().run(twoCfg);
+        check(two.ok && two.slices.size() == 33, "Отражения: два прохода завершены",
+              two.error);
+
+        if (two.ok && two.slices.size() == 33) {
+            std::vector<double> vals;
+            vals.reserve(two.slices.size());
+            for (const FieldSlice& s : two.slices) {
+                int j0 = static_cast<int>(std::lround((0.0 - s.yMin) / s.dy));
+                int m0 = static_cast<int>(std::lround((10.0 - s.zMin) / s.dz));
+                j0 = std::clamp(j0, 0, s.ny - 1);
+                m0 = std::clamp(m0, 0, s.nz - 1);
+                vals.push_back(s.values[static_cast<size_t>(j0) * s.nz + m0]);
+            }
+            double vmin = *std::min_element(vals.begin(), vals.end());
+            double vmax = *std::max_element(vals.begin(), vals.end());
+            // Ищем максимумы по выборке с шагом λ/16 и проверяем, что
+            // соседние максимумы отстоят на λ/2 (8 отсчётов).
+            std::vector<int> maxima;
+            for (int i = 1; i + 1 < static_cast<int>(vals.size()); ++i) {
+                if (vals[i] >= vals[i - 1] && vals[i] > vals[i + 1] &&
+                    vals[i] > vmax - 3.0)
+                    maxima.push_back(i);
+            }
+            bool periodOk = maxima.size() >= 2;
+            for (size_t i = 1; i < maxima.size() && periodOk; ++i) {
+                const int d = maxima[i] - maxima[i - 1];
+                if (std::abs(d - 8) > 1)
+                    periodOk = false;
+            }
+            check(vmax - vmin > 1.0 && periodOk,
+                  "Отражения: стоячая волна перед стенкой имеет период λ/2",
+                  "размах " + std::to_string(vmax - vmin) + " дБ, максимумов " +
+                      std::to_string(maxima.size()) + ", λ/2=" +
+                      std::to_string(halfLambda));
+        }
+
+        // Непрозрачная сфера: доля ячейки по X в каждой поперечной трубке
+        // набирает не больше единицы, поэтому сумма Δf ≤ 1.
+        {
+            SolverConfig sc = cfg;
+            sc.object.shape = ObjectShape::Sphere;
+            sc.object.radius = 5.0;
+            sc.object.sizeX = sc.object.sizeY = sc.object.sizeZ = 0.0;
+            sc.object.reflectionPasses = 2;
+            const SolverResult sr = PweSolver().run(sc);
+            check(sr.ok, "Отражения: два прохода для сферы завершены", sr.error);
+
+            ObjectConfig oc = sc.object;
+            const ObjectGeometry g = prepareObject(oc, sc.terrain, sc.frequencyHz);
+            bool sumOk = true;
+            double maxSum = 0.0;
+            for (double y : {-2.0, 0.0, 2.0}) {
+                for (double z : {3.0, 8.0}) {
+                    double prev = 0.0;
+                    double sum = 0.0;
+                    for (double x = sc.x0; x <= sc.xMax; x += 0.25) {
+                        const double f = objectFraction(g, x, y, 0.0, z, sc.grid.dy,
+                                                        sc.grid.dz);
+                        sum += std::max(0.0, f - prev);
+                        prev = f;
+                    }
+                    maxSum = std::max(maxSum, sum);
+                    if (sum > 1.0 + 1.0e-9)
+                        sumOk = false;
+                }
+            }
+            check(sumOk, "Отражения: сфера не даёт двойного счёта Δf",
+                  "макс сумма Δf = " + std::to_string(maxSum));
+        }
+
+        // Перенос источника отражения с уточнённой сетки на базовую:
+        // спектральное обрезание давало звон Гиббса от тонкого кольцевого
+        // источника по всей плоскости, поэтому источник переносится
+        // консервативным локальным усреднением без хвостов на периферии.
+        {
+            const int fn = 64;
+            const int cn = 32;
+            std::vector<Complex> fine(static_cast<size_t>(fn) * fn, Complex(0.0, 0.0));
+            for (int j = 20; j <= 21; ++j)
+                for (int m = 20; m <= 21; ++m)
+                    fine[static_cast<size_t>(j) * fn + m] = Complex(1.0, 0.5);
+            std::vector<Complex> coarse;
+            detail::downsampleSourceConservative(fine, fn, fn, coarse, cn, cn);
+            bool local = true;
+            double sumFine = 0.0;
+            double sumCoarse = 0.0;
+            for (int j = 0; j < fn; ++j)
+                for (int m = 0; m < fn; ++m)
+                    sumFine += std::abs(fine[static_cast<size_t>(j) * fn + m]);
+            for (int j = 0; j < cn; ++j) {
+                for (int m = 0; m < cn; ++m) {
+                    const Complex v = coarse[static_cast<size_t>(j) * cn + m];
+                    sumCoarse += std::abs(v);
+                    if (std::abs(v) > 0.0 && ((j != 10 && j != 11) || (m != 10 && m != 11)))
+                        local = false;
+                }
+            }
+            check(local, "Отражения: перенос источника не даёт хвостов по плоскости");
+            check(std::abs(sumCoarse * 4.0 - sumFine) < 1.0e-12,
+                  "Отражения: перенос источника сохраняет интегральную амплитуду",
+                  "сумма " + std::to_string(sumCoarse * 4.0) + " вместо " +
+                      std::to_string(sumFine));
+
+            std::vector<Complex> imp(static_cast<size_t>(cn) * cn, Complex(0.0, 0.0));
+            imp[10 * cn + 10] = Complex(1.0, 0.0);
+            detail::smoothSourceField(imp, cn, cn);
+            check(std::abs(imp[10 * cn + 10] - Complex(0.25, 0.0)) < 1.0e-12 &&
+                      std::abs(imp[10 * cn + 11] - Complex(0.125, 0.0)) < 1.0e-12 &&
+                      std::abs(imp[11 * cn + 11] - Complex(0.0625, 0.0)) < 1.0e-12 &&
+                      std::abs(imp[5 * cn + 5]) == 0.0,
+                  "Отражения: сглаживание источника — биномиальное ядро 3×3");
+        }
+
+        // Диэлектрическая сфера с автоуточнением и двумя проходами:
+        // сочетание уточнённой сетки внутри объекта и сбора отражений.
+        {
+            SolverConfig gc = cfg;
+            gc.antenna.height = 7.0;
+            gc.antenna.beamWidthYDeg = 3.0;
+            gc.antenna.beamWidthZDeg = 3.0;
+            gc.object.shape = ObjectShape::Sphere;
+            gc.object.radius = 3.0;
+            gc.object.baseZ = 3.5;
+            gc.object.opaque = false;
+            gc.object.epsR = 4.0;
+            gc.object.sigma = 0.0;
+            gc.object.reflectionPasses = 2;
+            gc.sliceRanges = {8.0};
+            const SolverResult gr = PweSolver().run(gc);
+            bool finiteVals = gr.ok && gr.objectRefineFactor >= 2 && gr.slices.size() == 1;
+            if (finiteVals) {
+                for (double v : gr.slices[0].values)
+                    finiteVals = finiteVals && std::isfinite(v);
+            }
+            check(finiteVals,
+                  "Отражения: сфера с автоуточнением и двумя проходами завершена",
+                  gr.error + ", фактор=" + std::to_string(gr.objectRefineFactor));
+        }
+
+        // Три прохода: расчёт устойчив, срезы конечны. На обратном проходе
+        // волна идёт вдоль −x, поэтому отражают только грани с n_x > 0.
+        // У одиночной выпуклой стенки впереди источника таких граней на пути
+        // обратной волны нет: она уходит от передней стенки (n_x < 0), и
+        // проход 3 не должен получать ложных источников с передней грани.
+        SolverConfig twoCmpCfg = cfg;
+        twoCmpCfg.object.reflectionPasses = 2;
+        twoCmpCfg.sliceRanges = {11.0, 20.0};
+        const SolverResult twoCmp = PweSolver().run(twoCmpCfg);
+
+        SolverConfig threeCfg = cfg;
+        threeCfg.object.reflectionPasses = 3;
+        threeCfg.sliceRanges = {11.0, 20.0};
+        const SolverResult three = PweSolver().run(threeCfg);
+        bool finite = three.ok && three.slices.size() == 2 && twoCmp.ok &&
+                      twoCmp.slices.size() == 2;
+        if (finite) {
+            for (const FieldSlice& s : three.slices) {
+                for (double v : s.values)
+                    if (!std::isfinite(v))
+                        finite = false;
+            }
+        }
+        check(finite, "Отражения: три прохода устойчивы",
+              three.error + " / " + twoCmp.error);
+
+        if (finite) {
+            auto sliceMaxDiff = [](const FieldSlice& a, const FieldSlice& b) {
+                if (a.values.size() != b.values.size())
+                    return 1.0e300;
+                double d = 0.0;
+                for (size_t i = 0; i < a.values.size(); ++i)
+                    d = std::max(d, std::abs(a.values[i] - b.values[i]));
+                return d;
+            };
+            const double frontDiff = sliceMaxDiff(three.slices[0], twoCmp.slices[0]);
+            const double behindDiff = sliceMaxDiff(three.slices[1], twoCmp.slices[1]);
+            check(frontDiff < 1.0e-6 && behindDiff < 1.0e-6,
+                  "Отражения: обратная волна не переотражается от передней стенки",
+                  "разница 2/3 проходов: перед объектом " + std::to_string(frontDiff) +
+                      " дБ, за объектом " + std::to_string(behindDiff) + " дБ");
+
+            // Направление падения на обратном проходе: волна идёт вдоль −x
+            // и отражает грань с n_x > 0, а не переднюю с n_x < 0.
+            const ObjectGeometry rg = prepareObject(cfg.object, cfg.terrain, cfg.frequencyHz);
+            const Complex rBackFace = objectReflectionCoeff(
+                rg, Polarization::Horizontal, Vec3{1.0, 0.0, 0.0}, Vec3{-1.0, 0.0, 0.0});
+            const Complex rFrontFace = objectReflectionCoeff(
+                rg, Polarization::Horizontal, Vec3{-1.0, 0.0, 0.0}, Vec3{-1.0, 0.0, 0.0});
+            check(std::abs(rBackFace - Complex(-1.0, 0.0)) < 1.0e-12 &&
+                      std::abs(rFrontFace) < 1.0e-12,
+                  "Отражения: обратная волна отражается от грани с n_x > 0",
+                  "R(n_x=+1)=" + std::to_string(std::abs(rBackFace)) +
+                      ", R(n_x=−1)=" + std::to_string(std::abs(rFrontFace)));
+
+            // Фазовые множители проходов: инъекция 1→2 и 2→3 в одной точке
+            // взаимно сопряжены, а произведение с множителем среза обратного
+            // прохода даёт набег 2·k0·(x_inj − x) — путь туда и обратно.
+            const double k0 = 2.0 * kPi * cfg.frequencyHz / kSpeedOfLight;
+            const double xInj = 13.5;
+            const double xSlice = 11.0;
+            const Complex ph12 = reflectionPhaseForwardToBackward(k0, cfg.xMax, xInj);
+            const Complex ph23 = reflectionPhaseBackwardToForward(k0, cfg.xMax, xInj);
+            const Complex phSlice = reflectionPhaseBackwardSlice(k0, cfg.xMax, xSlice);
+            const Complex roundTrip = Complex(std::cos(2.0 * k0 * (xInj - xSlice)),
+                                              std::sin(2.0 * k0 * (xInj - xSlice)));
+            check(std::abs(ph12 * ph23 - Complex(1.0, 0.0)) < 1.0e-12 &&
+                      std::abs(ph12 * phSlice - roundTrip) < 1.0e-12,
+                  "Отражения: фазовые множители проходов согласованы");
+        }
     }
 }
 

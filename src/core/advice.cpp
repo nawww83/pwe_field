@@ -243,6 +243,8 @@ SolverAdvice adviseSolver(const SolverConfig& cfg)
             adv.objectAutoRefineRequired = refine.requiredScale;
             adv.objectAutoRefineFactor = refine.scale;
             adv.objectAutoRefineLimited = refine.limited;
+            adv.objectReflectionPasses =
+                (cfg.object.reflectionPasses > 1) ? cfg.object.reflectionPasses : 1;
             const double omega = 2.0 * kPi * cfg.frequencyHz;
             const Complex eps(cfg.object.epsR, cfg.object.sigma / (omega * kEps0));
             const double n = std::sqrt(std::max(std::abs(eps), 1.0e-12));

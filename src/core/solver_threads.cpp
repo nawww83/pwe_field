@@ -166,6 +166,8 @@ void validate(const SolverConfig& cfg)
         throw std::invalid_argument("Относительная проницаемость почвы должна быть > 1");
     if (!(std::isfinite(cfg.sigma) && cfg.sigma >= 0.0))
         throw std::invalid_argument("Проводимость почвы не может быть отрицательной");
+    if (cfg.object.reflectionPasses < 1 || cfg.object.reflectionPasses > 3)
+        throw std::invalid_argument("Число проходов отражения должно быть 1, 2 или 3");
     if (cfg.object.enabled) {
         const ObjectConfig& o = cfg.object;
         if (!std::isfinite(o.centerX) || !std::isfinite(o.centerY) || !std::isfinite(o.baseZ))

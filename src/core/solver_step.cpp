@@ -276,8 +276,13 @@ int sorStep(const SolverConfig& cfg, double k0, double dx, const std::vector<dou
     const bool foundationObject = objectHere && obj.terrainFoundation;
     std::vector<Complex>& objectV = scratch.objectV;
     std::vector<float>& objectMask = scratch.objectMask;
+    std::vector<float>& objectFrac = scratch.objectFrac;
     if (objectHere) {
         const size_t cells = static_cast<size_t>(ny) * static_cast<size_t>(nz);
+        if (objectFrac.size() != cells)
+            objectFrac.assign(cells, 0.0f);
+        else
+            std::fill(objectFrac.begin(), objectFrac.end(), 0.0f);
         if (opaqueObject) {
             if (objectMask.size() != cells)
                 objectMask.assign(cells, 0.0f);
@@ -315,6 +320,7 @@ int sorStep(const SolverConfig& cfg, double k0, double dx, const std::vector<dou
                     const double frac = objectFraction(obj, xMid, y, h, m * dz, dy, dz);
                     if (frac <= 0.0)
                         continue;
+                    objectFrac[idx] = static_cast<float>(frac);
                     if (opaqueObject)
                         objectMask[idx] = static_cast<float>(frac);
                     else

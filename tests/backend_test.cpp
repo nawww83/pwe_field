@@ -227,6 +227,34 @@ int main(int argc, char* argv[])
     // срезы сохраняются в PNG, а по верхней части карты печатается статистика:
     // именно там раньше всего видны паразитные отражения от спектральных
     // операций.
+    if (modeArg == QStringLiteral("grid") && argc > 2) {
+        const QVariantMap loaded = backend.loadSession(QString::fromLocal8Bit(argv[2]));
+        if (!loaded.value(QStringLiteral("ok")).toBool()) {
+            std::cout << "session: "
+                      << loaded.value(QStringLiteral("error")).toString().toStdString() << '\n';
+            return 1;
+        }
+        const QVariantMap session = loaded.value(QStringLiteral("session")).toMap();
+        QVariantMap params = session.value(QStringLiteral("params")).toMap();
+        const QVariantMap grid = session.value(QStringLiteral("grid")).toMap();
+        const QStringList qualities = {QStringLiteral("draft"), QStringLiteral("normal"),
+                                       QStringLiteral("fine")};
+        const int quality = grid.value(QStringLiteral("quality")).toInt();
+        params[QStringLiteral("quality")] =
+            qualities.value(std::clamp(quality, 0, 2), QStringLiteral("draft"));
+        const QVariantMap g = backend.suggestGrid(params);
+        std::cout << "grid: " << g.value(QStringLiteral("note")).toString().toStdString()
+                  << "\n";
+        std::cout << "dy=" << g.value(QStringLiteral("dy")).toDouble()
+                  << " dz=" << g.value(QStringLiteral("dz")).toDouble()
+                  << " dx=" << g.value(QStringLiteral("dx")).toDouble()
+                  << " ny=" << g.value(QStringLiteral("ny")).toInt()
+                  << " nz=" << g.value(QStringLiteral("nz")).toInt()
+                  << " steps=" << g.value(QStringLiteral("steps")).toInt()
+                  << " estSec=" << g.value(QStringLiteral("estSec")).toDouble() << '\n';
+        return 0;
+    }
+
     if (modeArg == QStringLiteral("session") && argc > 2) {
         const QString path = QString::fromLocal8Bit(argv[2]);
         const QVariantMap loaded = backend.loadSession(path);
@@ -580,7 +608,7 @@ int main(int argc, char* argv[])
 
         const bool ok = lambda > 0.29 && lambda < 0.31 && sdy > 0.0 &&
                         sdy <= lambda / 6.0 + 1.0e-9 && sdz > 0.0 && sdz <= lambda / 6.0 + 1.0e-9 &&
-                        sdx > 0.0 && sdx <= lambda / 4.0 + 1.0e-9 && sny >= 64 && snz >= 32 &&
+                        sdx > 0.0 && sdx <= lambda / 2.0 + 1.0e-9 && sny >= 64 && snz >= 32 &&
                         !sg.value(QStringLiteral("note")).toString().isEmpty();
         if (!ok)
             ++failures;
@@ -657,10 +685,9 @@ int main(int argc, char* argv[])
             ++failures;
         }
 
-        // «Черновик» на типовом холме должен оставаться черновым и быстрым:
-        // он не уплотняется под наклон рельефа, поперечный шаг — λ/2, а шаг
-        // по X — крупный (3λ). Иначе пресет дробится до 2048×512 при 1201
-        // шаге и становится дороже ручной сетки.
+        // «Черновик» на типовом холме остаётся черновым: под наклон рельефа
+        // не уплотняется, целевые поперечные шаги — λ/4 (фактические могут
+        // оказаться мельче из-за округления до степени двойки), шаг по X — 2λ.
         QVariantMap draft;
         draft[QStringLiteral("frequencyMHz")] = 1000.0;
         draft[QStringLiteral("xMax")] = 180.0;
@@ -685,14 +712,46 @@ int main(int argc, char* argv[])
         const int dnz = dg.value(QStringLiteral("nz")).toInt();
         const int dsteps = dg.value(QStringLiteral("steps")).toInt();
         const QString dnote = dg.value(QStringLiteral("note")).toString();
-        const bool draftOk = ddy > lambda / 3.0 && ddz > lambda / 4.0 &&
-                             ddx > 2.0 * lambda && dny <= 512 && dnz <= 512 &&
-                             dsteps <= 220 && !dnote.contains(QStringLiteral("уплотнён")) &&
-                             dnote.contains(QStringLiteral("3.0λ"));
+        const bool draftOk = ddy > 0.0 && ddy <= lambda / 4.0 + 1.0e-9 &&
+                             ddz > 0.0 && ddz <= lambda / 4.0 + 1.0e-9 &&
+                             ddx > 1.9 * lambda && ddx <= 2.0 * lambda + 1.0e-9 &&
+                             dny <= 1024 && dnz <= 1024 && dsteps <= 320 &&
+                             !dnote.contains(QStringLiteral("уплотнён")) &&
+                             dnote.contains(QStringLiteral("2.0λ"));
         if (!draftOk) {
-            std::cout << "grid:    FAIL «Черновик» на холме не быстрый: dy=" << ddy
+            std::cout << "grid:    FAIL «Черновик» не следует целевым шагам: dy=" << ddy
                       << ", dz=" << ddz << ", dx=" << ddx << ", " << dny << "x" << dnz
                       << ", шагов=" << dsteps << ", note=" << dnote.toStdString() << '\n';
+            ++failures;
+        }
+
+        // Отражения от объекта не уплотняют «Черновик»: сетка должна
+        // оставаться той же, что и при одном проходе (иначе переход λ/4→λ/5
+        // перескакивает через степень двойки и замедляет расчёт в разы).
+        // Рабочие пресеты («Обычная» λ/6, «Точная» λ/10) и так ≤ λ/5.
+        QVariantMap draftRefl = draft;
+        draftRefl[QStringLiteral("objectEnabled")] = 1;
+        draftRefl[QStringLiteral("objectReflectionPasses")] = 2;
+        const QVariantMap drg = backend.suggestGrid(draftRefl);
+        const double rdy = drg.value(QStringLiteral("dy")).toDouble();
+        const double rdz = drg.value(QStringLiteral("dz")).toDouble();
+        const int rny = drg.value(QStringLiteral("ny")).toInt();
+        const int rnz = drg.value(QStringLiteral("nz")).toInt();
+        QVariantMap draftObj1 = draftRefl;
+        draftObj1[QStringLiteral("objectReflectionPasses")] = 1;
+        const QVariantMap d1g = backend.suggestGrid(draftObj1);
+        const double oneDy = d1g.value(QStringLiteral("dy")).toDouble();
+        const double oneDz = d1g.value(QStringLiteral("dz")).toDouble();
+        const bool reflCapOk =
+            rdy > 0.0 && rdz > 0.0 && rdy <= lambda / 4.0 + 1.0e-9 &&
+            rdz <= lambda / 4.0 + 1.0e-9 &&
+            std::abs(rdy - oneDy) < 1.0e-12 && std::abs(rdz - oneDz) < 1.0e-12 &&
+            rny == d1g.value(QStringLiteral("ny")).toInt() &&
+            rnz == d1g.value(QStringLiteral("nz")).toInt();
+        if (!reflCapOk) {
+            std::cout << "grid:    FAIL «Черновик» уплотняется при отражениях: dy=" << rdy
+                      << ", dz=" << rdz << " (" << rny << "x" << rnz << "), без отражений dy="
+                      << oneDy << ", dz=" << oneDz << "\n";
             ++failures;
         }
 

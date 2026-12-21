@@ -26,6 +26,13 @@ namespace detail {
 // продолжается с того же места, и результат не зависит от того, стоял ли он
 // на паузе. Отмена снимает паузу в backend, поэтому ждать её окончания не
 // приходится. Возвращает false, если во время паузы пришла отмена.
+// Консервативное понижение сетки слоя источника отражённого прохода:
+// взвешенное усреднение по площади без спектрального обрезания (не даёт
+// звона Гиббса на периферии) и лёгкое сглаживание источника.
+void downsampleSourceConservative(const std::vector<Complex>& src, int sNy, int sNz,
+                                  std::vector<Complex>& dst, int dNy, int dNz);
+void smoothSourceField(std::vector<Complex>& f, int ny, int nz);
+
 inline bool waitWhilePaused(const std::atomic_bool* pause, const std::atomic_bool* cancel)
 {
     if (!pause || !pause->load(std::memory_order_relaxed))
@@ -392,6 +399,10 @@ struct SorScratch {
     // sorStep при включённом объекте; размер — ny×nz.
     std::vector<Complex> objectV;
     std::vector<float> objectMask;
+    // Доля ячейки, занятая объектом на текущем шаге (середина шага по X).
+    // Заполняется в sorStep для сбора источников отражённых проходов
+    // (Δf = max(0, f_curr − f_prev)); размер — ny×nz.
+    std::vector<float> objectFrac;
 };
 
 // Один шаг Кранка-Николсона с продольно-строчной релаксацией (line SOR).

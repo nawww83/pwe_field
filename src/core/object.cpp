@@ -226,4 +226,123 @@ double objectFraction(const ObjectGeometry& g, double x, double y, double h, dou
     return 0.25 * static_cast<double>(hit);
 }
 
+namespace {
+
+double vecDot(const Vec3& a, const Vec3& b)
+{
+    return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+
+Vec3 vecCross(const Vec3& a, const Vec3& b)
+{
+    return Vec3{a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+}
+
+double vecNorm(const Vec3& a)
+{
+    return std::sqrt(vecDot(a, a));
+}
+
+Vec3 vecNormalize(const Vec3& a)
+{
+    const double n = vecNorm(a);
+    if (!(n > 1.0e-15))
+        return Vec3{0.0, 0.0, 1.0};
+    return Vec3{a.x / n, a.y / n, a.z / n};
+}
+
+} // namespace
+
+Vec3 objectNormal(const ObjectGeometry& g, double x, double y, double z, double terrainH)
+{
+    if (!g.enabled)
+        return Vec3{0.0, 0.0, 1.0};
+
+    if (g.shape == ObjectShape::Sphere) {
+        const double dx = x - g.centerX;
+        const double dy = y - g.centerY;
+        const double dz = z - g.zBase; // для сферы zBase — центр по Z
+        const double r = std::sqrt(dx * dx + dy * dy + dz * dz);
+        if (!(r > 1.0e-12))
+            return Vec3{0.0, 0.0, 1.0};
+        return Vec3{dx / r, dy / r, dz / r};
+    }
+
+    const double du = x - g.centerX;
+    const double dv = y - g.centerY;
+    const double u = g.cosYaw * du + g.sinYaw * dv;
+    const double v = -g.sinYaw * du + g.cosYaw * dv;
+    const double zBottom = g.terrainFoundation ? (terrainH + g.terrainGapM) : g.zBase;
+    const double zTop = g.terrainFoundation ? g.zTop : (g.zBase + 2.0 * g.halfZ);
+    const double zc = 0.5 * (zBottom + zTop);
+    const double hz = 0.5 * (zTop - zBottom);
+    const double w = z - zc;
+
+    const double dX = g.halfX - std::abs(u);
+    const double dY = g.halfY - std::abs(v);
+    const double dZ = hz - std::abs(w);
+    Vec3 local{0.0, 0.0, 1.0};
+    if (dX <= dY && dX <= dZ)
+        local = Vec3{(u >= 0.0) ? 1.0 : -1.0, 0.0, 0.0};
+    else if (dY <= dX && dY <= dZ)
+        local = Vec3{0.0, (v >= 0.0) ? 1.0 : -1.0, 0.0};
+    else
+        local = Vec3{0.0, 0.0, (w >= 0.0) ? 1.0 : -1.0};
+
+    // Поворот из собственных осей (u, v, z) обратно в физические (x, y, z).
+    return Vec3{g.cosYaw * local.x - g.sinYaw * local.y,
+                g.sinYaw * local.x + g.cosYaw * local.y, local.z};
+}
+
+Complex objectReflectionCoeff(const ObjectGeometry& g, Polarization polarization,
+                              const Vec3& normal, const Vec3& incidentDir)
+{
+    if (!g.enabled)
+        return Complex(0.0, 0.0);
+    const Vec3 n = vecNormalize(normal);
+    const Vec3 s = vecNormalize(incidentDir);
+    const double cosTheta = -vecDot(n, s);
+    if (!(cosTheta > 0.0))
+        return Complex(0.0, 0.0);
+    if (g.opaque)
+        return Complex(-1.0, 0.0);
+
+    const double sin2 = std::max(0.0, 1.0 - cosTheta * cosTheta);
+    const Complex eps = g.n2minus1 + Complex(1.0, 0.0);
+    Complex q = std::sqrt(eps - sin2);
+    if (q.imag() < 0.0)
+        q = -q; // ветвь Im√(ε − sin²θ) ≥ 0
+
+    const Complex rPerp = (cosTheta - q) / (cosTheta + q);
+    const Complex rPar = (q - eps * cosTheta) / (q + eps * cosTheta);
+
+    // Базис поляризаций в плоскости, перпендикулярной направлению
+    // распространения: e_te — перпендикулярно плоскости падения (s-волна),
+    // e_tm — в плоскости падения (p-волна).
+    Vec3 eTe = vecCross(s, n);
+    if (vecNorm(eTe) < 1.0e-12)
+        return rPerp; // нормальное падение: R_⊥ = R_∥
+    eTe = vecNormalize(eTe);
+    const Vec3 eTm = vecNormalize(vecCross(eTe, s));
+
+    Vec3 eH = vecCross(Vec3{0.0, 0.0, 1.0}, s);
+    if (vecNorm(eH) < 1.0e-9)
+        eH = Vec3{0.0, 1.0, 0.0};
+    eH = vecNormalize(eH);
+    Vec3 ePol;
+    if (polarization == Polarization::Horizontal) {
+        // Горизонтальная поляризация: E перпендикулярно вертикальной
+        // плоскости распространения (для волны вдоль X — вдоль Y).
+        ePol = eH;
+    } else {
+        ePol = vecNormalize(vecCross(s, eH));
+    }
+
+    const double aTe = vecDot(ePol, eTe);
+    const double aTm = vecDot(ePol, eTm);
+    const double wTe = aTe * aTe;
+    const double wTm = aTm * aTm;
+    return rPerp * wTe + rPar * wTm;
+}
+
 } // namespace pwe

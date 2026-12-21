@@ -4,8 +4,20 @@
 #include "terrain.hpp"
 
 #include <complex>
+#include <cstddef>
+#include <vector>
 
 namespace pwe {
+
+// Поляризация объявлена в solver.hpp; для коэффициента отражения достаточно
+// предварительного объявления, чтобы не замыкать include.
+enum class Polarization;
+
+struct Vec3 {
+    double x = 0.0;
+    double y = 0.0;
+    double z = 0.0;
+};
 
 // Крупный объект в области расчёта (здание, сооружение, облако и т. п.).
 //
@@ -57,6 +69,12 @@ struct ObjectConfig {
     // Непрозрачный объект: поле внутри принудительно равно нулю, а не
     // подчиняется уравнению с комплексным ε.
     bool opaque = false;
+
+    // Число проходов для учёта отражений от объекта:
+    //   1 — только прямой проход (без отражений);
+    //   2 — прямой + обратный проход (однократное отражение);
+    //   3 — прямой + обратный + прямой (двукратное отражение).
+    int reflectionPasses = 1;
 };
 
 // Геометрия объекта, приведённая к абсолютным координатам (z = z' + h).
@@ -120,5 +138,22 @@ bool objectContains(const ObjectGeometry& g, double x, double y, double z, doubl
 // чтобы на границе объекта не возбуждались сеточные моды.
 double objectFraction(const ObjectGeometry& g, double x, double y, double h, double zPrime,
                       double dy, double dz);
+
+// Внешняя единичная нормаль к поверхности объекта в точке (x, y, z).
+// Для сферы — радиус-вектор от центра; для параллелепипеда — нормаль
+// ближайшей из шести граней в собственных осях (u, v, z), повёрнутая назад
+// на yaw. terrainH нужна для объекта с фундаментом по рельефу (низ в этой
+// точке равен terrainH + terrainGapM).
+Vec3 objectNormal(const ObjectGeometry& g, double x, double y, double z, double terrainH);
+
+// Коэффициент отражения от поверхности объекта для падающей волны с
+// направлением incidentDir (единичный вектор распространения). Конвенция
+// e^{−iωt}: cosθ = −(n·s); если cosθ ≤ 0 (волна уходит от поверхности),
+// возвращается 0. Непрозрачный объект — идеальный отражатель: −1.
+// Диэлектрик — формулы Френеля с ветвью Im√(ε−sin²θ) ≥ 0; для заданной
+// поляризации коэффициенты R_⊥ и R_∥ взвешиваются по ориентации плоскости
+// падения относительно поляризации волны.
+Complex objectReflectionCoeff(const ObjectGeometry& g, Polarization polarization,
+                              const Vec3& normal, const Vec3& incidentDir);
 
 } // namespace pwe

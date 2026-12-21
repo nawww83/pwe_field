@@ -209,6 +209,10 @@ ApplicationWindow {
         property real objectEpsR: 4.0
         property real objectSigma: 0.001
         property bool objectOpaque: false
+        // Число проходов учёта отражений от объекта: 1 — только прямой,
+        // 2 — прямой + обратный (однократное отражение), 3 — прямой +
+        // обратный + прямой (двукратное). См. docs/model.md § 5.10.
+        property int objectReflectionPasses: 1
         // Рефракция в атмосфере: эффективный радиус Земли R_eff = k·R⊕.
         property bool earthRefraction: false
         property real earthRadiusFactor: 1.3333333
@@ -280,7 +284,7 @@ ApplicationWindow {
         p.objectEnabled, p.objectShape, p.objectCenterX, p.objectCenterY, p.objectBaseZ,
         p.objectFoundation,
         p.objectSizeX, p.objectSizeY, p.objectSizeZ, p.objectYawDeg, p.objectRadius,
-        p.objectEpsR, p.objectSigma, p.objectOpaque
+        p.objectEpsR, p.objectSigma, p.objectOpaque, p.objectReflectionPasses
     ].join("|")
     // На первичной инициализации таймер может быть ещё не создан.
     onAdviceKeyChanged: if (adviceTimer) adviceTimer.restart()
@@ -541,6 +545,10 @@ ApplicationWindow {
             "targetSpanY": p.targetSpanY,
             "targetHeightZ": p.targetHeightZ,
             "quality": quality,
+            // Учёт отражений от объекта: suggestGrid умножает оценку времени
+            // на число проходов, чтобы подпись авто-сетки совпадала с advise().
+            "objectEnabled": p.objectEnabled ? 1 : 0,
+            "objectReflectionPasses": p.objectReflectionPasses,
             "threads": p.threads
         })
 
@@ -630,7 +638,8 @@ ApplicationWindow {
             "objectRadius": p.objectRadius,
             "objectEpsR": p.objectEpsR,
             "objectSigma": p.objectSigma,
-            "objectOpaque": p.objectOpaque ? 1 : 0
+            "objectOpaque": p.objectOpaque ? 1 : 0,
+            "objectReflectionPasses": p.objectReflectionPasses
         };
     }
 
@@ -747,6 +756,7 @@ ApplicationWindow {
             "objectEpsR": p.objectEpsR,
             "objectSigma": p.objectSigma,
             "objectOpaque": p.objectOpaque,
+            "objectReflectionPasses": p.objectReflectionPasses,
             "earthRefraction": p.earthRefraction,
             "earthRadiusFactor": p.earthRadiusFactor,
             "earthM0": p.earthM0,
@@ -899,7 +909,8 @@ ApplicationWindow {
                 "objectRadius": p.objectRadius,
                 "objectEpsR": p.objectEpsR,
                 "objectSigma": p.objectSigma,
-                "objectOpaque": p.objectOpaque
+                "objectOpaque": p.objectOpaque,
+                "objectReflectionPasses": p.objectReflectionPasses
             },
             "grid": {
                 "auto": autoGrid.checked,
@@ -1139,6 +1150,8 @@ ApplicationWindow {
         p.objectEpsR = sessionNumber(q.objectEpsR, p.objectEpsR, 1.01, 100)
         p.objectSigma = sessionNumber(q.objectSigma, p.objectSigma, 0, 10)
         p.objectOpaque = q.objectOpaque === true
+        // Старые сеансы без ключа означают один прямой проход.
+        p.objectReflectionPasses = sessionInteger(q.objectReflectionPasses, 1, 1, 3)
         p.pmlWidth = sessionInteger(q.pmlWidth, p.pmlWidth, 0, 48)
         p.pmlStrength = sessionNumber(q.pmlStrength, p.pmlStrength, 0.5, 30)
         // Авто PML включено по умолчанию: отсутствие ключа в старом сеансе
@@ -1252,6 +1265,7 @@ ApplicationWindow {
         objectEpsRParam.value = p.objectEpsR
         objectSigmaParam.value = p.objectSigma
         objectOpaqueBox.checked = p.objectOpaque
+        objectReflectionPassesCombo.currentIndex = Math.max(0, Math.min(2, p.objectReflectionPasses - 1))
         pmlWidthParam.value = p.pmlWidth
         pmlStrengthParam.value = p.pmlStrength
         autoPmlBox.checked = p.autoPml
@@ -1299,6 +1313,9 @@ ApplicationWindow {
         function onObjectRadiusChanged() { objectRadiusParam.value = p.objectRadius }
         function onObjectEpsRChanged() { objectEpsRParam.value = p.objectEpsR }
         function onObjectSigmaChanged() { objectSigmaParam.value = p.objectSigma }
+        function onObjectReflectionPassesChanged() {
+            objectReflectionPassesCombo.currentIndex = Math.max(0, Math.min(2, p.objectReflectionPasses - 1))
+        }
         function onPmlWidthChanged() { pmlWidthParam.value = p.pmlWidth }
         function onPmlStrengthChanged() { pmlStrengthParam.value = p.pmlStrength }
         function onSorOmegaChanged() { sorOmegaParam.value = p.sorOmega }
@@ -2163,7 +2180,7 @@ ApplicationWindow {
                                     id: autoGridQuality
                                     Layout.fillWidth: true
                                     font.pixelSize: 12
-                                    model: ["Черновик (λ/2)", "Обычная (λ/6)", "Точная (λ/10)"]
+                                    model: ["Черновик (λ/4)", "Обычная (λ/6)", "Точная (λ/10)"]
                                     currentIndex: 0
                                     enabled: !backend.running && autoGrid.checked
                                     wheelEnabled: false
@@ -2209,7 +2226,7 @@ ApplicationWindow {
                             DParam {
                                 id: dxParam
                                 title: "Шаг по X, м"
-                                hint: "Шаг марша по дальности. Обычно λ/10…λ/4: меньше шаг — точнее результат, но дольше расчёт. У пресета «Черновик» авто-сетка намеренно берёт крупный шаг 3λ — только для быстрой прикидки картины.\n\nКрутой рельеф вдоль трассы (например, поперечный гребень: «Гребень под углом» с углом около 90°) при крупном шаге делает матрицу шага сильно несимметричной, и итерации по ней расходятся — поле на карте росло бы вместо тени. Такой шаг решатель дробит на месте (до 1/8 номинального) и продолжает марш; в сведениях о расчёте видно, до какого шага дробили. Всю трассу он пересчитывает заново только если и дробление не помогло.\n\nСрезы при этом считаются ровно на заданных дальностях: поле на срезе интерполируется между шагами, поэтому шаг не обязан делить дальность нацело."
+                                hint: "Шаг марша по дальности. Обычно λ/10…λ/4: меньше шаг — точнее результат, но дольше расчёт. У пресета «Черновик» авто-сетка намеренно берёт крупный шаг 2λ — только для быстрой прикидки картины.\n\nКрутой рельеф вдоль трассы (например, поперечный гребень: «Гребень под углом» с углом около 90°) при крупном шаге делает матрицу шага сильно несимметричной, и итерации по ней расходятся — поле на карте росло бы вместо тени. Такой шаг решатель дробит на месте (до 1/8 номинального) и продолжает марш; в сведениях о расчёте видно, до какого шага дробили. Всю трассу он пересчитывает заново только если и дробление не помогло.\n\nСрезы при этом считаются ровно на заданных дальностях: поле на срезе интерполируется между шагами, поэтому шаг не обязан делить дальность нацело."
                                 from: 0.01
                                 to: 100
                                 stepSize: 0.1
@@ -2591,6 +2608,32 @@ ApplicationWindow {
                                 model: ["Параллелепипед (здание)", "Сфера"]
                                 currentIndex: p.objectShape === "sphere" ? 1 : 0
                                 onActivated: (index) => p.objectShape = index === 1 ? "sphere" : "box"
+                            }
+
+                            CParam {
+                                id: objectReflectionPassesCombo
+                                enabled: p.objectEnabled
+                                title: "Отражения (проходы):"
+                                hint: "Учёт отражений от крупного объекта.\n\n1 проход — только прямой (без отражений).\n2 прохода — прямой и обратный: отражённая волна возвращается к источнику (однократное отражение).\n3 прохода — прямой, обратный и снова прямой: часть обратной волны переотражается в сторону приёмника от граней, обращённых навстречу обратной волне (двукратное отражение). Для одиночного объекта впереди источника таких граней на пути обратной волны нет, и проход 3 пропускается.\n\nКаждый дополнительный проход — ещё один марш по X: время расчёта растёт примерно ×2 или ×3."
+                                model: [
+                                    "1 проход (без отражения)",
+                                    "2 прохода (однократное)",
+                                    "3 прохода (двукратное)"
+                                ]
+                                currentIndex: p.objectReflectionPasses - 1
+                                onActivated: (index) => p.objectReflectionPasses = index + 1
+                            }
+
+                            Label {
+                                Layout.fillWidth: true
+                                Layout.preferredWidth: 0
+                                visible: p.objectEnabled && p.objectReflectionPasses > 1
+                                text: "Оценка времени расчёта: ×" + p.objectReflectionPasses
+                                      + (p.objectReflectionPasses === 2 ? " (прямой + обратный)"
+                                                                        : " (прямой + обратный + прямой)")
+                                color: "#ffb74d"
+                                font.pixelSize: 11
+                                wrapMode: Text.WordWrap
                             }
 
                             DParam {

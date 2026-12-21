@@ -83,6 +83,12 @@ class FieldBackend : public QObject {
     // боковых лепестков, но без выбросов в нулях.
     Q_PROPERTY(
         int dynamicRangeDb READ dynamicRangeDb WRITE setDynamicRangeDb NOTIFY dynamicRangeChanged)
+    // Число проходов учёта отражений от крупного объекта: 1 — только прямой,
+    // 2 — прямой + обратный, 3 — прямой + обратный + прямой. Хранится в
+    // backend как значение по умолчанию для параметров запуска и для
+    // подсказок; интерфейс передаёт его же ключом objectReflectionPasses.
+    Q_PROPERTY(int objectReflectionPasses READ objectReflectionPasses WRITE setObjectReflectionPasses
+                   NOTIFY objectReflectionPassesChanged)
 
 public:
     explicit FieldBackend(QObject* parent = nullptr);
@@ -118,6 +124,8 @@ public:
     double rangeMax() const { return m_rangeMax; }
     int dynamicRangeDb() const { return m_dynamicRangeDb; }
     void setDynamicRangeDb(int db);
+    int objectReflectionPasses() const { return m_objectReflectionPasses; }
+    void setObjectReflectionPasses(int passes);
 
     Q_INVOKABLE void start(const QVariantMap& params);
     Q_INVOKABLE void cancel();
@@ -240,6 +248,7 @@ signals:
     void autoRangeChanged();
     void rangeChanged();
     void dynamicRangeChanged();
+    void objectReflectionPassesChanged();
 
 private:
     // Преобразует параметры интерфейса в конфиг решателя. Общая часть start()
@@ -358,6 +367,7 @@ private:
     int m_maxNy = 2048;
     int m_maxNz = 1024;
     long long m_maxCells = 2048LL * 1024LL;
+    int m_objectReflectionPasses = 1;
     // Бюджет памяти в байтах: 0 — объём ОЗУ определить не удалось. Нужен,
     // чтобы учитывать память срезов поверх бюджета сетки.
     double m_budgetBytes = 0.0;

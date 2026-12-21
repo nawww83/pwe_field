@@ -26,6 +26,30 @@ enum class Polarization {
     Vertical
 };
 
+// Фазовые множители многопроходного учёта отражений от крупного объекта
+// (конвенция e^{−iωt}, см. docs/model.md § 5.10).
+//   прямой→обратный: u_src(x_inj) = Δf·R·u_pass1(x_inj)·e^{ik0(2·x_inj − x_max)};
+//   обратный→прямой: u_src(x_inj) = Δf·R·u_pass2(x_max − x_inj)·e^{ik0(x_max − 2·x_inj)};
+//   вклад обратного прохода в срез на физической дальности x:
+//     u_pass2(x_max − x)·e^{ik0(x_max − 2·x)}.
+inline Complex reflectionPhaseForwardToBackward(double k0, double xMax, double xInj)
+{
+    const double phase = k0 * (2.0 * xInj - xMax);
+    return Complex(std::cos(phase), std::sin(phase));
+}
+
+inline Complex reflectionPhaseBackwardToForward(double k0, double xMax, double xInj)
+{
+    const double phase = k0 * (xMax - 2.0 * xInj);
+    return Complex(std::cos(phase), std::sin(phase));
+}
+
+inline Complex reflectionPhaseBackwardSlice(double k0, double xMax, double x)
+{
+    const double phase = k0 * (xMax - 2.0 * x);
+    return Complex(std::cos(phase), std::sin(phase));
+}
+
 struct SolverConfig {
     GridConfig grid;
     TerrainConfig terrain;
@@ -279,6 +303,7 @@ struct SolverAdvice {
     int objectAutoRefineRequired = 1;   // нужный фактор уточнения сетки
     int objectAutoRefineFactor = 1;     // фактический фактор (1 — без уточнения)
     bool objectAutoRefineLimited = false; // пределы памяти/размеров не дают нужный
+    int objectReflectionPasses = 1;     // эффективное число проходов (1..3)
 };
 
 // См. src/core/advice.cpp.

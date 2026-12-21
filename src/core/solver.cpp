@@ -174,6 +174,7 @@ struct GridBlock {
                     scratch.objectMask.assign(cells, 0.0f);
                 else
                     scratch.objectV.assign(cells, Complex(0.0, 0.0));
+                scratch.objectFrac.assign(cells, 0.0f);
             }
         }
 
@@ -548,6 +549,111 @@ void zeroFieldEdges(std::vector<Complex>& f, int ny, int nz)
 
 } // namespace
 
+namespace detail {
+
+// Консервативное понижение сетки источника отражённого прохода.
+// Источник на тонкой границе объекта (сфера, наклонная стенка) — почти
+// дельта-функция по контуру, и спектральное обрезание resampleGridField
+// даёт от него звон Гиббса (sinc-хвосты) по всей поперечной плоскости на
+// уровне −40…−50 дБ. Здесь каждая грубая ячейка получает взвешенное среднее
+// мелких ячеек, накрывающих её площадь (для чётного фактора крайние узлы
+// входят с половинным весом): суммарная амплитуда сохраняется, а носитель
+// остаётся локальным — без ряби и фона на периферии.
+void downsampleSourceConservative(const std::vector<Complex>& src, int sNy, int sNz,
+                                  std::vector<Complex>& dst, int dNy, int dNz)
+{
+    dst.assign(static_cast<size_t>(dNy) * static_cast<size_t>(dNz), Complex(0.0, 0.0));
+    if (sNy == dNy && sNz == dNz) {
+        dst = src;
+        return;
+    }
+    if (dNy <= 0 || dNz <= 0 || sNy % dNy != 0 || sNz % dNz != 0) {
+        // Нецелочисленное отношение (сейчас не встречается: фактор
+        // уточнения — степень двойки) — оставляем спектральный перенос.
+        resampleGridField(src, sNy, sNz, dst, dNy, dNz, 1);
+        return;
+    }
+    const int fy = sNy / dNy;
+    const int fz = sNz / dNz;
+    const bool evenY = (fy % 2 == 0);
+    const bool evenZ = (fz % 2 == 0);
+    const int halfY = fy / 2;
+    const int halfZ = fz / 2;
+    const double normY = static_cast<double>(fy);
+    const double normZ = static_cast<double>(fz);
+    for (int j = 0; j < dNy; ++j) {
+        const int centerY = j * fy;
+        for (int m = 0; m < dNz; ++m) {
+            const int centerZ = m * fz;
+            Complex sum(0.0, 0.0);
+            for (int a = -halfY; a <= halfY; ++a) {
+                const int jf = centerY + a;
+                if (jf < 0 || jf >= sNy)
+                    continue;
+                const double wy =
+                    (evenY && (a == -halfY || a == halfY)) ? 0.5 : 1.0;
+                for (int b = -halfZ; b <= halfZ; ++b) {
+                    const int mf = centerZ + b;
+                    if (mf < 0 || mf >= sNz)
+                        continue;
+                    const double wz =
+                        (evenZ && (b == -halfZ || b == halfZ)) ? 0.5 : 1.0;
+                    sum += src[static_cast<size_t>(jf) * sNz + mf] * (wy * wz);
+                }
+            }
+            dst[static_cast<size_t>(j) * dNz + m] = sum / (normY * normZ);
+        }
+    }
+}
+
+// Лёгкое сглаживание слоя источника по поперечной сетке: биномиальное
+// ядро [0.25, 0.5, 0.25] по каждой оси подавляет высокочастотные гармоники
+// ступенчатой границы объекта, почти не ослабляя основной луч (для
+// поперечных мод в пределах главного лепестка — доли дБ).
+void smoothSourceField(std::vector<Complex>& f, int ny, int nz)
+{
+    if (ny < 3 || nz < 3)
+        return;
+    std::vector<Complex> tmp(f.size(), Complex(0.0, 0.0));
+    for (int j = 0; j < ny; ++j) {
+        const size_t row = static_cast<size_t>(j) * nz;
+        for (int m = 1; m < nz - 1; ++m) {
+            tmp[row + m] =
+                0.25 * f[row + m - 1] + 0.5 * f[row + m] + 0.25 * f[row + m + 1];
+        }
+    }
+    for (int j = 1; j < ny - 1; ++j) {
+        const size_t row = static_cast<size_t>(j) * nz;
+        const size_t up = static_cast<size_t>(j - 1) * nz;
+        const size_t down = static_cast<size_t>(j + 1) * nz;
+        for (int m = 1; m < nz - 1; ++m) {
+            f[row + m] =
+                0.25 * tmp[up + m] + 0.5 * tmp[row + m] + 0.25 * tmp[down + m];
+        }
+    }
+    for (int m = 0; m < nz; ++m) {
+        f[static_cast<size_t>(m)] = Complex(0.0, 0.0);
+        f[static_cast<size_t>(ny - 1) * nz + m] = Complex(0.0, 0.0);
+    }
+    for (int j = 0; j < ny; ++j)
+        f[static_cast<size_t>(j) * nz + (nz - 1)] = Complex(0.0, 0.0);
+}
+
+} // namespace detail
+
+namespace {
+
+// Слой источников отражённого прохода: поле на базовой сетке, которое
+// добавляется к полю следующего прохода в локальной координате injectS
+// (локальная координата следующего прохода: для обратного — xMax − x,
+// для прямого — x).
+struct SourceLayer {
+    double injectS = 0.0;
+    std::vector<Complex> field;
+};
+
+} // namespace
+
 SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* cancel,
                             const ProgressFn& progress, const LiveFn& live,
                             const std::atomic_bool* pause) const
@@ -752,6 +858,12 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
         if (refinePlan.active)
             fineBlock.setup(cfg, refinePlan.scale, true, k0);
 
+        // Эффективное число проходов: без объекта отражений нет, поэтому
+        // остаётся только прямой проход.
+        const int requestedPasses =
+            (object.enabled && cfg.object.reflectionPasses > 1) ? cfg.object.reflectionPasses : 1;
+        const bool multiPass = requestedPasses > 1;
+
         std::vector<Complex> u = source.field;
         std::vector<Complex> un = u;
         // Поле на базовой сетке для срезов и живой карты: после каждого
@@ -762,10 +874,9 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
         prof.setup += since(tSetup);
 
         // Состояние переключения сетки. adaptive — уточнение включено;
-        // enterX/exitX — границы (по X) участка, где марш идёт на fineBlock.
+        // enterS/exitS — границы (в локальной координате прохода) участка,
+        // где марш идёт на fineBlock.
         const bool adaptive = refinePlan.active;
-        const double enterX = std::clamp(object.minX, cfg.x0, cfg.xMax);
-        const double exitX = std::clamp(object.maxX, cfg.x0, cfg.xMax);
         bool fineActive = false;
         GridBlock* active = &baseBlock;
         int objectRefineSteps = 0;
@@ -794,6 +905,48 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
         double totalIterations = 0.0;
         const double epsX = 1.0e-9;
 
+        // --- Состояние многопроходного расчёта (отражения от объекта) ---
+        // Каждый проход маршируется в своей локальной координате s:
+        // прямой (1, 3) — s = x, обратный (2) — s = xMax − x. Физическая
+        // координата для выборки рельефа и объекта — passPhysX(s).
+        std::vector<SourceLayer> sourcesPass1To2;
+        std::vector<SourceLayer> sourcesPass2To3;
+        int passIndex = 1;
+        bool passBackward = false;
+        bool passCollectNext = false;
+        double passSStart = cfg.x0;
+        double passSEnd = cfg.xMax;
+        double enterS = std::clamp(object.minX, cfg.x0, cfg.xMax);
+        double exitS = std::clamp(object.maxX, cfg.x0, cfg.xMax);
+        std::vector<SourceLayer>* passNextSources = nullptr;
+        const std::vector<SourceLayer>* passInjLayers = nullptr;
+        size_t passInjIdx = 0;
+        // Объект для шага SOR в текущем проходе. В отражённых проходах
+        // (2 и 3) источник стоит у поверхности объекта (внутри его габарита);
+        // чтобы ни непрозрачная маска, ни объёмный член диэлектрика не гасили
+        // только что родившуюся волну до выхода наружу, объект для поля в этих
+        // проходах прозрачен (objectFrac при этом всё равно заполняется для
+        // сбора источников следующего прохода). Для одиночного объекта это
+        // осознанное упрощение: на проходе 2 волна уходит от объекта к
+        // источнику, а проход 3 при отсутствии встречной грани не рождается.
+        ObjectGeometry passObject = object;
+        std::vector<float> prevObjectFrac;
+        std::vector<bool> passTargetDone;
+        // Сколько проходов дали вклад в каждый запрошенный срез: при
+        // расходимости строим срезы только по реально достигнутым дальностям.
+        std::vector<int> targetContrib;
+        auto passPhysX = [&](double s) { return passBackward ? (cfg.xMax - s) : s; };
+        // Накопленное комплексное поле на каждой запрошенной дальности
+        // (базовая сетка): сумма вкладов всех проходов.
+        std::vector<std::vector<Complex>> accumFields;
+        if (multiPass) {
+            accumFields.assign(
+                targets.size(),
+                std::vector<Complex>(static_cast<size_t>(baseBlock.ny) * baseBlock.nz,
+                                     Complex(0.0, 0.0)));
+            targetContrib.assign(targets.size(), 0);
+        }
+
         // Переключение активной сетки в границах x объекта. Поле переносится
         // между сетками через спектр (нулевое дополнение/усечение), поэтому
         // физическая область и PML сохраняются, а поле базовой сетки
@@ -810,9 +963,11 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
             basePrev = baseCurr;
             active = &fineBlock;
             fineActive = true;
+            if (multiPass)
+                prevObjectFrac.assign(static_cast<size_t>(fineBlock.ny) * fineBlock.nz, 0.0f);
             {
                 std::ostringstream os;
-                os << "Решатель: уточнение сетки включено на x=" << x << " м: "
+                os << "Решатель: уточнение сетки включено на x=" << passPhysX(x) << " м: "
                    << fineBlock.ny << "×" << fineBlock.nz << ", dy=" << fineBlock.dy
                    << " м, dz=" << fineBlock.dz << " м (фактор ×" << refinePlan.scale << ")";
                 pwe::logging::event(os.str());
@@ -831,10 +986,12 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
             baseCurr = u;
             active = &baseBlock;
             fineActive = false;
+            if (multiPass)
+                prevObjectFrac.assign(static_cast<size_t>(baseBlock.ny) * baseBlock.nz, 0.0f);
             {
                 std::ostringstream os;
                 os << "Решатель: возврат на базовую сетку " << baseBlock.ny << "×"
-                   << baseBlock.nz << " на x=" << x << " м (после объекта)";
+                   << baseBlock.nz << " на x=" << passPhysX(x) << " м (после объекта)";
                 pwe::logging::event(os.str());
             }
             prof.setup += since(tSwitch);
@@ -893,13 +1050,17 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
         // вектор, а не выделяет 4·Ny·Nz комплексных чисел на каждый кадр.
         std::vector<Complex> refScratch;
 
-        auto buildSlice = [&](double xAt, double w, bool withStats,
-                              bool needReference) -> FieldSlice {
+        auto buildSlice = [&](double xAt, double w, bool withStats, bool needReference,
+                              const std::vector<Complex>* fixedField = nullptr) -> FieldSlice {
             // Поле на срезе: линейная интерполяция между двумя шагами марша,
             // чтобы срез стоял ровно на запрошенной дальности. Иначе при
             // dx = 0.7 м срез «40 м» попадал бы на 40.6 м (первый узел за
-            // целью), и подпись обещала бы не то, что посчитано.
+            // целью), и подпись обещала бы не то, что посчитано. В
+            // многопроходном расчёте поле на срезе уже просуммировано и
+            // передаётся готовым массивом fixedField.
             auto fieldAt = [&](size_t idx) -> Complex {
+                if (fixedField)
+                    return (*fixedField)[idx];
                 return (1.0 - w) * basePrev[idx] + w * baseCurr[idx];
             };
 
@@ -1087,12 +1248,6 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
             }
         }
 
-        // Начальное переключение сетки, если объект начинается у источника.
-        if (adaptive && !fineActive && x <= cfg.x0 + epsX && enterX <= x + epsX &&
-            x < exitX - epsX) {
-            switchToFine();
-        }
-
         // Краткое описание максимума поля для журнала и сообщения об отказе.
         // Отдельно считаем максимум вне PML: если весь рост сидит в
         // поглощающем слое, ссылаться на крутизну рельефа бессмысленно — это
@@ -1184,15 +1339,46 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
             double lastFieldWarnX = x - 1.0e9;
             // Чтобы журнал не тонул в событиях, дробление на соседних шагах
             // пишем не чаще, чем раз в 10 м трассы.
-            double lastSubdivLogX = cfg.x0 - 1.0e9;
+            double lastSubdivLogX = passSStart - 1.0e9;
 
             // Живая карта: следующий кадр и его шаг. При продолжении трассы
             // с последнего удачного места отсчёт начинается от текущего x,
             // а не с начала: уже показанные кадры повторять незачем.
-            const double liveSpan = cfg.xMax - cfg.x0;
+            const double liveSpan = passSEnd - passSStart;
             const double liveStep =
                 (live && liveSpan > 0.0) ? std::max(1.0, liveSpan / kMaxLiveFrames) : 0.0;
             double nextLive = x + liveStep;
+
+            // Впрыск источников отражённого прохода в текущей локальной
+            // координате: слои приходят с базовой сетки, при активной
+            // уточнённой — переносятся на неё спектрально.
+            auto injectAtCurrent = [&]() {
+                if (!multiPass || !passInjLayers)
+                    return;
+                while (passInjIdx < passInjLayers->size() &&
+                       (*passInjLayers)[passInjIdx].injectS <= x + epsX) {
+                    const SourceLayer& layer = (*passInjLayers)[passInjIdx];
+                    const std::vector<Complex>& baseSrc = layer.field;
+                    if (fineActive) {
+                        std::vector<Complex> fineSrc;
+                        resampleGridField(baseSrc, baseBlock.ny, baseBlock.nz, fineSrc, fineBlock.ny,
+                                          fineBlock.nz, std::max(1, liveWorkers()));
+                        zeroFieldEdges(fineSrc, fineBlock.ny, fineBlock.nz);
+                        for (size_t i = 0; i < u.size(); ++i)
+                            u[i] += fineSrc[i];
+                    } else {
+                        for (size_t i = 0; i < u.size(); ++i)
+                            u[i] += baseSrc[i];
+                    }
+                    for (size_t i = 0; i < baseCurr.size(); ++i)
+                        baseCurr[i] += baseSrc[i];
+                    if (x <= passSStart + epsX) {
+                        for (size_t i = 0; i < basePrev.size(); ++i)
+                            basePrev[i] += baseSrc[i];
+                    }
+                    ++passInjIdx;
+                }
+            };
 
             // Начальное поле источника — свободная апертура; на земле оно не
             // обязано удовлетворять условию Леонтовича. Согласуем строку
@@ -1203,8 +1389,15 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
             // sorStep, с локальными наклонами рельефа. При повторном заходе
             // после дробления шага поле уже продолжается с текущего x, и
             // перетирать его строку ГУ для x0 нельзя.
-            if (x <= cfg.x0 + epsX) {
-                active->sampleStepTerrain(cfg.x0, prof);
+            if (x <= passSStart + epsX) {
+                // Сначала впрыскиваем слои, попавшие ровно на начало прохода
+                // (у обратного прохода начало — это xMax), затем согласуем ГУ.
+                injectAtCurrent();
+                active->sampleStepTerrain(passPhysX(x), prof);
+                if (passBackward) {
+                    for (double& hxv : active->hx)
+                        hxv = -hxv;
+                }
                 detail::applyGroundBoundary(active->cfg, k0, active->pml, eta, active->hx,
                                             active->hy, u);
                 if (fineActive) {
@@ -1217,7 +1410,7 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                 }
             }
 
-            while (x < cfg.xMax - epsX) {
+            while (x < passSEnd - epsX) {
                 if (!waitWhilePaused(pause, cancel)) {
                     res.canceled = true;
                     res.error = "Расчёт отменён";
@@ -1232,23 +1425,42 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                 // Переключение сетки на границах x объекта: внутри объекта
                 // марш идёт на уточнённом блоке, вне — на базовом.
                 if (adaptive) {
-                    if (!fineActive && x >= enterX - epsX && x < exitX - epsX)
+                    if (!fineActive && x >= enterS - epsX && x < exitS - epsX)
                         switchToFine();
-                    else if (fineActive && x >= exitX - epsX)
+                    else if (fineActive && x >= exitS - epsX)
                         switchToBase();
                 }
+                injectAtCurrent();
                 GridBlock& blk = *active;
 
                 const double xPrev = x;
-                const double stepMax = std::min(dxStep, cfg.xMax - x);
+                double stepMax = std::min(dxStep, passSEnd - x);
+                // Внутри искривлённого/повёрнутого объекта при учёте
+                // отражений шаг по X не крупнее λ/6: нормаль и коэффициент
+                // отражения меняются вдоль границы плавно.
+                if (multiPass && object.enabled) {
+                    const bool curved =
+                        object.shape == ObjectShape::Sphere ||
+                        (object.shape == ObjectShape::Box &&
+                         std::abs(object.sinYaw) > 1.0e-6);
+                    if (curved && x >= enterS - epsX && x < exitS - epsX)
+                        stepMax = std::min(stepMax, res.wavelength / 6.0);
+                }
                 double step = std::min(stepHint, stepMax);
                 // Шаги выравниваются по границам объекта, чтобы переход
-                // сетки приходился точно на узел марша.
-                if (adaptive) {
-                    if (!fineActive && x < enterX - epsX)
-                        step = std::min(step, enterX - x);
-                    else if (fineActive && x < exitX - epsX)
-                        step = std::min(step, exitX - x);
+                // сетки приходился точно на узел марша, а в многопроходном
+                // расчёте — чтобы вход в объект не перескакивался одним шагом.
+                if (adaptive || (multiPass && object.enabled)) {
+                    if (x < enterS - epsX)
+                        step = std::min(step, enterS - x);
+                    else if (x < exitS - epsX)
+                        step = std::min(step, exitS - x);
+                }
+                // И на координаты впрыска источников отражённого прохода.
+                if (multiPass && passInjLayers && passInjIdx < passInjLayers->size()) {
+                    const double nextS = (*passInjLayers)[passInjIdx].injectS;
+                    if (nextS > x + epsX)
+                        step = std::min(step, nextS - x);
                 }
                 const bool stepOnFine = fineActive;
                 double maxAbs = 0.0;
@@ -1257,12 +1469,18 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                 int subdiv = 0;
 
                 for (;;) {
-                    blk.sampleStepTerrain(x + 0.5 * step, prof);
+                    const double xMidLocal = x + 0.5 * step;
+                    const double xMidPhys = passPhysX(xMidLocal);
+                    blk.sampleStepTerrain(xMidPhys, prof);
+                    if (passBackward) {
+                        for (double& hxv : blk.hx)
+                            hxv = -hxv;
+                    }
                     un = u;
                     maxAbs = 0.0;
                     iters = sorStep(blk.cfg, k0, step, blk.hx, blk.hy, blk.hyy, blk.pml, eta, u,
                                     un, maxAbs, converged, prof, blk.scratch, pause, cancel,
-                                    object, &blk.hNode, x + 0.5 * step);
+                                    passObject, &blk.hNode, xMidPhys);
                     // Отмена могла прийти во время итераций: шаг не принят,
                     // и дробить его, чтобы потом всё равно остановиться,
                     // незачем.
@@ -1282,8 +1500,9 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                             maxFieldSeen = std::max(maxFieldSeen, maxAbs);
                             failedStep = step;
                             lastPeakDesc = describePeak(blk, un, lastPeakInPml);
+                            const double xAtPhys = passPhysX(x + step);
                             std::ostringstream os;
-                            os << "Поле на " << (x + step)
+                            os << "Поле на " << xAtPhys
                                << " м: |u| = " << (20.0 * std::log10(maxAbs)) << " дБ, "
                                << lastPeakDesc << "; счётный разгон, шаг не принят";
                             pwe::logging::warn(os.str());
@@ -1291,8 +1510,9 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                         }
                         if (maxAbs > kMaxFieldAbs && (x + step) - lastFieldWarnX >= 10.0) {
                             bool inPmlFlag = false;
+                            const double xAtPhys = passPhysX(x + step);
                             std::ostringstream os;
-                            os << "Поле на " << (x + step)
+                            os << "Поле на " << xAtPhys
                                << " м: |u| = " << (20.0 * std::log10(maxAbs)) << " дБ, "
                                << describePeak(blk, un, inPmlFlag)
                                << "; шаг принят (сильное поле может быть физическим)";
@@ -1323,6 +1543,95 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                 } else if (stepHint < dxStep && ++okRun >= 8) {
                     stepHint = std::min(dxStep, step * 2.0);
                     okRun = 0;
+                }
+
+                const double xMidLocal = x + 0.5 * step;
+                const double xMidPhys = passPhysX(xMidLocal);
+                const bool objectAtStep =
+                    object.enabled && xMidPhys >= object.minX && xMidPhys <= object.maxX;
+
+                // Сбор источников для следующего (отражённого) прохода.
+                // Δf = max(0, f_curr − f_prev) по каждой ячейке: вход волны в
+                // объект учитывается один раз и не двоится на следующих шагах.
+                // Берём поле ДО шага (u) — это падающая волна на границе
+                // объекта; после шага внутри непрозрачной маски поле уже
+                // обнулено, и среднее (u+un)/2 занизило бы источник вдвое.
+                if (multiPass && passCollectNext && objectAtStep && passNextSources) {
+                    const int bNy = blk.ny;
+                    const int bNz = blk.nz;
+                    const size_t cells = static_cast<size_t>(bNy) * static_cast<size_t>(bNz);
+                    const std::vector<float>& fracNow = blk.scratch.objectFrac;
+                    if (fracNow.size() == cells) {
+                        if (prevObjectFrac.size() != cells)
+                            prevObjectFrac.assign(cells, 0.0f);
+                        std::vector<Complex> src(cells, Complex(0.0, 0.0));
+                        bool anyDelta = false;
+                        // Фаза инъекции: для прямого прохода (1→2) xInj —
+                        // физическая координата; для обратного (2→3) локальная
+                        // координата прохода даёт xInj = x_max − s.
+                        const double xInjPhys = passPhysX(xMidLocal);
+                        const Complex phaseFactor =
+                            (passIndex == 1)
+                                ? reflectionPhaseForwardToBackward(k0, cfg.xMax, xInjPhys)
+                                : reflectionPhaseBackwardToForward(k0, cfg.xMax, xInjPhys);
+                        // Направление падения: прямой проход идёт вдоль +x,
+                        // обратный (passIndex == 2) — вдоль −x. Условие
+                        // cosθ = −(n·s) > 0 на обратном проходе отбирает
+                        // грани с n_x > 0, обращённые навстречу обратной
+                        // волне; иначе отражение ошибочно собиралось бы с
+                        // передней стенки (n_x < 0), от которой волна уходит.
+                        const Vec3 incidentDir =
+                            passBackward ? Vec3{-1.0, 0.0, 0.0} : Vec3{1.0, 0.0, 0.0};
+                        for (int j = 0; j < bNy; ++j) {
+                            const double y = (j - bNy / 2) * blk.dy;
+                            const double h = blk.hNode[static_cast<size_t>(j)];
+                            const size_t row = static_cast<size_t>(j) * bNz;
+                            for (int m = 0; m < bNz; ++m) {
+                                const size_t idx = row + static_cast<size_t>(m);
+                                const double curr = static_cast<double>(fracNow[idx]);
+                                const double prev = static_cast<double>(prevObjectFrac[idx]);
+                                if (curr == 0.0 && prev == 0.0)
+                                    continue;
+                                // До прихода волны (нулевое поле) долю не
+                                // запоминаем: иначе пройденный с нулём объём
+                                // объекта «съест» Δf на входе отражённой волны.
+                                if (std::norm(u[idx]) == 0.0)
+                                    continue;
+                                const double df = std::max(0.0, curr - prev);
+                                prevObjectFrac[idx] = static_cast<float>(curr);
+                                if (df <= 0.0)
+                                    continue;
+                                const double z = h + m * blk.dz;
+                                const Vec3 nrm = objectNormal(object, xMidPhys, y, z, h);
+                                const Complex refl =
+                                    objectReflectionCoeff(object, cfg.polarization, nrm,
+                                                          incidentDir);
+                                const Complex val = (df * refl * u[idx]) * phaseFactor;
+                                if (std::norm(val) > 0.0) {
+                                    src[idx] = val;
+                                    anyDelta = true;
+                                }
+                            }
+                        }
+                        if (anyDelta) {
+                            SourceLayer layer;
+                            layer.injectS = cfg.xMax - xMidLocal;
+                            if (stepOnFine) {
+                                // Источник с тонкой границы объекта переносим
+                                // на базовую сетку консервативным усреднением:
+                                // спектральное обрезание давало звон Гиббса по
+                                // всей плоскости на уровне −40…−50 дБ.
+                                downsampleSourceConservative(src, fineBlock.ny, fineBlock.nz,
+                                                             layer.field, baseBlock.ny,
+                                                             baseBlock.nz);
+                            } else {
+                                layer.field = std::move(src);
+                            }
+                            smoothSourceField(layer.field, baseBlock.ny, baseBlock.nz);
+                            zeroFieldEdges(layer.field, baseBlock.ny, baseBlock.nz);
+                            passNextSources->push_back(std::move(layer));
+                        }
+                    }
                 }
 
                 u.swap(un);
@@ -1392,8 +1701,9 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                     res.pmlGuardHits += gs.columns;
                 }
                 if (gs.columns > 0 && (x + step) - lastPmlGuardX >= 10.0) {
+                    const double xAtPhys = passPhysX(x + step);
                     std::ostringstream os;
-                    os << "PML на " << (x + step) << " м: ";
+                    os << "PML на " << xAtPhys << " м: ";
                     if (gs.nonFinite)
                         os << "нечисловое поле в слое обнулено";
                     else
@@ -1416,10 +1726,7 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                 // на (1−f) каждый шаг работало бы как лишнее поглощение.
                 // Маска актуальна только для шага, середина которого внутри
                 // объекта (вне объекта буфер мог остаться с прошлого шага).
-                const double xMidStep = x + 0.5 * step;
-                const bool objectAtStep =
-                    object.enabled && xMidStep >= object.minX && xMidStep <= object.maxX;
-                if (objectAtStep && object.opaque && !blk.scratch.objectMask.empty()) {
+                if (objectAtStep && passObject.opaque && !blk.scratch.objectMask.empty()) {
                     const int bNy = blk.ny;
                     const int bNz = blk.nz;
                     const std::vector<float>& objectMask = blk.scratch.objectMask;
@@ -1449,29 +1756,64 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
 
                 x += step;
                 ++steps;
+                // Слой, пришедшийся ровно на новый узел x, впрыскиваем до
+                // накопления срезов: иначе срез на этой дальности запомнил бы
+                // поле без только что добавленного источника.
+                injectAtCurrent();
                 totalIterations += iters;
                 if (subdiv > 0) {
                     res.refinedSteps += subdiv;
                     res.minDx = std::min(res.minDx, step);
                     if (x - lastSubdivLogX >= 10.0) {
+                        const double xPrevPhys = passPhysX(xPrev);
                         std::ostringstream os;
-                        os << "Дробление шага по X на " << xPrev << " м: " << subdiv
+                        os << "Дробление шага по X на " << xPrevPhys << " м: " << subdiv
                            << " раз(а), шаг " << step << " м (номинал " << dxStep << " м)";
                         pwe::logging::warn(os.str());
                         lastSubdivLogX = x;
                     }
                 }
 
-                while (nextTarget < targets.size() && x >= targets[nextTarget] - epsX) {
-                    // Вес текущего шага для среза: 1 — срез ровно на узле,
-                    // 0 — срез ровно на предыдущем узле.
-                    const double w = std::clamp(
-                        (targets[nextTarget] - xPrev) / std::max(x - xPrev, 1.0e-12), 0.0, 1.0);
-                    capture(targets[nextTarget], w);
-                    ++nextTarget;
+                if (!multiPass) {
+                    while (nextTarget < targets.size() && x >= targets[nextTarget] - epsX) {
+                        // Вес текущего шага для среза: 1 — срез ровно на узле,
+                        // 0 — срез ровно на предыдущем узле.
+                        const double w = std::clamp(
+                            (targets[nextTarget] - xPrev) / std::max(x - xPrev, 1.0e-12), 0.0,
+                            1.0);
+                        capture(targets[nextTarget], w);
+                        ++nextTarget;
+                    }
+                } else {
+                    const double xPrevPhys = passPhysX(xPrev);
+                    const double xCurrPhys = passPhysX(x);
+                    const double denom = xCurrPhys - xPrevPhys;
+                    const double lo = std::min(xPrevPhys, xCurrPhys);
+                    const double hi = std::max(xPrevPhys, xCurrPhys);
+                    for (size_t k = 0; k < targets.size(); ++k) {
+                        if (passTargetDone[k])
+                            continue;
+                        const double t = targets[k];
+                        if (t < lo - epsX || t > hi + epsX)
+                            continue;
+                        const double w =
+                            (std::abs(denom) > 1.0e-15)
+                                ? std::clamp((t - xPrevPhys) / denom, 0.0, 1.0)
+                                : 1.0;
+                        Complex factor(1.0, 0.0);
+                        if (passIndex == 2)
+                            factor = reflectionPhaseBackwardSlice(k0, cfg.xMax, t);
+                        std::vector<Complex>& acc = accumFields[k];
+                        for (size_t idx = 0; idx < acc.size(); ++idx) {
+                            const Complex v = (1.0 - w) * basePrev[idx] + w * baseCurr[idx];
+                            acc[idx] += factor * v;
+                        }
+                        ++targetContrib[k];
+                        passTargetDone[k] = true;
+                    }
                 }
 
-                if (live && liveStep > 0.0) {
+                if (live && liveStep > 0.0 && (!multiPass || (passIndex == 1 && !passBackward))) {
                     // Живая карта: отдаём срез на каждой метке, которую прошёл
                     // шаг. Поле интерполируется внутри шага, поэтому карта
                     // движется плавно, даже если dx крупнее метки.
@@ -1480,7 +1822,7 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                     const bool liveReference =
                         !cfg.skipLiveReference ||
                         !cfg.skipLiveReference->load(std::memory_order_relaxed);
-                    while (nextLive < cfg.xMax - epsX && nextLive <= x + epsX) {
+                    while (nextLive < passSEnd - epsX && nextLive <= x + epsX) {
                         const double w =
                             std::clamp((nextLive - xPrev) / std::max(x - xPrev, 1.0e-12), 0.0, 1.0);
                         const auto tLive = Clock::now();
@@ -1493,21 +1835,60 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                 }
 
                 if (progress) {
-                    const double fraction = (x - cfg.x0) / (cfg.xMax - cfg.x0);
                     char note[192];
-                    std::snprintf(note, sizeof(note), "Марш по X: %d м, поле %.1f дБ",
-                                  static_cast<int>(std::lround(x)),
-                                  20.0 * std::log10(std::max(maxAbs, 1.0e-30)));
-                    progress(std::clamp(fraction, 0.0, 1.0), note);
+                    if (!multiPass) {
+                        const double fraction = (x - cfg.x0) / (cfg.xMax - cfg.x0);
+                        std::snprintf(note, sizeof(note), "Марш по X: %d м, поле %.1f дБ",
+                                      static_cast<int>(std::lround(x)),
+                                      20.0 * std::log10(std::max(maxAbs, 1.0e-30)));
+                        progress(std::clamp(fraction, 0.0, 1.0), note);
+                    } else {
+                        const double localFrac =
+                            (passSEnd > passSStart)
+                                ? std::clamp((x - passSStart) / (passSEnd - passSStart), 0.0, 1.0)
+                                : 1.0;
+                        const double fraction =
+                            (static_cast<double>(passIndex - 1) + localFrac) / requestedPasses;
+                        const double xNote = passPhysX(x);
+                        std::snprintf(note, sizeof(note), "Проход %d/%d: %d м, поле %.1f дБ",
+                                      passIndex, requestedPasses,
+                                      static_cast<int>(std::lround(xNote)),
+                                      20.0 * std::log10(std::max(maxAbs, 1.0e-30)));
+                        progress(std::clamp(fraction, 0.0, 1.0), note);
+                    }
                 }
             }
 
-            while (nextTarget < targets.size()) {
-                capture(targets[nextTarget], 1.0);
-                ++nextTarget;
+            if (!multiPass) {
+                while (nextTarget < targets.size()) {
+                    capture(targets[nextTarget], 1.0);
+                    ++nextTarget;
+                }
+            } else {
+                injectAtCurrent();
+                for (size_t k = 0; k < targets.size(); ++k) {
+                    if (passTargetDone[k])
+                        continue;
+                    Complex factor(1.0, 0.0);
+                    if (passIndex == 2)
+                        factor = reflectionPhaseBackwardSlice(k0, cfg.xMax, targets[k]);
+                    std::vector<Complex>& acc = accumFields[k];
+                    for (size_t idx = 0; idx < acc.size(); ++idx)
+                        acc[idx] += factor * baseCurr[idx];
+                    ++targetContrib[k];
+                    passTargetDone[k] = true;
+                }
             }
             return false;
         };
+
+        if (multiPass) {
+            std::ostringstream os;
+            os << "Решатель: учёт отражений от объекта включён; проходов=" << requestedPasses
+               << (requestedPasses >= 2 ? " (прямой + обратный" : "")
+               << (requestedPasses >= 3 ? " + прямой)" : (requestedPasses >= 2 ? ")" : ""));
+            pwe::logging::event(os.str());
+        }
 
         // Если и восьмой доли шага не хватило, уменьшаем номинальный шаг
         // (до двух раз) и продолжаем с последнего удачного места: поле,
@@ -1515,57 +1896,208 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
         // а уменьшать шаг по X с самого начала бессмысленно, если проблема
         // в одном участке трассы.
         bool diverged = false;
-        res.effectiveDx = cfg.dx;
-        res.minDx = cfg.dx;
-        for (int attempt = 0;; ++attempt) {
-            diverged = march(res.effectiveDx);
-            if (!diverged || res.canceled)
-                break;
-            if (attempt >= kMaxRefinements)
-                break;
-
-            const double failedAt = lastFailureX;
-            const double failedFraction =
-                (cfg.xMax > cfg.x0) ? (failedAt - cfg.x0) / (cfg.xMax - cfg.x0) : 0.0;
-            {
-                std::ostringstream os;
-                if (lastFailure == MarchFailure::Field) {
-                    os << "Поле на " << failedAt
-                       << " м: |u| = " << (20.0 * std::log10(std::max(maxFieldSeen, 1.0e-30)))
-                       << " дБ превысило жёсткий предел " << (20.0 * std::log10(kRunawayFieldAbs))
-                       << " дБ";
-                    if (!lastPeakDesc.empty())
-                        os << " (" << lastPeakDesc << ")";
-                } else {
-                    os << "Шаг по X не сошёлся на " << failedAt << " м даже после дробления ("
-                       << res.refinedSteps << " дроблений, последний шаг " << failedStep
-                       << " м, minDx=" << res.minDx << " м)";
+        int totalStepsAll = 0;
+        double totalIterAll = 0.0;
+        double minDxAll = cfg.dx;
+        double effectiveDxAll = cfg.dx;
+        int totalSorFailures = 0;
+        for (passIndex = 1; passIndex <= requestedPasses; ++passIndex) {
+            passBackward = (passIndex == 2);
+            passSStart = passBackward ? 0.0 : cfg.x0;
+            passSEnd = passBackward ? (cfg.xMax - cfg.x0) : cfg.xMax;
+            const double sObjMin = passBackward ? (cfg.xMax - object.maxX) : object.minX;
+            const double sObjMax = passBackward ? (cfg.xMax - object.minX) : object.maxX;
+            enterS = std::clamp(sObjMin, passSStart, passSEnd);
+            exitS = std::clamp(sObjMax, passSStart, passSEnd);
+            passCollectNext = multiPass && passIndex < requestedPasses;
+            passNextSources = nullptr;
+            passInjLayers = nullptr;
+            passInjIdx = 0;
+            if (multiPass) {
+                if (passIndex == 1) {
+                    passNextSources = &sourcesPass1To2;
+                } else if (passIndex == 2) {
+                    if (sourcesPass1To2.empty())
+                        break;
+                    std::sort(sourcesPass1To2.begin(), sourcesPass1To2.end(),
+                              [](const SourceLayer& a, const SourceLayer& b) {
+                                  return a.injectS < b.injectS;
+                              });
+                    passInjLayers = &sourcesPass1To2;
+                    if (passIndex < requestedPasses)
+                        passNextSources = &sourcesPass2To3;
+                } else if (passIndex == 3) {
+                    if (sourcesPass2To3.empty())
+                        break;
+                    std::sort(sourcesPass2To3.begin(), sourcesPass2To3.end(),
+                              [](const SourceLayer& a, const SourceLayer& b) {
+                                  return a.injectS < b.injectS;
+                              });
+                    passInjLayers = &sourcesPass2To3;
                 }
-                os << "; продолжаю с этого места с шагом " << (res.effectiveDx * 0.5)
-                   << " м (пройдено " << (failedFraction * 100.0) << "%)";
-                pwe::logging::warn(os.str());
             }
 
-            // Поле u и срез уже стоят на x: меняем только шаг.
-            res.effectiveDx *= 0.5;
-            res.minDx = res.effectiveDx;
+            active = &baseBlock;
+            fineActive = false;
+            passObject = object;
+            if (multiPass && passIndex > 1) {
+                passObject.opaque = false;
+                passObject.n2minus1 = Complex(0.0, 0.0);
+            }
+            x = passSStart;
+            steps = 0;
+            totalIterations = 0.0;
+            nextTarget = 0;
+            passTargetDone.assign(targets.size(), false);
+            if (multiPass)
+                prevObjectFrac.assign(
+                    static_cast<size_t>(baseBlock.ny) * static_cast<size_t>(baseBlock.nz), 0.0f);
+            if (passIndex == 1) {
+                u = source.field;
+            } else {
+                u.assign(static_cast<size_t>(baseBlock.ny) * static_cast<size_t>(baseBlock.nz),
+                         Complex(0.0, 0.0));
+            }
+            un = u;
+            basePrev = u;
+            baseCurr = u;
+            lastFailure = MarchFailure::None;
+            lastFailureX = passSStart;
+            lastPmlGuardX = passSStart - 1.0e9;
+            maxFieldSeen = 0.0;
+            failedStep = 0.0;
             sorFailures = 0;
             fieldFailures = 0;
-            maxFieldSeen = 0.0;
+            lastPeakDesc.clear();
+            lastPeakInPml = false;
 
-            if (progress) {
-                char note[192];
-                std::snprintf(note, sizeof(note), "Шаг по X уменьшен до %.3f м, продолжаю с %.1f м",
-                              res.effectiveDx, failedAt);
-                progress(std::clamp(failedFraction, 0.0, 1.0), note);
+            // Начальное переключение сетки, если объект начинается у начала
+            // прохода.
+            if (adaptive && !fineActive && x <= passSStart + epsX && enterS <= x + epsX &&
+                x < exitS - epsX) {
+                switchToFine();
             }
+
+            diverged = false;
+            res.effectiveDx = cfg.dx;
+            res.minDx = cfg.dx;
+            for (int attempt = 0;; ++attempt) {
+                diverged = march(res.effectiveDx);
+                if (!diverged || res.canceled)
+                    break;
+                if (attempt >= kMaxRefinements)
+                    break;
+
+                const double failedAtLocal = lastFailureX;
+                const double failedAt = passPhysX(failedAtLocal);
+                const double failedFraction =
+                    !multiPass
+                        ? ((cfg.xMax > cfg.x0) ? (failedAtLocal - cfg.x0) / (cfg.xMax - cfg.x0)
+                                               : 0.0)
+                        : ((passSEnd > passSStart)
+                               ? (static_cast<double>(passIndex - 1) +
+                                  std::clamp((failedAtLocal - passSStart) /
+                                                 (passSEnd - passSStart),
+                                             0.0, 1.0)) /
+                                     requestedPasses
+                               : 1.0);
+                {
+                    std::ostringstream os;
+                    if (lastFailure == MarchFailure::Field) {
+                        os << "Поле на " << failedAt
+                           << " м: |u| = "
+                           << (20.0 * std::log10(std::max(maxFieldSeen, 1.0e-30)))
+                           << " дБ превысило жёсткий предел "
+                           << (20.0 * std::log10(kRunawayFieldAbs)) << " дБ";
+                        if (!lastPeakDesc.empty())
+                            os << " (" << lastPeakDesc << ")";
+                    } else {
+                        os << "Шаг по X не сошёлся на " << failedAt
+                           << " м даже после дробления (" << res.refinedSteps
+                           << " дроблений, последний шаг " << failedStep
+                           << " м, minDx=" << res.minDx << " м)";
+                    }
+                    os << "; продолжаю с этого места с шагом " << (res.effectiveDx * 0.5)
+                       << " м (пройдено " << (failedFraction * 100.0) << "%)";
+                    pwe::logging::warn(os.str());
+                }
+
+                // Поле u и срез уже стоят на x: меняем только шаг.
+                res.effectiveDx *= 0.5;
+                res.minDx = res.effectiveDx;
+                sorFailures = 0;
+                fieldFailures = 0;
+                maxFieldSeen = 0.0;
+
+                if (progress) {
+                    char note[192];
+                    if (!multiPass) {
+                        std::snprintf(note, sizeof(note),
+                                      "Шаг по X уменьшен до %.3f м, продолжаю с %.1f м",
+                                      res.effectiveDx, failedAt);
+                    } else {
+                        std::snprintf(note, sizeof(note),
+                                      "Проход %d/%d: шаг по X уменьшен до %.3f м, продолжаю с %.1f м",
+                                      passIndex, requestedPasses, res.effectiveDx, failedAt);
+                    }
+                    progress(std::clamp(failedFraction, 0.0, 1.0), note);
+                }
+            }
+
+            totalStepsAll += steps;
+            totalIterAll += totalIterations;
+            minDxAll = std::min(minDxAll, res.minDx);
+            effectiveDxAll = std::min(effectiveDxAll, res.effectiveDx);
+            totalSorFailures += sorFailures;
+
+            if (multiPass) {
+                const size_t generated = passNextSources ? passNextSources->size() : 0;
+                std::ostringstream os;
+                os << "Решатель: проход " << passIndex << "/" << requestedPasses << " завершён";
+                if (passCollectNext)
+                    os << "; слоёв-источников=" << generated;
+                pwe::logging::event(os.str());
+                if (passIndex == 1 && sourcesPass1To2.empty()) {
+                    pwe::logging::event(
+                        "Решатель: источников отражения не возникло; отражённые проходы пропущены");
+                    if (progress)
+                        progress(1.0, "Отражения: источников не возникло");
+                    break;
+                }
+                if (passIndex == 2 && requestedPasses == 3 && sourcesPass2To3.empty()) {
+                    pwe::logging::event(
+                        "Решатель: источников повторного отражения не возникло; проход 3 пропущен");
+                    if (progress)
+                        progress(1.0, "Повторное отражение: источников не возникло");
+                    break;
+                }
+            }
+            if (diverged || res.canceled)
+                break;
         }
 
-        res.steps = steps;
+        res.steps = totalStepsAll;
         res.objectRefineSteps = objectRefineSteps;
-        res.avgSorIterations = (steps > 0) ? totalIterations / steps : 0.0;
-        res.sorFailures = sorFailures;
+        res.avgSorIterations = (totalStepsAll > 0) ? totalIterAll / totalStepsAll : 0.0;
+        res.sorFailures = totalSorFailures;
+        res.effectiveDx = effectiveDxAll;
+        res.minDx = minDxAll;
         res.ok = !res.canceled;
+
+        // Итоговые срезы многопроходного расчёта: поле уже просуммировано
+        // по всем проходам с нужными фазовыми множителями.
+        if (multiPass && !res.canceled) {
+            for (size_t k = 0; k < targets.size(); ++k) {
+                if (targetContrib[k] == 0)
+                    continue;
+                const auto tCap = Clock::now();
+                res.slices.push_back(buildSlice(targets[k], 0.0, true, true, &accumFields[k]));
+                res.fieldExcessDb =
+                    std::max(res.fieldExcessDb, res.slices.back().fieldExcessDb);
+                prof.capture += since(tCap);
+                ++prof.captures;
+            }
+        }
 
         if (diverged) {
             res.ok = false;
@@ -1573,6 +2105,7 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
             // частичный результат, а не выбрасываем. Иначе после двух часов
             // счёта пользователь не видит вообще ничего.
             res.fieldExcessDb = -1.0e300;
+            const double failurePhysX = passPhysX(lastFailureX);
             char msg[768];
             if (lastFailure == MarchFailure::Field) {
                 // Итерации сошлись, но поле выросло до заведомо счётного
@@ -1585,7 +2118,7 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                                   "неустойчивость границы области, а не рельеф. Трасса "
                                   "остановлена, срезы до этого места сохранены. Попробуйте "
                                   "уменьшить «Шаг по X» ещё вдвое или увеличить ширину PML.",
-                                  lastFailureX, seenDb);
+                                  failurePhysX, seenDb);
                 } else {
                     const double capDb = 20.0 * std::log10(kRunawayFieldAbs);
                     std::snprintf(msg, sizeof(msg),
@@ -1594,7 +2127,7 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                                   "после попыток продолжить с меньшим шагом, срезы до этого места "
                                   "сохранены. Проверьте амплитуду и полуширину препятствия: для "
                                   "количественных оценок нужен |dh/dy| не больше 0.5.",
-                                  lastFailureX, seenDb, capDb);
+                                  failurePhysX, seenDb, capDb);
                 }
             } else if (lastFailure == MarchFailure::Sor) {
                 // Итерации SOR не сошлись даже на восьмой доле шага: решение
@@ -1605,7 +2138,7 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                               "%.3g мм (номинальный шаг %.2f м): наклон рельефа вдоль трассы "
                               "%.2f для такой сетки слишком крут. Уменьшите «Шаг по X» или "
                               "увеличьте полуширину препятствия.",
-                              lastFailureX, failedStep * 1000.0, res.effectiveDx, maxSlopeX);
+                              failurePhysX, failedStep * 1000.0, res.effectiveDx, maxSlopeX);
             } else {
                 const double excessDb =
                     (maxFieldSeen > 0.0) ? 20.0 * std::log10(maxFieldSeen) : 0.0;
@@ -1614,7 +2147,7 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                               "шаге по X = %.3f м (номинальный %.2f м). Наклон рельефа вдоль "
                               "трассы достигает %.2f. Уменьшите «Шаг по X» или увеличьте "
                               "полуширину препятствия.",
-                              excessDb, lastFailureX, failedStep, res.effectiveDx, maxSlopeX);
+                              excessDb, failurePhysX, failedStep, res.effectiveDx, maxSlopeX);
             }
             std::string text = msg;
             if (!lastPeakDesc.empty())

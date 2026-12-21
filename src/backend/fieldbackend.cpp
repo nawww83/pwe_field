@@ -623,6 +623,8 @@ bool FieldBackend::configFromParams(const QVariantMap& params, pwe::SolverConfig
     cfg.object.epsR = paramDouble(params, "objectEpsR", 4.0);
     cfg.object.sigma = paramDouble(params, "objectSigma", 0.001);
     cfg.object.opaque = paramInt(params, "objectOpaque", 0) != 0;
+    cfg.object.reflectionPasses =
+        std::clamp(paramInt(params, "objectReflectionPasses", m_objectReflectionPasses), 1, 3);
 
     // Пределы авто-уточнения сетки внутри объекта: суммарно базовая и
     // уточнённая сетки должны оставаться в бюджете по числу ячеек.
@@ -1236,14 +1238,14 @@ struct GridQuality {
 GridQuality qualityFromString(const QString& quality)
 {
     if (quality == QStringLiteral("fine"))
-        return {10.0, 0.125, true}; // λ/10, dx = λ/8
+        return {10.0, 0.25, true}; // dy = dz = λ/10, dx = λ/4
     if (quality == QStringLiteral("normal"))
-        return {6.0, 0.25, true}; // λ/6, dx = λ/4
-    // «Черновик» — грубая быстрая прикидка: шаг λ/2 по поперечным осям и
-    // крупный шаг 3λ вдоль трассы (как у демонстрационной ручной сетки).
+        return {6.0, 0.5, true}; // dy = dz = λ/6, dx = λ/2
+    // «Черновик»: λ/4 по поперечным осям убирает сеточную рябь у предела
+    // Найквиста, а крупный шаг 2λ по X сохраняет высокую скорость расчёта.
     // Под наклон рельефа он не уплотняется: иначе на типовом холме шаг по Y
     // дробится до λ/9.6, и пресет перестаёт быть черновым.
-    return {2.0, 3.0, false};
+    return {4.0, 2.0, false};
 }
 
 } // namespace
@@ -1262,14 +1264,36 @@ QVariantMap FieldBackend::suggestGrid(const QVariantMap& params) const
     const double azimuth = paramDouble(params, "azimuthDeg", 0.0);
     const double elevation = paramDouble(params, "elevationDeg", 0.0);
     const double antennaH = std::max(paramDouble(params, "antennaHeight", 10.0), 0.0);
-    const double terrainAmp = std::max(paramDouble(params, "terrainAmplitude", 0.0), 0.0);
+    const pwe::TerrainConfig terrainCfg = terrainparams::config(params);
+    // У плоского рельефа амплитуда не используется: не завышаем из-за неё
+    // верхнюю границу области (иначе 5 м запаса перескакивают через степень
+    // двойки по Z и удваивают сетку).
+    const double terrainAmp =
+        (terrainCfg.kind == pwe::TerrainKind::Flat)
+            ? 0.0
+            : std::max(paramDouble(params, "terrainAmplitude", 0.0), 0.0);
     int pml = std::clamp(paramInt(params, "pmlWidth", 16), 0, 48); // уточняется ниже
 
     const GridQuality q =
         qualityFromString(paramString(params, "quality", QStringLiteral("draft")));
-    const double dyTarget = lambda / q.gridDiv;
-    const double dzTarget = lambda / q.gridDiv;
+    double dyTarget = lambda / q.gridDiv;
+    double dzTarget = lambda / q.gridDiv;
     const double dxTarget = lambda * q.dxLambda;
+
+    // Отражения от крупного объекта: на рабочих пресетах («Обычная» λ/6 и
+    // «Точная» λ/10) поперечный шаг и так не крупнее λ/5. «Черновик» (λ/4)
+    // дополнительно не уплотняем: при области 64×32 м переход с λ/4 на λ/5
+    // переводит сетку через границу степени двойки (1024×512 → 2048×1024),
+    // то есть вчетверо увеличивает число ячеек и время расчёта. Звон от
+    // источника отражения снят консервативным переносом (см. solver.cpp), а
+    // не мелким шагом. Переменные нужны и ниже — для оценки времени.
+    const bool objectEnabled = paramInt(params, "objectEnabled", 0) != 0;
+    const int reflectionPasses =
+        std::clamp(paramInt(params, "objectReflectionPasses", m_objectReflectionPasses), 1, 3);
+    if (objectEnabled && reflectionPasses > 1 && q.gridDiv > 5.0) {
+        dyTarget = std::min(dyTarget, lambda / 5.0);
+        dzTarget = std::min(dzTarget, lambda / 5.0);
+    }
 
     constexpr double kPi = 3.14159265358979323846;
     constexpr double kDeg = kPi / 180.0;
@@ -1385,7 +1409,6 @@ QVariantMap FieldBackend::suggestGrid(const QVariantMap& params) const
     // ячейки. Иначе мелкая структура и тень считаются на слишком грубой
     // сетке. Для рельефа из файла высот оценка нулевая (файл здесь не
     // читается) — его наклон по-прежнему проверяется подсказкой advice.
-    const pwe::TerrainConfig terrainCfg = terrainparams::config(params);
     const pwe::TerrainSlopes slopes =
         q.refineSlope ? pwe::estimateTerrainSlopes(terrainCfg, 0.0, xMax, 0.5 * grid.spanY)
                       : pwe::TerrainSlopes{};
@@ -1507,13 +1530,19 @@ QVariantMap FieldBackend::suggestGrid(const QVariantMap& params) const
     // всегда, поэтому в оценку времени входит постоянным множителем.
     const bool spectralSlope = paramInt(params, "spectralSlope", 1) != 0;
     const double slopeFactor = spectralSlope ? 1.08 : 1.0;
+    // Отражения от крупного объекта: каждый дополнительный проход — это
+    // ещё один полный марш по X. Непрозрачный/диэлектрический объект без
+    // отражений и выключенный объект множитель не меняют.
+    const double reflectionFactor =
+        (objectEnabled && reflectionPasses > 1) ? static_cast<double>(reflectionPasses) : 1.0;
 
-    const double estSec = secPerCellIter * cells * steps * estIterations * wideFactor * slopeFactor;
+    const double estSec =
+        secPerCellIter * cells * steps * estIterations * wideFactor * slopeFactor * reflectionFactor;
 
     const QString timeText = formatEstimate(estSec);
 
     // Шаг в долях λ: для мелких шагов привычнее «λ/N», для крупных (например,
-    // dx = 3λ у «Черновика») — прямое «Nλ», а не «λ/0.3».
+    // dx = 2λ у «Черновика») — прямое «Nλ», а не «λ/0.5».
     auto lambdaRatio = [&lambda](double step) {
         if (step > lambda * 1.000001)
             return QStringLiteral("%1λ").arg(step / lambda, 0, 'f', 1);
@@ -1559,6 +1588,8 @@ QVariantMap FieldBackend::suggestGrid(const QVariantMap& params) const
     if (slopeRefined)
         note += QStringLiteral(" · шаг уплотнён под наклон рельефа (|h_x| ≤ %1, |h_y| ≤ %2)")
                     .arg(numfmt::number(slopes.maxSlopeX, 2), numfmt::number(slopes.maxSlopeY, 2));
+    if (reflectionFactor > 1.0)
+        note += QStringLiteral(" · отражения от объекта: ×%1 проходов").arg(reflectionPasses);
 
     // После округления сетки и ограничения Ny/Nz физическая область может
     // оказаться уже перетяжки источника. Это главная причина «широкого»
@@ -1593,6 +1624,7 @@ QVariantMap FieldBackend::suggestGrid(const QVariantMap& params) const
     out[QStringLiteral("targetHeightZ")] = spanZ;
     out[QStringLiteral("steps")] = steps;
     out[QStringLiteral("estSec")] = estSec;
+    out[QStringLiteral("reflectionTimeMultiplier")] = reflectionFactor;
     out[QStringLiteral("maxNy")] = m_maxNy;
     out[QStringLiteral("maxNz")] = m_maxNz;
     out[QStringLiteral("memoryNote")] = m_memoryNote;
@@ -1764,6 +1796,16 @@ QVariantMap FieldBackend::advise(const QVariantMap& params) const
             objectLines << QStringLiteral("Объект заходит в поглощающий PML-слой: часть его "
                                           "геометрии поглощается. Увеличьте область или "
                                           "сдвиньте объект.");
+        }
+        if (a.objectReflectionPasses > 1) {
+            objectInfoLines << QStringLiteral(
+                "Учёт отражений от объекта: %1 прохода(ов) (%2). Оценка времени расчёта "
+                "увеличена примерно ×%3.")
+                                   .arg(a.objectReflectionPasses)
+                                   .arg(a.objectReflectionPasses == 2
+                                            ? QStringLiteral("прямой + обратный")
+                                            : QStringLiteral("прямой + обратный + прямой"))
+                                   .arg(a.objectReflectionPasses);
         }
     }
 
@@ -2023,6 +2065,15 @@ void FieldBackend::setDynamicRangeDb(int db)
     emit dynamicRangeChanged();
     if (!m_slices.empty() || (m_previewSlice && !m_sliceData.isEmpty()))
         rebuildSlice();
+}
+
+void FieldBackend::setObjectReflectionPasses(int passes)
+{
+    passes = std::clamp(passes, 1, 3);
+    if (m_objectReflectionPasses == passes)
+        return;
+    m_objectReflectionPasses = passes;
+    emit objectReflectionPassesChanged();
 }
 
 void FieldBackend::setDisplayRange(double lo, double hi)
