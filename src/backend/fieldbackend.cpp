@@ -1530,11 +1530,15 @@ QVariantMap FieldBackend::suggestGrid(const QVariantMap& params) const
     // всегда, поэтому в оценку времени входит постоянным множителем.
     const bool spectralSlope = paramInt(params, "spectralSlope", 1) != 0;
     const double slopeFactor = spectralSlope ? 1.08 : 1.0;
-    // Отражения от крупного объекта: каждый дополнительный проход — это
-    // ещё один полный марш по X. Непрозрачный/диэлектрический объект без
-    // отражений и выключенный объект множитель не меняют.
+    // Отражения от крупного объекта: дополнительные проходы идут без
+    // уточнённой сетки и только на участке от первого источника до границы
+    // трассы, поэтому берём половинную стоимость прохода. Непрозрачный/
+    // диэлектрический объект без отражений и выключенный объект множитель
+    // не меняют.
     const double reflectionFactor =
-        (objectEnabled && reflectionPasses > 1) ? static_cast<double>(reflectionPasses) : 1.0;
+        (objectEnabled && reflectionPasses > 1)
+            ? (1.0 + 0.5 * static_cast<double>(reflectionPasses - 1))
+            : 1.0;
 
     const double estSec =
         secPerCellIter * cells * steps * estIterations * wideFactor * slopeFactor * reflectionFactor;

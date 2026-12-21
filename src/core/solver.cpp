@@ -877,6 +877,10 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
         // enterS/exitS — границы (в локальной координате прохода) участка,
         // где марш идёт на fineBlock.
         const bool adaptive = refinePlan.active;
+        // Уточнение сетки внутри объекта нужно только на первом проходе:
+        // в отражённых проходах (2, 3) объект для поля прозрачен, а
+        // источники SourceLayer уже перенесены на базовую сетку.
+        bool passAdaptive = adaptive;
         bool fineActive = false;
         GridBlock* active = &baseBlock;
         int objectRefineSteps = 0;
@@ -1424,7 +1428,7 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
 
                 // Переключение сетки на границах x объекта: внутри объекта
                 // марш идёт на уточнённом блоке, вне — на базовом.
-                if (adaptive) {
+                if (passAdaptive) {
                     if (!fineActive && x >= enterS - epsX && x < exitS - epsX)
                         switchToFine();
                     else if (fineActive && x >= exitS - epsX)
@@ -1450,7 +1454,7 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                 // Шаги выравниваются по границам объекта, чтобы переход
                 // сетки приходился точно на узел марша, а в многопроходном
                 // расчёте — чтобы вход в объект не перескакивался одним шагом.
-                if (adaptive || (multiPass && object.enabled)) {
+                if (passAdaptive || (multiPass && object.enabled)) {
                     if (x < enterS - epsX)
                         step = std::min(step, enterS - x);
                     else if (x < exitS - epsX)
@@ -1903,6 +1907,7 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
         int totalSorFailures = 0;
         for (passIndex = 1; passIndex <= requestedPasses; ++passIndex) {
             passBackward = (passIndex == 2);
+            passAdaptive = adaptive && (passIndex == 1);
             passSStart = passBackward ? 0.0 : cfg.x0;
             passSEnd = passBackward ? (cfg.xMax - cfg.x0) : cfg.xMax;
             const double sObjMin = passBackward ? (cfg.xMax - object.maxX) : object.minX;
@@ -1923,6 +1928,7 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                               [](const SourceLayer& a, const SourceLayer& b) {
                                   return a.injectS < b.injectS;
                               });
+                    passSStart = std::max(passSStart, sourcesPass1To2.front().injectS);
                     passInjLayers = &sourcesPass1To2;
                     if (passIndex < requestedPasses)
                         passNextSources = &sourcesPass2To3;
@@ -1933,6 +1939,7 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                               [](const SourceLayer& a, const SourceLayer& b) {
                                   return a.injectS < b.injectS;
                               });
+                    passSStart = std::max(passSStart, sourcesPass2To3.front().injectS);
                     passInjLayers = &sourcesPass2To3;
                 }
             }
@@ -1949,6 +1956,27 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
             totalIterations = 0.0;
             nextTarget = 0;
             passTargetDone.assign(targets.size(), false);
+            if (multiPass && passIndex == 2) {
+                // Обратный проход начинается с первого источника и идёт в
+                // сторону уменьшения физической x: срезы правее начала
+                // (за объектом по дальности) он не пересечёт — вклад нулевой.
+                const double startPhys = passPhysX(passSStart);
+                for (size_t k = 0; k < targets.size(); ++k) {
+                    if (startPhys < targets[k] - epsX) {
+                        passTargetDone[k] = true;
+                        ++targetContrib[k];
+                    }
+                }
+            } else if (multiPass && passIndex == 3) {
+                // Прямой проход 3 начинается с первого источника повторного
+                // отражения: срезы левее начала в его марш не попадают.
+                for (size_t k = 0; k < targets.size(); ++k) {
+                    if (targets[k] < passSStart - epsX) {
+                        passTargetDone[k] = true;
+                        ++targetContrib[k];
+                    }
+                }
+            }
             if (multiPass)
                 prevObjectFrac.assign(
                     static_cast<size_t>(baseBlock.ny) * static_cast<size_t>(baseBlock.nz), 0.0f);
@@ -1973,7 +2001,7 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
 
             // Начальное переключение сетки, если объект начинается у начала
             // прохода.
-            if (adaptive && !fineActive && x <= passSStart + epsX && enterS <= x + epsX &&
+            if (passAdaptive && !fineActive && x <= passSStart + epsX && enterS <= x + epsX &&
                 x < exitS - epsX) {
                 switchToFine();
             }

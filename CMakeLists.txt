@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.25)
 
-project(pwe_field VERSION 1.2.0 LANGUAGES CXX)
+project(pwe_field VERSION 1.2.1 LANGUAGES CXX)
 
 # ---------------------------------------------------------------------------
 # Номер сборки
@@ -9,32 +9,44 @@ project(pwe_field VERSION 1.2.0 LANGUAGES CXX)
 # единицу при каждой конфигурации (то есть при обычной пересборке, если
 # менялся CMakeLists.txt, и при явном `cmake -S ... -B ...`). Номер виден в
 # заголовке окна и в свойствах приложения: по нему легко отличить два
-# запущенных exe из одного каталога сборки.
+# запущенных exe из одного каталога сборки. В файле хранятся версия проекта
+# и номер сборки ("1.2.1 1"): при изменении версии нумерация начинается
+# заново с 1.
 #
 # В исходное дерево счётчик не пишется: конфигурация не должна менять файлы
 # проекта, а у каждого каталога сборки свой номер. При первом конфигурировании
 # нового каталога начальное значение берётся из старого build_number.txt в
-# исходном дереве (если он остался от прежних версий), чтобы нумерация не
-# начиналась заново с единицы. Чтобы задать номер вручную (например, в CI),
-# передайте -DPWE_BUILD_NUMBER=NNN; тогда файл не трогается.
+# исходном дереве (если он остался от прежних версий), но только для той же
+# версии; старый формат с одним числом без версии при смене версии сбрасывается.
+# Чтобы задать номер вручную (например, в CI), передайте
+# -DPWE_BUILD_NUMBER=NNN; тогда файл не трогается.
 # ---------------------------------------------------------------------------
 set(PWE_BUILD_NUMBER "" CACHE STRING "Номер сборки (пусто — автоинкремент)")
 if(NOT PWE_BUILD_NUMBER)
     set(_pwe_build_file "${CMAKE_BINARY_DIR}/build_number.txt")
+    set(_pwe_build_prev "")
     if(EXISTS "${_pwe_build_file}")
         file(READ "${_pwe_build_file}" _pwe_build_prev)
         string(STRIP "${_pwe_build_prev}" _pwe_build_prev)
     elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/build_number.txt")
         file(READ "${CMAKE_CURRENT_SOURCE_DIR}/build_number.txt" _pwe_build_prev)
         string(STRIP "${_pwe_build_prev}" _pwe_build_prev)
-    else()
-        set(_pwe_build_prev 0)
     endif()
-    if(NOT _pwe_build_prev MATCHES "^[0-9]+$")
-        set(_pwe_build_prev 0)
+    set(_pwe_build_ver "")
+    set(_pwe_build_num 0)
+    if(_pwe_build_prev MATCHES "^([0-9]+\\.[0-9]+\\.[0-9]+)[ \t\r\n]+([0-9]+)$")
+        set(_pwe_build_ver "${CMAKE_MATCH_1}")
+        set(_pwe_build_num "${CMAKE_MATCH_2}")
+    elseif(_pwe_build_prev MATCHES "^[0-9]+$")
+        # Старый формат (только число): версия неизвестна, считаем её прежней.
+        set(_pwe_build_ver "")
+        set(_pwe_build_num "${_pwe_build_prev}")
     endif()
-    math(EXPR PWE_BUILD_NUMBER "${_pwe_build_prev} + 1")
-    file(WRITE "${_pwe_build_file}" "${PWE_BUILD_NUMBER}\n")
+    if(NOT _pwe_build_ver STREQUAL PROJECT_VERSION)
+        set(_pwe_build_num 0)
+    endif()
+    math(EXPR PWE_BUILD_NUMBER "${_pwe_build_num} + 1")
+    file(WRITE "${_pwe_build_file}" "${PROJECT_VERSION} ${PWE_BUILD_NUMBER}\n")
 endif()
 
 configure_file(
