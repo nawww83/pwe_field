@@ -148,15 +148,22 @@ inline pwe::TerrainConfig config(const QVariantMap& p)
     return c;
 }
 
+inline pwe::ObjectShape objectShapeFromKey(const QString& key)
+{
+    if (key == QLatin1String("sphere"))
+        return pwe::ObjectShape::Sphere;
+    if (key == QLatin1String("tunnel"))
+        return pwe::ObjectShape::Tunnel;
+    return pwe::ObjectShape::Box;
+}
+
 // Крупный объект в области расчёта — те же ключи и значения по умолчанию,
 // что разбирает backend, чтобы 3D-вид показывал ровно то, что считается.
 inline pwe::ObjectConfig objectConfig(const QVariantMap& p, int defaultPasses = 1)
 {
     pwe::ObjectConfig c;
     c.enabled = flag(p, "objectEnabled", false);
-    c.shape = (text(p, "objectShape", QStringLiteral("box")) == QStringLiteral("sphere"))
-                  ? pwe::ObjectShape::Sphere
-                  : pwe::ObjectShape::Box;
+    c.shape = objectShapeFromKey(text(p, "objectShape", QStringLiteral("box")));
     c.centerX = number(p, "objectCenterX", 90.0);
     c.centerY = number(p, "objectCenterY", 0.0);
     c.baseZ = number(p, "objectBaseZ", 0.0);
@@ -166,6 +173,11 @@ inline pwe::ObjectConfig objectConfig(const QVariantMap& p, int defaultPasses = 
     c.sizeZ = number(p, "objectSizeZ", 15.0);
     c.yawDeg = number(p, "objectYawDeg", 0.0);
     c.radius = number(p, "objectRadius", 8.0);
+    c.tunnelLength = number(p, "objectTunnelLength", 30.0);
+    c.tunnelHeight = number(p, "objectTunnelHeight", 8.0);
+    c.archWidth = number(p, "objectArchWidth", 6.0);
+    c.archHeight = number(p, "objectArchHeight", 3.0);
+    c.wallThickness = number(p, "objectWallThickness", 0.5);
     c.epsR = number(p, "objectEpsR", 4.0);
     c.sigma = number(p, "objectSigma", 0.001);
     c.opaque = flag(p, "objectOpaque", false);
@@ -200,9 +212,7 @@ inline pwe::ObjectConfig objectConfigFromItem(const QVariantMap& item, int defau
         return flag(item, longKey, def);
     };
     c.enabled = boolVal("enabled", "objectEnabled", false);
-    c.shape = (str("shape", "objectShape", QStringLiteral("box")) == QStringLiteral("sphere"))
-                  ? pwe::ObjectShape::Sphere
-                  : pwe::ObjectShape::Box;
+    c.shape = objectShapeFromKey(str("shape", "objectShape", QStringLiteral("box")));
     c.centerX = num("centerX", "objectCenterX", 90.0);
     c.centerY = num("centerY", "objectCenterY", 0.0);
     c.baseZ = num("baseZ", "objectBaseZ", 0.0);
@@ -212,6 +222,11 @@ inline pwe::ObjectConfig objectConfigFromItem(const QVariantMap& item, int defau
     c.sizeZ = num("sizeZ", "objectSizeZ", 15.0);
     c.yawDeg = num("yawDeg", "objectYawDeg", 0.0);
     c.radius = num("radius", "objectRadius", 8.0);
+    c.tunnelLength = num("tunnelLength", "objectTunnelLength", 30.0);
+    c.tunnelHeight = num("tunnelHeight", "objectTunnelHeight", 8.0);
+    c.archWidth = num("archWidth", "objectArchWidth", 6.0);
+    c.archHeight = num("archHeight", "objectArchHeight", 3.0);
+    c.wallThickness = num("wallThickness", "objectWallThickness", 0.5);
     c.epsR = num("epsR", "objectEpsR", 4.0);
     c.sigma = num("sigma", "objectSigma", 0.001);
     c.opaque = boolVal("opaque", "objectOpaque", false);

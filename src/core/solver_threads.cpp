@@ -179,6 +179,18 @@ void validate(const SolverConfig& cfg)
         if (o.shape == ObjectShape::Sphere) {
             if (!(std::isfinite(o.radius) && o.radius > 0.0))
                 throw std::invalid_argument("Радиус сферы должен быть положительным");
+        } else if (o.shape == ObjectShape::Tunnel) {
+            if (!(std::isfinite(o.tunnelLength) && o.tunnelLength > 0.0) ||
+                !(std::isfinite(o.tunnelHeight) && o.tunnelHeight > 0.0) ||
+                !(std::isfinite(o.archWidth) && o.archWidth > 0.0) ||
+                !(std::isfinite(o.archHeight) && o.archHeight > 0.0) ||
+                !(std::isfinite(o.wallThickness) && o.wallThickness > 0.0))
+                throw std::invalid_argument("Размеры тоннеля должны быть положительными");
+            if (o.archHeight > o.tunnelHeight + 1.0e-12)
+                throw std::invalid_argument(
+                    "Высота арки тоннеля не может быть больше высоты тоннеля");
+            if (!std::isfinite(o.yawDeg))
+                throw std::invalid_argument("Угол поворота объекта должен быть конечным");
         } else {
             if (!(std::isfinite(o.sizeX) && o.sizeX > 0.0) ||
                 !(std::isfinite(o.sizeY) && o.sizeY > 0.0) ||

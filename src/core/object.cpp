@@ -34,6 +34,122 @@ bool pointInsideSphere(const ObjectGeometry& g, double x, double y, double z)
     return dx * dx + dy * dy + dz * dz <= g.radius * g.radius;
 }
 
+void tunnelLocal(const ObjectGeometry& g, double x, double y, double& u, double& v)
+{
+    const double du = x - g.centerX;
+    const double dv = y - g.centerY;
+    u = g.cosYaw * du + g.sinYaw * dv;
+    v = -g.sinYaw * du + g.cosYaw * dv;
+}
+
+// Контуры поперечного сечения тоннеля в собственных координатах (v, w),
+// где w = z − zBase. Внутренний просвет и наружный контур — прямые стенки
+// до пят арки и полуэллипс выше. Возвращает полуширину контура на высоте w
+// или отрицательное число, если высота вне контура.
+double tunnelHalfWidthAt(const ObjectGeometry& g, double w, bool outer)
+{
+    const double t = g.wallThickness;
+    const double a = 0.5 * g.archWidth + (outer ? t : 0.0);
+    const double hA = std::max(g.archHeight + (outer ? t : 0.0), 1.0e-9);
+    const double total = g.tunnelHeight - g.archHeight + hA;
+    if (w < -1.0e-12 || w > total + 1.0e-12)
+        return -1.0;
+    const double spring = g.tunnelHeight - g.archHeight;
+    if (w <= spring + 1.0e-12)
+        return a;
+    const double q = (w - spring) / hA;
+    if (q >= 1.0)
+        return q <= 1.0 + 1.0e-12 ? 0.0 : -1.0;
+    return a * std::sqrt(std::max(0.0, 1.0 - q * q));
+}
+
+bool tunnelInsideOutline(const ObjectGeometry& g, double v, double w, bool outer)
+{
+    const double half = tunnelHalfWidthAt(g, w, outer);
+    return half >= 0.0 && std::abs(v) <= half + 1.0e-12;
+}
+
+bool pointInsideTunnel(const ObjectGeometry& g, double x, double y, double z)
+{
+    double u = 0.0;
+    double v = 0.0;
+    tunnelLocal(g, x, y, u, v);
+    if (std::abs(u) > g.halfX + 1.0e-12)
+        return false;
+    const double w = z - g.zBase;
+    if (w < -1.0e-12)
+        return false;
+    return tunnelInsideOutline(g, v, w, true) && !tunnelInsideOutline(g, v, w, false);
+}
+
+Vec3 tunnelNormal(const ObjectGeometry& g, double x, double y, double z)
+{
+    double u = 0.0;
+    double v = 0.0;
+    tunnelLocal(g, x, y, u, v);
+    const double w = z - g.zBase;
+    const double t = g.wallThickness;
+    const double aI = 0.5 * g.archWidth;
+    const double aO = aI + t;
+    const double hA = std::max(g.archHeight, 1.0e-9);
+    const double hO = hA + t;
+    const double spring = g.tunnelHeight - g.archHeight;
+
+    double best = 1.0e30;
+    double nu = 0.0;
+    double nv = 0.0;
+    double nw = 1.0;
+    auto consider = [&](double dist, double cu, double cv, double cw) {
+        if (dist < best) {
+            best = dist;
+            nu = cu;
+            nv = cv;
+            nw = cw;
+        }
+    };
+
+    // Торцы тоннеля.
+    if (g.halfX > 0.0 && std::abs(u) <= g.halfX + 1.0e-12)
+        consider(std::max(0.0, g.halfX - std::abs(u)), u >= 0.0 ? 1.0 : -1.0, 0.0, 0.0);
+    // Нижняя грань стен (пол у тоннеля открыт).
+    if (w >= 0.0)
+        consider(w, 0.0, 0.0, -1.0);
+
+    // Вертикальные стенки существуют до пяты арки. Точка внутри материала
+    // может лежать между внутренней и наружной стенкой (aI <= |v| <= aO),
+    // поэтому расстояние до обеих плоскостей берётся по модулю.
+    const double signV = v >= 0.0 ? 1.0 : -1.0;
+    if (w <= spring + 1.0e-12) {
+        consider(std::abs(aO - std::abs(v)), 0.0, signV, 0.0);
+        consider(std::abs(std::abs(v) - aI), 0.0, -signV, 0.0);
+    }
+
+    // Арочный свод: наружный и внутренний эллипсы с полуосями (aO, hO) и
+    // (aI, hA). Для точек ниже пяты вертикальная координата относительно
+    // пяты прижимается к нулю: там эллипс продолжается в стенку с той же
+    // горизонтальной нормалью. Нормаль наружного свода — +grad q (наружу от
+    // оси), внутреннего — −grad q (из материала в просвет).
+    const double dzArch = std::max(0.0, w - spring);
+    auto considerArch = [&](double A, double B, bool outer) {
+        const double q = std::sqrt((v / A) * (v / A) + (dzArch / B) * (dzArch / B));
+        const double denom = std::max(q, 1.0e-12);
+        double gv = (v / (A * A)) / denom;
+        double gw = (dzArch / (B * B)) / denom;
+        const double gn = std::sqrt(gv * gv + gw * gw);
+        if (!(gn > 1.0e-15))
+            return;
+        gv /= gn;
+        gw /= gn;
+        const double dist = std::abs(q - 1.0) / gn;
+        const double sign = outer ? 1.0 : -1.0;
+        consider(dist, 0.0, sign * gv, sign * gw);
+    };
+    considerArch(aO, hO, true);
+    considerArch(aI, hA, false);
+
+    // Неиспользованные локальные компоненты (1, 0) и (0, 1) — оси u и v.
+    return Vec3{g.cosYaw * nu - g.sinYaw * nv, g.sinYaw * nu + g.cosYaw * nv, nw};
+}
 } // namespace
 
 ObjectGeometry prepareObject(const ObjectConfig& obj, const TerrainConfig& terrain,
@@ -59,6 +175,35 @@ ObjectGeometry prepareObject(const ObjectConfig& obj, const TerrainConfig& terra
     g.n2minus1 = Complex(obj.epsR - 1.0, obj.sigma / (omega * kEps0));
 
     const double hCenter = sampleTerrain(terrain, obj.centerX, obj.centerY).h;
+
+    if (obj.shape == ObjectShape::Tunnel) {
+        g.tunnelLength = std::max(obj.tunnelLength, 0.0);
+        g.tunnelHeight = std::max(obj.tunnelHeight, 0.0);
+        g.archWidth = std::max(obj.archWidth, 0.0);
+        g.archHeight = std::min(std::max(obj.archHeight, 0.0), g.tunnelHeight);
+        g.wallThickness = std::max(obj.wallThickness, 0.0);
+        g.halfX = 0.5 * g.tunnelLength;
+        const double outerHalfY = 0.5 * g.archWidth + g.wallThickness;
+        const double outerHeight = g.tunnelHeight + g.wallThickness;
+        g.halfY = outerHalfY;
+        g.halfZ = 0.5 * outerHeight;
+        const double yaw = obj.yawDeg * kPi / 180.0;
+        g.yawDeg = obj.yawDeg;
+        g.cosYaw = std::cos(yaw);
+        g.sinYaw = std::sin(yaw);
+        g.zBase = hCenter + obj.baseZ;
+        g.zTop = g.zBase + outerHeight;
+        g.minZ = g.zBase;
+        g.maxZ = g.zTop;
+        const double ex = std::abs(g.cosYaw) * g.halfX + std::abs(g.sinYaw) * outerHalfY;
+        const double ey = std::abs(g.sinYaw) * g.halfX + std::abs(g.cosYaw) * outerHalfY;
+        g.minX = g.centerX - ex;
+        g.maxX = g.centerX + ex;
+        g.minY = g.centerY - ey;
+        g.maxY = g.centerY + ey;
+        g.terrainFoundation = false;
+        return g;
+    }
 
     if (obj.shape == ObjectShape::Sphere) {
         g.radius = std::max(obj.radius, 0.0);
@@ -123,17 +268,20 @@ bool objectContains(const ObjectGeometry& g, double x, double y, double z)
         return objectContains(g, x, y, z, g.zBase - g.terrainGapM);
     if (x < g.minX || x > g.maxX || y < g.minY || y > g.maxY || z < g.minZ || z > g.maxZ)
         return false;
-    return g.shape == ObjectShape::Sphere ? pointInsideSphere(g, x, y, z)
-                                          : pointInsideBox(g, x, y, z);
+    if (g.shape == ObjectShape::Sphere)
+        return pointInsideSphere(g, x, y, z);
+    if (g.shape == ObjectShape::Tunnel)
+        return pointInsideTunnel(g, x, y, z);
+    return pointInsideBox(g, x, y, z);
 }
 
 bool objectContains(const ObjectGeometry& g, double x, double y, double z, double terrainH)
 {
     if (!g.enabled)
         return false;
-    if (!g.terrainFoundation)
+    if (!g.terrainFoundation || g.shape != ObjectShape::Box)
         return objectContains(g, x, y, z);
-    if (g.shape != ObjectShape::Box || !pointInBoxFootprint(g, x, y))
+    if (!pointInBoxFootprint(g, x, y))
         return false;
     const double bottom = terrainH + g.terrainGapM;
     return z >= bottom - 1.0e-12 && z <= g.zTop + 1.0e-12;
@@ -170,7 +318,9 @@ ObjectRefinement planSingleObjectRefinement(const SolverConfig& cfg, const Objec
     // была ступенькой в одну ячейку.
     const double extY = g.maxY - g.minY;
     const double extZ = g.maxZ - g.minZ;
-    const double minExt = std::min(extY, extZ);
+    double minExt = std::min(extY, extZ);
+    if (g.shape == ObjectShape::Tunnel)
+        minExt = std::min(minExt, g.wallThickness);
     if (minExt > 1.0e-9)
         req = std::max(req, hmax * 8.0 / minExt);
 
@@ -322,6 +472,8 @@ Vec3 objectNormal(const ObjectGeometry& g, double x, double y, double z, double 
             return Vec3{0.0, 0.0, 1.0};
         return Vec3{dx / r, dy / r, dz / r};
     }
+    if (g.shape == ObjectShape::Tunnel)
+        return tunnelNormal(g, x, y, z);
 
     const double du = x - g.centerX;
     const double dv = y - g.centerY;

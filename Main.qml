@@ -206,6 +206,12 @@ ApplicationWindow {
         property real objectSizeZ: 15.0
         property real objectYawDeg: 0.0
         property real objectRadius: 8.0
+        // Тоннель: внутренний арочный просвет, длина и толщина оболочки.
+        property real objectTunnelLength: 30.0
+        property real objectTunnelHeight: 8.0
+        property real objectArchWidth: 6.0
+        property real objectArchHeight: 3.0
+        property real objectWallThickness: 0.5
         property real objectEpsR: 4.0
         property real objectSigma: 0.001
         property bool objectOpaque: false
@@ -282,7 +288,9 @@ ApplicationWindow {
     property string objectFieldsKey: [
         p.objectEnabled, p.objectShape, p.objectCenterX, p.objectCenterY, p.objectBaseZ,
         p.objectFoundation, p.objectSizeX, p.objectSizeY, p.objectSizeZ, p.objectYawDeg,
-        p.objectRadius, p.objectEpsR, p.objectSigma, p.objectOpaque, p.objectReflectionPasses
+        p.objectRadius, p.objectTunnelLength, p.objectTunnelHeight, p.objectArchWidth,
+        p.objectArchHeight, p.objectWallThickness, p.objectEpsR, p.objectSigma, p.objectOpaque,
+        p.objectReflectionPasses
     ].join("|")
     onObjectFieldsKeyChanged: if (!window.loadingObject) window.storeActiveObject()
     // Всё, от чего зависит подсказка. Изменение строки перезапускает
@@ -303,8 +311,9 @@ ApplicationWindow {
         p.objectEnabled, p.objectShape, p.objectCenterX, p.objectCenterY, p.objectBaseZ,
         p.objectFoundation,
         p.objectSizeX, p.objectSizeY, p.objectSizeZ, p.objectYawDeg, p.objectRadius,
-        p.objectEpsR, p.objectSigma, p.objectOpaque, p.objectReflectionPasses,
-        p.objectsRevision
+        p.objectTunnelLength, p.objectTunnelHeight, p.objectArchWidth, p.objectArchHeight,
+        p.objectWallThickness, p.objectEpsR, p.objectSigma, p.objectOpaque,
+        p.objectReflectionPasses, p.objectsRevision
     ].join("|")
     // На первичной инициализации таймер может быть ещё не создан.
     onAdviceKeyChanged: if (adviceTimer) adviceTimer.restart()
@@ -658,6 +667,11 @@ ApplicationWindow {
             "objectSizeZ": p.objectSizeZ,
             "objectYawDeg": p.objectYawDeg,
             "objectRadius": p.objectRadius,
+            "objectTunnelLength": p.objectTunnelLength,
+            "objectTunnelHeight": p.objectTunnelHeight,
+            "objectArchWidth": p.objectArchWidth,
+            "objectArchHeight": p.objectArchHeight,
+            "objectWallThickness": p.objectWallThickness,
             "objectEpsR": p.objectEpsR,
             "objectSigma": p.objectSigma,
             "objectOpaque": p.objectOpaque ? 1 : 0,
@@ -781,6 +795,11 @@ ApplicationWindow {
             "objectSizeZ": p.objectSizeZ,
             "objectYawDeg": p.objectYawDeg,
             "objectRadius": p.objectRadius,
+            "objectTunnelLength": p.objectTunnelLength,
+            "objectTunnelHeight": p.objectTunnelHeight,
+            "objectArchWidth": p.objectArchWidth,
+            "objectArchHeight": p.objectArchHeight,
+            "objectWallThickness": p.objectWallThickness,
             "objectEpsR": p.objectEpsR,
             "objectSigma": p.objectSigma,
             "objectOpaque": p.objectOpaque,
@@ -936,6 +955,11 @@ ApplicationWindow {
                 "objectSizeZ": p.objectSizeZ,
                 "objectYawDeg": p.objectYawDeg,
                 "objectRadius": p.objectRadius,
+                "objectTunnelLength": p.objectTunnelLength,
+                "objectTunnelHeight": p.objectTunnelHeight,
+                "objectArchWidth": p.objectArchWidth,
+                "objectArchHeight": p.objectArchHeight,
+                "objectWallThickness": p.objectWallThickness,
                 "objectEpsR": p.objectEpsR,
                 "objectSigma": p.objectSigma,
                 "objectOpaque": p.objectOpaque,
@@ -1198,6 +1222,11 @@ ApplicationWindow {
         p.objectSizeZ = firstObject.sizeZ
         p.objectYawDeg = firstObject.yawDeg
         p.objectRadius = firstObject.radius
+        p.objectTunnelLength = firstObject.tunnelLength
+        p.objectTunnelHeight = firstObject.tunnelHeight
+        p.objectArchWidth = firstObject.archWidth
+        p.objectArchHeight = firstObject.archHeight
+        p.objectWallThickness = firstObject.wallThickness
         p.objectEpsR = firstObject.epsR
         p.objectSigma = firstObject.sigma
         p.objectOpaque = firstObject.opaque
@@ -1293,6 +1322,11 @@ ApplicationWindow {
             "sizeZ": p.objectSizeZ,
             "yawDeg": p.objectYawDeg,
             "radius": p.objectRadius,
+            "tunnelLength": p.objectTunnelLength,
+            "tunnelHeight": p.objectTunnelHeight,
+            "archWidth": p.objectArchWidth,
+            "archHeight": p.objectArchHeight,
+            "wallThickness": p.objectWallThickness,
             "epsR": p.objectEpsR,
             "sigma": p.objectSigma,
             "opaque": p.objectOpaque,
@@ -1306,7 +1340,8 @@ ApplicationWindow {
         window.loadingObject = true
         try {
             p.objectEnabled = o.enabled === true
-            p.objectShape = o.shape === "sphere" ? "sphere" : "box"
+            p.objectShape = (o.shape === "sphere" || o.shape === "tunnel")
+                            ? o.shape : "box"
             p.objectCenterX = Number(o.centerX)
             p.objectCenterY = Number(o.centerY)
             p.objectBaseZ = Number(o.baseZ)
@@ -1316,6 +1351,11 @@ ApplicationWindow {
             p.objectSizeZ = Number(o.sizeZ)
             p.objectYawDeg = Number(o.yawDeg)
             p.objectRadius = Number(o.radius)
+            p.objectTunnelLength = Number(o.tunnelLength)
+            p.objectTunnelHeight = Number(o.tunnelHeight)
+            p.objectArchWidth = Number(o.archWidth)
+            p.objectArchHeight = Number(o.archHeight)
+            p.objectWallThickness = Number(o.wallThickness)
             p.objectEpsR = Number(o.epsR)
             p.objectSigma = Number(o.sigma)
             p.objectOpaque = o.opaque === true
@@ -1375,6 +1415,11 @@ ApplicationWindow {
             "sizeZ": 15.0,
             "yawDeg": 0.0,
             "radius": 8.0,
+            "tunnelLength": 30.0,
+            "tunnelHeight": 8.0,
+            "archWidth": 6.0,
+            "archHeight": 3.0,
+            "wallThickness": 0.5,
             "epsR": 4.0,
             "sigma": 0.001,
             "opaque": false,
@@ -1418,7 +1463,8 @@ ApplicationWindow {
         }
         return {
             "enabled": pick("enabled", "objectEnabled") === true,
-            "shape": sessionChoice(pick("shape", "objectShape"), ["box", "sphere"], "box"),
+            "shape": sessionChoice(pick("shape", "objectShape"), ["box", "sphere", "tunnel"],
+                                   "box"),
             "centerX": sessionNumber(pick("centerX", "objectCenterX"), 90.0, -100000, 100000),
             "centerY": sessionNumber(pick("centerY", "objectCenterY"), 0.0, -1000, 1000),
             "baseZ": sessionNumber(pick("baseZ", "objectBaseZ"), 0.0, 0, 5000),
@@ -1428,6 +1474,15 @@ ApplicationWindow {
             "sizeZ": sessionNumber(pick("sizeZ", "objectSizeZ"), 15.0, 0.1, 5000),
             "yawDeg": sessionNumber(pick("yawDeg", "objectYawDeg"), 0.0, -180, 180),
             "radius": sessionNumber(pick("radius", "objectRadius"), 8.0, 0.1, 2500),
+            "tunnelLength": sessionNumber(pick("tunnelLength", "objectTunnelLength"),
+                                          30.0, 0.1, 5000),
+            "tunnelHeight": sessionNumber(pick("tunnelHeight", "objectTunnelHeight"),
+                                          8.0, 0.1, 5000),
+            "archWidth": sessionNumber(pick("archWidth", "objectArchWidth"), 6.0, 0.1, 5000),
+            "archHeight": sessionNumber(pick("archHeight", "objectArchHeight"), 3.0,
+                                        0.05, 5000),
+            "wallThickness": sessionNumber(pick("wallThickness", "objectWallThickness"),
+                                           0.5, 0.01, 1000),
             "epsR": sessionNumber(pick("epsR", "objectEpsR"), 4.0, 1.01, 100),
             "sigma": sessionNumber(pick("sigma", "objectSigma"), 0.001, 0, 10),
             "opaque": pick("opaque", "objectOpaque") === true,
@@ -1462,7 +1517,8 @@ ApplicationWindow {
         objectSelector.currentIndex = Math.max(
             0, Math.min(window.activeObjectIndex, Math.max(0, p.objects.length - 1)))
         objectEnabledBox.checked = p.objectEnabled
-        objectShapeCombo.currentIndex = p.objectShape === "sphere" ? 1 : 0
+        objectShapeCombo.currentIndex = p.objectShape === "sphere" ? 1
+                                         : (p.objectShape === "tunnel" ? 2 : 0)
         objectCenterXParam.value = p.objectCenterX
         objectCenterYParam.value = p.objectCenterY
         objectBaseZParam.value = p.objectBaseZ
@@ -1472,6 +1528,11 @@ ApplicationWindow {
         objectSizeZParam.value = p.objectSizeZ
         objectYawParam.value = p.objectYawDeg
         objectRadiusParam.value = p.objectRadius
+        objectTunnelLengthParam.value = p.objectTunnelLength
+        objectTunnelHeightParam.value = p.objectTunnelHeight
+        objectArchWidthParam.value = p.objectArchWidth
+        objectArchHeightParam.value = p.objectArchHeight
+        objectWallThicknessParam.value = p.objectWallThickness
         objectEpsRParam.value = p.objectEpsR
         objectSigmaParam.value = p.objectSigma
         objectOpaqueBox.checked = p.objectOpaque
@@ -1521,6 +1582,11 @@ ApplicationWindow {
         function onObjectSizeZChanged() { objectSizeZParam.value = p.objectSizeZ }
         function onObjectYawDegChanged() { objectYawParam.value = p.objectYawDeg }
         function onObjectRadiusChanged() { objectRadiusParam.value = p.objectRadius }
+        function onObjectTunnelLengthChanged() { objectTunnelLengthParam.value = p.objectTunnelLength }
+        function onObjectTunnelHeightChanged() { objectTunnelHeightParam.value = p.objectTunnelHeight }
+        function onObjectArchWidthChanged() { objectArchWidthParam.value = p.objectArchWidth }
+        function onObjectArchHeightChanged() { objectArchHeightParam.value = p.objectArchHeight }
+        function onObjectWallThicknessChanged() { objectWallThicknessParam.value = p.objectWallThickness }
         function onObjectEpsRChanged() { objectEpsRParam.value = p.objectEpsR }
         function onObjectSigmaChanged() { objectSigmaParam.value = p.objectSigma }
         function onObjectReflectionPassesChanged() {
@@ -2845,7 +2911,7 @@ ApplicationWindow {
 
                                 ToolTip.visible: objectEnabledHover.hovered
                                 ToolTip.delay: 400
-                                ToolTip.text: "Учитывать крупный объект (здание, сфера и т. п.) в области расчёта.\n\nОбъект — объёмное включение с заданными εr и σ: в параболическом уравнении ему отвечает член k₀²(n² − 1)·u, где n² = εr + i·σ/(ω·ε₀). Непрозрачный объект задаётся жёстким нулём поля внутри (идеальная тень).\n\nОбъект должен быть заметно больше длины волны; внутри диэлектрика сетка должна разрешать длину волны λ/n."
+                                ToolTip.text: "Учитывать крупный объект (здание, сфера, тоннель и т. п.) в области расчёта.\n\nОбъект — объёмное включение с заданными εr и σ: в параболическом уравнении ему отвечает член k₀²(n² − 1)·u, где n² = εr + i·σ/(ω·ε₀). Непрозрачный объект задаётся жёстким нулём поля внутри (идеальная тень).\n\nОбъект должен быть заметно больше длины волны; внутри диэлектрика сетка должна разрешать длину волны λ/n."
 
                                 CheckBox {
                                     id: objectEnabledBox
@@ -2859,10 +2925,12 @@ ApplicationWindow {
                                 id: objectShapeCombo
                                 enabled: p.objectEnabled
                                 title: "Форма"
-                                hint: "Форма объекта: параллелепипед (здание) с размерами вдоль собственных осей или сфера заданного радиуса.\nБез фундамента объект привязан к рельефу в точке своего центра: при подъёме рельефа он поднимается вместе с ним. Для параллелепипеда можно включить «Фундамент по рельефу»."
-                                model: ["Параллелепипед (здание)", "Сфера"]
-                                currentIndex: p.objectShape === "sphere" ? 1 : 0
-                                onActivated: (index) => p.objectShape = index === 1 ? "sphere" : "box"
+                                hint: "Форма объекта: параллелепипед (здание) с размерами вдоль собственных осей, сфера заданного радиуса или арочный тоннель — полая оболочка с прямыми стенками и эллиптическим сводом.\nБез фундамента объект привязан к рельефу в точке своего центра: при подъёме рельефа он поднимается вместе с ним. Для параллелепипеда можно включить «Фундамент по рельефу»."
+                                model: ["Параллелепипед (здание)", "Сфера", "Тоннель"]
+                                currentIndex: p.objectShape === "sphere" ? 1
+                                              : (p.objectShape === "tunnel" ? 2 : 0)
+                                onActivated: (index) => p.objectShape =
+                                    index === 1 ? "sphere" : (index === 2 ? "tunnel" : "box")
                             }
 
                             CParam {
@@ -2935,7 +3003,7 @@ ApplicationWindow {
                             RowLayout {
                                 Layout.fillWidth: true
                                 spacing: 8
-                                visible: p.objectEnabled && p.objectShape !== "sphere"
+                                visible: p.objectEnabled && p.objectShape === "box"
 
                                 HoverHandler {
                                     id: objectFoundationHover
@@ -2956,7 +3024,7 @@ ApplicationWindow {
 
                             DParam {
                                 id: objectSizeXParam
-                                visible: p.objectEnabled && p.objectShape !== "sphere"
+                                visible: p.objectEnabled && p.objectShape === "box"
                                 title: "Размер X, м"
                                 hint: "Полный размер параллелепипеда вдоль собственной оси X, м (до поворота на угол Yaw)."
                                 from: 0.1
@@ -2968,7 +3036,7 @@ ApplicationWindow {
 
                             DParam {
                                 id: objectSizeYParam
-                                visible: p.objectEnabled && p.objectShape !== "sphere"
+                                visible: p.objectEnabled && p.objectShape === "box"
                                 title: "Размер Y, м"
                                 hint: "Полный размер параллелепипеда вдоль собственной оси Y, м (до поворота на угол Yaw)."
                                 from: 0.1
@@ -2980,7 +3048,7 @@ ApplicationWindow {
 
                             DParam {
                                 id: objectSizeZParam
-                                visible: p.objectEnabled && p.objectShape !== "sphere"
+                                visible: p.objectEnabled && p.objectShape === "box"
                                 title: "Высота Z, м"
                                 hint: "Полный вертикальный размер параллелепипеда (высота здания), м."
                                 from: 0.1
@@ -2992,9 +3060,9 @@ ApplicationWindow {
 
                             DParam {
                                 id: objectYawParam
-                                visible: p.objectEnabled && p.objectShape !== "sphere"
+                                visible: p.objectEnabled && (p.objectShape === "box" || p.objectShape === "tunnel")
                                 title: "Поворот, °"
-                                hint: "Поворот параллелепипеда вокруг вертикальной оси, °.\n0 — оси совпадают с осями X и Y трассы."
+                                hint: "Поворот объекта вокруг вертикальной оси, °.\n0 — оси совпадают с осями X и Y трассы; у тоннеля длина направлена вдоль собственной оси X."
                                 from: -180
                                 to: 180
                                 stepSize: 1
@@ -3012,6 +3080,66 @@ ApplicationWindow {
                                 stepSize: 0.5
                                 decimals: 2
                                 onValueModified: p.objectRadius = value
+                            }
+
+                            DParam {
+                                id: objectTunnelLengthParam
+                                visible: p.objectEnabled && p.objectShape === "tunnel"
+                                title: "Длина тоннеля, м"
+                                hint: "Длина тоннеля вдоль его продольной оси (собственной X), м."
+                                from: 0.1
+                                to: 5000
+                                stepSize: 1
+                                decimals: 2
+                                onValueModified: p.objectTunnelLength = value
+                            }
+
+                            DParam {
+                                id: objectArchWidthParam
+                                visible: p.objectEnabled && p.objectShape === "tunnel"
+                                title: "Ширина арки, м"
+                                hint: "Ширина внутреннего арочного просвета тоннеля (между внутренними гранями стен), м."
+                                from: 0.1
+                                to: 5000
+                                stepSize: 0.5
+                                decimals: 2
+                                onValueModified: p.objectArchWidth = value
+                            }
+
+                            DParam {
+                                id: objectArchHeightParam
+                                visible: p.objectEnabled && p.objectShape === "tunnel"
+                                title: "Высота арки, м"
+                                hint: "Высота эллиптической арочной части от пят (верха прямых стенок) до свода, м.\nНе больше полной высоты тоннеля."
+                                from: 0.05
+                                to: 5000
+                                stepSize: 0.5
+                                decimals: 2
+                                onValueModified: p.objectArchHeight = value
+                            }
+
+                            DParam {
+                                id: objectTunnelHeightParam
+                                visible: p.objectEnabled && p.objectShape === "tunnel"
+                                title: "Высота тоннеля, м"
+                                hint: "Полная высота внутреннего просвета тоннеля от низа до свода арки, м."
+                                from: 0.1
+                                to: 5000
+                                stepSize: 0.5
+                                decimals: 2
+                                onValueModified: p.objectTunnelHeight = value
+                            }
+
+                            DParam {
+                                id: objectWallThicknessParam
+                                visible: p.objectEnabled && p.objectShape === "tunnel"
+                                title: "Толщина стен, м"
+                                hint: "Толщина оболочки тоннеля (стен и арочного свода), м."
+                                from: 0.01
+                                to: 1000
+                                stepSize: 0.1
+                                decimals: 2
+                                onValueModified: p.objectWallThickness = value
                             }
 
                             RowLayout {

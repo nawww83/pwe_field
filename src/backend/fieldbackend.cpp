@@ -107,6 +107,19 @@ QString formatEstimate(double seconds)
     return QStringLiteral("~%1 ч %2 мин").arg(totalMin / 60).arg(totalMin % 60);
 }
 
+QString objectShapeTitle(pwe::ObjectShape shape)
+{
+    switch (shape) {
+    case pwe::ObjectShape::Sphere:
+        return QStringLiteral("сфера");
+    case pwe::ObjectShape::Tunnel:
+        return QStringLiteral("тоннель");
+    case pwe::ObjectShape::Box:
+        break;
+    }
+    return QStringLiteral("параллелепипед");
+}
+
 struct MemoryInfo {
     double totalBytes = 0.0;
     double availBytes = 0.0;
@@ -765,13 +778,13 @@ void FieldBackend::start(const QVariantMap& params)
         const std::vector<pwe::ObjectConfig> logObjects = pwe::enabledObjectConfigs(cfg);
         if (logObjects.size() == 1) {
             const pwe::ObjectConfig& oc = logObjects.front();
-            os << ", объект=" << (oc.shape == pwe::ObjectShape::Sphere ? "сфера" : "параллелепипед")
+            os << ", объект=" << objectShapeTitle(oc.shape).toStdString()
                << (oc.opaque ? " (непрозрачный)" : "") << " в (" << oc.centerX << ", " << oc.centerY
                << ")";
         } else if (!logObjects.empty()) {
             os << ", объектов=" << logObjects.size() << ":";
             for (const pwe::ObjectConfig& oc : logObjects) {
-                os << " " << (oc.shape == pwe::ObjectShape::Sphere ? "сфера" : "параллелепипед")
+                os << " " << objectShapeTitle(oc.shape).toStdString()
                    << (oc.opaque ? " (непрозрачный)" : "") << " в (" << oc.centerX << ", "
                    << oc.centerY << ");";
             }

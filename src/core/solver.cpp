@@ -205,14 +205,22 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                 os << ", объектов=" << objects.size();
                 for (size_t oi = 0; oi < objects.size(); ++oi) {
                     const ObjectGeometry& object = objects[oi];
-                    os << (oi == 0 ? ": " : "; ")
-                       << (object.shape == ObjectShape::Sphere ? "сфера" : "параллелепипед")
+                    const char* shapeName =
+                        object.shape == ObjectShape::Sphere
+                            ? "сфера"
+                            : (object.shape == ObjectShape::Tunnel ? "тоннель" : "параллелепипед");
+                    os << (oi == 0 ? ": " : "; ") << shapeName
                        << (object.opaque ? " (непрозрачный)" : "") << ", центр=(" << object.centerX
                        << ", " << object.centerY << "), zBase=" << object.zBase;
                     if (object.terrainFoundation)
                         os << " (фундамент по рельефу)";
                     if (object.shape == ObjectShape::Sphere)
                         os << ", R=" << object.radius;
+                    else if (object.shape == ObjectShape::Tunnel)
+                        os << ", L=" << object.tunnelLength << ", ширина арки=" << object.archWidth
+                           << ", высота=" << object.tunnelHeight
+                           << ", высота арки=" << object.archHeight
+                           << ", толщина стен=" << object.wallThickness;
                     else
                         os << ", размеры=" << (2.0 * object.halfX) << "×" << (2.0 * object.halfY)
                            << "×" << (2.0 * object.halfZ);
@@ -341,6 +349,8 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
         auto objectPairAllowsPass3 = [&]() {
             for (size_t a = 0; a < objects.size(); ++a) {
                 const ObjectGeometry& ga = objects[a];
+                if (ga.shape == ObjectShape::Tunnel)
+                    return true;
                 if (ga.shape == ObjectShape::Box && std::abs(ga.sinYaw) > 1.0e-6)
                     return true;
                 for (size_t b = 0; b < objects.size(); ++b) {
@@ -559,7 +569,8 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                 if (xx < a - epsX || xx >= b - epsX)
                     continue;
                 if (o.shape == ObjectShape::Sphere ||
-                    (o.shape == ObjectShape::Box && std::abs(o.sinYaw) > 1.0e-6))
+                    ((o.shape == ObjectShape::Box || o.shape == ObjectShape::Tunnel) &&
+                     std::abs(o.sinYaw) > 1.0e-6))
                     return true;
             }
             return false;

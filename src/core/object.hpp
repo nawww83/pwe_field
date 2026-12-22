@@ -30,8 +30,9 @@ struct Vec3 {
 // Непрозрачный объект (opaque) задаётся жёстким нулём поля внутри (u = 0):
 // это модель идеальной тени/идеально проводящего препятствия.
 enum class ObjectShape {
-    Box,   // параллелепипед (здание): размеры sizeX × sizeY × sizeZ
-    Sphere // сфера радиуса radius
+    Box,    // параллелепипед (здание): размеры sizeX × sizeY × sizeZ
+    Sphere, // сфера радиуса radius
+    Tunnel // арочный тоннель: оболочка постоянного сечения вдоль оси X
 };
 
 struct ObjectConfig {
@@ -61,6 +62,17 @@ struct ObjectConfig {
 
     // Сфера: радиус, м.
     double radius = 8.0;
+
+    // Тоннель (арочная оболочка без пола): ось вдоль собственной оси X,
+    // поворот вокруг вертикали задаётся yawDeg. Внутренний просвет имеет
+    // ширину archWidth и полную высоту tunnelHeight; верхняя часть —
+    // эллиптическая арка высотой archHeight (от пят до свода), ниже идут
+    // прямые стенки. wallThickness — толщина стен и арочного свода наружу.
+    double tunnelLength = 30.0;
+    double tunnelHeight = 8.0;
+    double archWidth = 6.0;
+    double archHeight = 3.0;
+    double wallThickness = 0.5;
 
     // Электрофизические свойства материала.
     double epsR = 4.0;
@@ -100,6 +112,13 @@ struct ObjectGeometry {
     double halfY = 0.0;
     double halfZ = 0.0;
     double radius = 0.0;
+
+    // Тоннель: длина вдоль оси u, внутренний просвет и толщина оболочки, м.
+    double tunnelLength = 0.0;
+    double tunnelHeight = 0.0;
+    double archWidth = 0.0;
+    double archHeight = 0.0;
+    double wallThickness = 0.0;
     double cosYaw = 1.0;
     double sinYaw = 0.0;
     double yawDeg = 0.0;
@@ -127,9 +146,11 @@ ObjectGeometry prepareObject(const ObjectConfig& obj, const TerrainConfig& terra
                              double frequencyHz);
 
 // Принадлежит ли физическая точка (x, y, z) объекту (двоичный тест). Для
-// объекта с фундаментом по рельефу нужна высота рельефа в (x, y); вариант с
-// terrainH использует её, а вариант без неё считает рельеф плоским на высоте
-// центра (z = h_center).
+// тоннеля это точки материала оболочки: внутри наружного контура и вне
+// внутреннего арочного просвета (в просвете поле считается воздухом).
+// Для объекта с фундаментом по рельефу нужна высота рельефа в (x, y);
+// вариант с terrainH использует её, а вариант без неё считает рельеф плоским
+// на высоте центра (z = h_center).
 bool objectContains(const ObjectGeometry& g, double x, double y, double z);
 bool objectContains(const ObjectGeometry& g, double x, double y, double z, double terrainH);
 

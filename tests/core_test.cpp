@@ -1933,6 +1933,65 @@ void runObject()
                   !objectContains(gs, 50.0, 10.0, 1.99) && !objectContains(gs, 54.01, 10.0, 6.0),
               "Объект: геометрия сферы (низ на baseZ над рельефом)");
 
+        // Тоннель: полая арочная оболочка постоянного сечения вдоль X.
+        // a = 3, t = 0.5, H = 6, h_арки = 2.5 → пятa на 3.5, свод 6/6.5.
+        ObjectConfig tc;
+        tc.enabled = true;
+        tc.shape = ObjectShape::Tunnel;
+        tc.centerX = 50.0;
+        tc.centerY = 0.0;
+        tc.baseZ = 1.0;
+        tc.tunnelLength = 20.0;
+        tc.archWidth = 6.0;
+        tc.archHeight = 2.5;
+        tc.tunnelHeight = 6.0;
+        tc.wallThickness = 0.5;
+        tc.yawDeg = 0.0;
+        const ObjectGeometry gt = prepareObject(tc, flat, freq);
+        check(gt.enabled && std::abs(gt.minX - 40.0) < 1.0e-9 &&
+                  std::abs(gt.maxX - 60.0) < 1.0e-9 && std::abs(gt.minY + 3.5) < 1.0e-9 &&
+                  std::abs(gt.minZ - 1.0) < 1.0e-9 && std::abs(gt.maxZ - 7.5) < 1.0e-9,
+              "Объект: габариты тоннеля");
+        check(objectContains(gt, 50.0, 3.25, 2.0) && !objectContains(gt, 50.0, 0.0, 3.0) &&
+                  objectContains(gt, 50.0, 0.0, 7.2) && !objectContains(gt, 50.0, 0.0, 6.0) &&
+                  !objectContains(gt, 60.1, 3.25, 2.0),
+              "Объект: тоннель содержит оболочку и полый просвет");
+        const Vec3 nOuterSide = objectNormal(gt, 50.0, 3.5, 2.0, 0.0);
+        const Vec3 nInnerSide = objectNormal(gt, 50.0, 3.0, 2.0, 0.0);
+        const Vec3 nOuterCrown = objectNormal(gt, 50.0, 0.0, 7.5, 0.0);
+        const Vec3 nInnerCrown = objectNormal(gt, 50.0, 0.0, 7.0, 0.0);
+        // Точки внутри материала у самой грани: нормаль должна выбираться по
+        // ближайшей поверхности, а не по противоположной стороне стенки.
+        const Vec3 nNearOuter = objectNormal(gt, 50.0, 3.45, 2.0, 0.0);
+        const Vec3 nNearInner = objectNormal(gt, 50.0, 3.05, 2.0, 0.0);
+        const Vec3 nNearOuterCrown = objectNormal(gt, 50.0, 0.0, 7.45, 0.0);
+        const Vec3 nArchOuter = objectNormal(gt, 50.0, 3.4, 4.6, 0.0);
+        check(nOuterSide.y > 0.99 && nInnerSide.y < -0.99 && nOuterCrown.z > 0.99 &&
+                  nInnerCrown.z < -0.99 && nNearOuter.y > 0.99 && nNearInner.y < -0.99 &&
+                  nNearOuterCrown.z > 0.99 && nArchOuter.y > 0.9 && nArchOuter.z > 0.0,
+              "Объект: нормали наружной и внутренней сторон тоннеля",
+              "nSide=" + std::to_string(nOuterSide.y) + "/" + std::to_string(nInnerSide.y) +
+                  ", nCrown=" + std::to_string(nOuterCrown.z) + "/" +
+                  std::to_string(nInnerCrown.z) + ", nNear=" + std::to_string(nNearOuter.y) + "/" +
+                  std::to_string(nNearInner.y) + "/" + std::to_string(nNearOuterCrown.z) +
+                  ", nArch=" + std::to_string(nArchOuter.y) + "/" + std::to_string(nArchOuter.z));
+
+        ObjectConfig tcRot = tc;
+        tcRot.yawDeg = 90.0;
+        const ObjectGeometry gtr = prepareObject(tcRot, flat, freq);
+        check(std::abs(gtr.minX - 46.5) < 1.0e-9 && std::abs(gtr.maxX - 53.5) < 1.0e-9 &&
+                  std::abs(gtr.minY + 10.0) < 1.0e-9 && std::abs(gtr.maxY - 10.0) < 1.0e-9 &&
+                  objectContains(gtr, 53.25, 2.0, 2.0) && !objectContains(gtr, 50.0, 2.0, 3.0) &&
+                  !objectContains(gtr, 50.0, 10.1, 2.0),
+              "Объект: поворот тоннеля на 90° направляет длину вдоль Y");
+
+        SolverConfig refineCfg = baseConfig();
+        refineCfg.grid.dy = 0.1;
+        refineCfg.grid.dz = 0.1;
+        const ObjectRefinement tref = planObjectRefinement(refineCfg, gt);
+        check(tref.scale >= 2, "Объект: тонкая стенка тоннеля требует уточнения сетки",
+              "scale=" + std::to_string(tref.scale));
+
         // Привязка к рельефу в точке центра.
         TerrainConfig bump;
         bump.kind = TerrainKind::GaussianBump;
@@ -2324,6 +2383,18 @@ void runObject()
         badList.objects = {cfg.object};
         badList.objects[0].sizeY = -2.0;
         check(!badResult(badList).ok, "Объект: неверный размер в списке отклоняется");
+
+        SolverConfig badTunnelArch = cfg;
+        badTunnelArch.object.shape = ObjectShape::Tunnel;
+        badTunnelArch.object.archHeight = 9.0;
+        badTunnelArch.object.tunnelHeight = 8.0;
+        check(!badResult(badTunnelArch).ok,
+              "Объект: высота арки больше высоты тоннеля отклоняется");
+
+        SolverConfig badTunnelWall = cfg;
+        badTunnelWall.object.shape = ObjectShape::Tunnel;
+        badTunnelWall.object.wallThickness = 0.0;
+        check(!badResult(badTunnelWall).ok, "Объект: нулевая толщина стен тоннеля отклоняется");
 
         // Нормали и коэффициент отражения: непрозрачная передняя грань
         // даёт R = −1 при падении на неё и 0 для уходящей волны; диэлектрик
@@ -2810,6 +2881,38 @@ void runObject()
               "Объекты: подсказка агрегирует число объектов и проходы отражения",
               "объектов=" + std::to_string(adv.objectCount) +
                   ", проходов=" + std::to_string(adv.objectReflectionPasses));
+
+        // Расчёт с тоннелем как непрозрачной арочной оболочкой: поле проходит
+        // в просвет и отличается от расчёта без объекта.
+        ObjectConfig tunnel;
+        tunnel.enabled = true;
+        tunnel.shape = ObjectShape::Tunnel;
+        tunnel.centerX = 12.0;
+        tunnel.centerY = 0.0;
+        tunnel.baseZ = 0.0;
+        tunnel.tunnelLength = 16.0;
+        tunnel.archWidth = 6.0;
+        tunnel.archHeight = 2.5;
+        tunnel.tunnelHeight = 6.0;
+        tunnel.wallThickness = 0.5;
+        tunnel.opaque = true;
+        cfg.maxCells = 200000;
+        cfg.objects = {tunnel};
+        const SolverResult tunRes = PweSolver().run(cfg);
+        cfg.objects.clear();
+        cfg.object.enabled = false;
+        const SolverResult emptyRes = PweSolver().run(cfg);
+        double tunDiff = 0.0;
+        if (tunRes.ok && emptyRes.ok && tunRes.slices.size() == 1 && emptyRes.slices.size() == 1 &&
+            tunRes.slices[0].values.size() == emptyRes.slices[0].values.size()) {
+            for (size_t i = 0; i < tunRes.slices[0].values.size(); ++i)
+                tunDiff = std::max(
+                    tunDiff, std::abs(tunRes.slices[0].values[i] - emptyRes.slices[0].values[i]));
+        }
+        check(tunRes.ok && emptyRes.ok && tunRes.objectRefineFactor >= 2 && tunDiff > 1.0e-6,
+              "Объекты: расчёт с тоннелем учитывает оболочку и уточняет сетку",
+              "разница=" + std::to_string(tunDiff) +
+                  ", factor=" + std::to_string(tunRes.objectRefineFactor) + " / " + tunRes.error);
     }
 }
 

@@ -826,6 +826,28 @@ int main(int argc, char* argv[])
             ++failures;
         }
 
+        // Тоннель из списка разбирается из коротких ключей, а тонкая стенка
+        // даёт подсказку об автоуточнении сетки.
+        QVariantMap tunnelItem = objItem1;
+        tunnelItem[QStringLiteral("shape")] = QStringLiteral("tunnel");
+        tunnelItem[QStringLiteral("tunnelLength")] = 20.0;
+        tunnelItem[QStringLiteral("tunnelHeight")] = 6.0;
+        tunnelItem[QStringLiteral("archWidth")] = 6.0;
+        tunnelItem[QStringLiteral("archHeight")] = 2.5;
+        tunnelItem[QStringLiteral("wallThickness")] = 0.5;
+        QVariantMap tunnelParams = draft;
+        tunnelParams[QStringLiteral("objects")] = QVariantList{tunnelItem};
+        const QVariantMap tunnelAdvice = backend.advise(tunnelParams);
+        const QString tunnelInfo = tunnelAdvice.value(QStringLiteral("objectInfo")).toString();
+        const bool tunnelOk = tunnelAdvice.value(QStringLiteral("ok")).toBool() &&
+                              tunnelInfo.contains(QStringLiteral("уточняется"));
+        if (!tunnelOk) {
+            std::cout << "grid:    FAIL тоннель в подсказке: ok="
+                      << tunnelAdvice.value(QStringLiteral("ok")).toBool()
+                      << ", info=" << tunnelInfo.toStdString() << '\n';
+            ++failures;
+        }
+
         // Крутая пирамида: авто-сетка должна уплотнить шаг под наклон.
         // Без этого шаг задаётся только лучом и высотой, и крутая грань
         // считается на слишком грубой сетке.

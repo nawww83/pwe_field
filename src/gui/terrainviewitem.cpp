@@ -483,6 +483,87 @@ void TerrainViewItem::paint(QPainter* painter)
                                   spherePoint(lat1, lon1), spherePoint(lat1, lon0));
                 }
             }
+        } else if (object.shape == pwe::ObjectShape::Tunnel && object.tunnelLength > 0.0) {
+            const double halfL = 0.5 * object.tunnelLength;
+            const double aI = 0.5 * object.archWidth;
+            const double aO = aI + object.wallThickness;
+            const double hA = object.archHeight;
+            const double hO = hA + object.wallThickness;
+            const double spring = object.tunnelHeight - hA;
+            auto tunnelPoint = [&](double u, double v, double w) {
+                return std::array<double, 3>{object.centerX + object.cosYaw * u - object.sinYaw * v,
+                                             object.centerY + object.sinYaw * u + object.cosYaw * v,
+                                             object.zBase + w};
+            };
+
+            constexpr int kLen = 8;
+            constexpr int kArch = 24;
+            constexpr int kWall = 4;
+
+            // Наружная и внутренняя поверхности арочного свода.
+            for (int outer = 0; outer < 2; ++outer) {
+                const double A = outer ? aO : aI;
+                const double B = outer ? hO : hA;
+                for (int il = 0; il < kLen; ++il) {
+                    const double u0 = -halfL + 2.0 * halfL * static_cast<double>(il) / kLen;
+                    const double u1 = -halfL + 2.0 * halfL * static_cast<double>(il + 1) / kLen;
+                    for (int it = 0; it < kArch; ++it) {
+                        const double th0 = pwe::kPi * static_cast<double>(it) / kArch;
+                        const double th1 = pwe::kPi * static_cast<double>(it + 1) / kArch;
+                        const double v0 = A * std::cos(th0);
+                        const double v1 = A * std::cos(th1);
+                        const double w0 = spring + B * std::sin(th0);
+                        const double w1 = spring + B * std::sin(th1);
+                        addObjectQuad(tunnelPoint(u0, v0, w0), tunnelPoint(u1, v0, w0),
+                                      tunnelPoint(u1, v1, w1), tunnelPoint(u0, v1, w1));
+                    }
+                }
+            }
+
+            // Вертикальные стенки: наружные и внутренние, с двух сторон.
+            for (int outer = 0; outer < 2; ++outer) {
+                const double av = outer ? aO : aI;
+                for (int side = -1; side <= 1; side += 2) {
+                    const double v = side * av;
+                    for (int il = 0; il < kLen; ++il) {
+                        const double u0 = -halfL + 2.0 * halfL * static_cast<double>(il) / kLen;
+                        const double u1 = -halfL + 2.0 * halfL * static_cast<double>(il + 1) / kLen;
+                        for (int iw = 0; iw < kWall; ++iw) {
+                            const double w0 = spring * static_cast<double>(iw) / kWall;
+                            const double w1 = spring * static_cast<double>(iw + 1) / kWall;
+                            addObjectQuad(tunnelPoint(u0, v, w0), tunnelPoint(u1, v, w0),
+                                          tunnelPoint(u1, v, w1), tunnelPoint(u0, v, w1));
+                        }
+                    }
+                }
+            }
+
+            // Торцевые кольца оболочки на входе и выходе тоннеля.
+            for (int end = -1; end <= 1; end += 2) {
+                const double u = end * halfL;
+                for (int it = 0; it < kArch; ++it) {
+                    const double th0 = pwe::kPi * static_cast<double>(it) / kArch;
+                    const double th1 = pwe::kPi * static_cast<double>(it + 1) / kArch;
+                    const double vI0 = aI * std::cos(th0);
+                    const double vI1 = aI * std::cos(th1);
+                    const double wI0 = spring + hA * std::sin(th0);
+                    const double wI1 = spring + hA * std::sin(th1);
+                    const double vO0 = aO * std::cos(th0);
+                    const double vO1 = aO * std::cos(th1);
+                    const double wO0 = spring + hO * std::sin(th0);
+                    const double wO1 = spring + hO * std::sin(th1);
+                    addObjectQuad(tunnelPoint(u, vI0, wI0), tunnelPoint(u, vO0, wO0),
+                                  tunnelPoint(u, vO1, wO1), tunnelPoint(u, vI1, wI1));
+                }
+                for (int side = -1; side <= 1; side += 2) {
+                    for (int iw = 0; iw < kWall; ++iw) {
+                        const double w0 = spring * static_cast<double>(iw) / kWall;
+                        const double w1 = spring * static_cast<double>(iw + 1) / kWall;
+                        addObjectQuad(tunnelPoint(u, side * aI, w0), tunnelPoint(u, side * aO, w0),
+                                      tunnelPoint(u, side * aO, w1), tunnelPoint(u, side * aI, w1));
+                    }
+                }
+            }
         }
     }
 
@@ -623,6 +704,18 @@ void TerrainViewItem::paint(QPainter* painter)
                                      QString::number(object.centerX, 'g', 5),
                                      QString::number(object.centerY, 'g', 5),
                                      QString::number(object.zBase, 'g', 5), material);
+        } else if (object.shape == pwe::ObjectShape::Tunnel) {
+            info =
+                prefix + QStringLiteral("тоннель L = %1 м, арка %2×%3 м, высота %4 м, стены %5 м, "
+                                        "центр (x = %6, y = %7), поворот %8°, %9")
+                             .arg(QString::number(object.tunnelLength, 'g', 4),
+                                  QString::number(object.archWidth, 'g', 4),
+                                  QString::number(object.archHeight, 'g', 4),
+                                  QString::number(object.tunnelHeight, 'g', 4),
+                                  QString::number(object.wallThickness, 'g', 4),
+                                  QString::number(object.centerX, 'g', 5),
+                                  QString::number(object.centerY, 'g', 5),
+                                  QString::number(object.yawDeg, 'g', 4), material);
         } else {
             info = prefix +
                    QStringLiteral("параллелепипед %1×%2×%3 м, центр (x = %4, y = %5), поворот %6°, "
