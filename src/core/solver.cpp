@@ -2,7 +2,9 @@
 
 #include "fft2.hpp"
 #include "logging.hpp"
+#include "solver_grid.hpp"
 #include "solver_internal.hpp"
+#include "solver_slice.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -20,6 +22,12 @@
 
 namespace pwe {
 namespace {
+
+using detail::describeFieldPeak;
+using detail::GridBlock;
+using detail::resampleGridField;
+using detail::SliceBuilder;
+using detail::zeroFieldEdges;
 
 const char* terrainKindKey(TerrainKind kind)
 {
@@ -77,561 +85,6 @@ Complex groundImpedance(const SolverConfig& cfg)
 } // namespace detail
 
 using namespace detail;
-
-namespace {
-
-// ---------------------------------------------------------------------------
-// Сеточный блок марша: всё, что зависит от поперечной сетки (ny, nz, dy, dz,
-// PML, производные рельефа, буферы SOR и спектральных поправок). Марш обычно
-// идёт на базовом блоке; внутри крупного объекта он переключается на
-// уточнённый блок (та же физическая область, шаги dy/S, dz/S, размеры
-// ny·S, nz·S, толщина PML в узлах тоже ×S) и возвращается на базовый после
-// выхода из объекта. См. planObjectRefinement и MarchGrid.
-// ---------------------------------------------------------------------------
-struct GridBlock {
-    SolverConfig cfg; // копия конфига с подменёнными grid и pmlWidth
-    int ny = 0;
-    int nz = 0;
-    double dy = 0.0;
-    double dz = 0.0;
-    int pmlWidth = 0;
-
-    PmlStretch pml;
-    std::vector<double> hx, hy, hyy, hNode, hSmooth, hxSmooth;
-    SorScratch scratch;
-
-    std::vector<double> wideMask;
-    std::vector<Complex> wideOrig;
-    std::vector<Complex> wideBuf;
-    std::unique_ptr<Fft2D> wideFft;
-    int wideNz = 0;
-    int widePad = 0;
-
-    std::unique_ptr<Fft2D> shearFft;
-    std::vector<Complex> shearBuf;
-    int shearNz = 0;
-    int shearPad = 0;
-
-    std::vector<Complex> pmlFilterBuf;
-
-    double k0Block = 0.0;
-
-    // s — целочисленный фактор уточнения (1 — базовая сетка). objectHere —
-    // будет ли этот блок считать шаги внутри объекта (тогда заранее
-    // выделяются буферы объекта).
-    void setup(const SolverConfig& base, int s, bool objectHere, double k0)
-    {
-        k0Block = k0;
-        cfg = base;
-        ny = base.grid.ny * s;
-        nz = base.grid.nz * s;
-        dy = base.grid.dy / static_cast<double>(s);
-        dz = base.grid.dz / static_cast<double>(s);
-        pmlWidth = base.pmlWidth * s;
-        cfg.grid.ny = ny;
-        cfg.grid.nz = nz;
-        cfg.grid.dy = dy;
-        cfg.grid.dz = dz;
-        cfg.pmlWidth = pmlWidth;
-
-        hx.assign(static_cast<size_t>(ny), 0.0);
-        hy.assign(static_cast<size_t>(ny), 0.0);
-        hyy.assign(static_cast<size_t>(ny), 0.0);
-        hNode.assign(static_cast<size_t>(ny), 0.0);
-        hSmooth.assign(static_cast<size_t>(ny), 0.0);
-        hxSmooth.assign(static_cast<size_t>(ny), 0.0);
-
-        pml = makePmlStretch(cfg, ny, nz);
-
-        // Скрчатч-буферы SOR — один набор на возможный поток.
-        {
-            const int wLive = liveWorkerCount(cfg, ny, nz);
-            const int wMax = workerCount(kMaxLiveThreads, ny, nz);
-            const int maxWorkers = std::max(wLive, wMax);
-            const size_t cells = static_cast<size_t>(ny) * static_cast<size_t>(nz);
-            scratch.maxWorkers = maxWorkers;
-            scratch.cpZ.resize(cells);
-            scratch.invZ.resize(cells);
-            scratch.AcoefZ.resize(cells);
-            scratch.alphaBC.resize(static_cast<size_t>(ny));
-            scratch.betaBC.resize(static_cast<size_t>(ny));
-            scratch.gammaBC.resize(static_cast<size_t>(ny));
-            scratch.AcoefBC.resize(static_cast<size_t>(ny));
-            scratch.cpY.resize(cells);
-            scratch.invY.resize(cells);
-            scratch.AySub.resize(static_cast<size_t>(ny));
-            scratch.AySup.resize(static_cast<size_t>(ny));
-            scratch.dpBuf.assign(static_cast<size_t>(maxWorkers),
-                                 std::vector<Complex>(static_cast<size_t>(nz)));
-            scratch.lineBuf.assign(static_cast<size_t>(maxWorkers),
-                                   std::vector<Complex>(static_cast<size_t>(nz)));
-            scratch.dpYBuf.assign(static_cast<size_t>(maxWorkers),
-                                  std::vector<Complex>(static_cast<size_t>(ny)));
-            scratch.lineYBuf.assign(static_cast<size_t>(maxWorkers),
-                                    std::vector<Complex>(static_cast<size_t>(ny)));
-            if (objectHere) {
-                if (cfg.object.opaque)
-                    scratch.objectMask.assign(cells, 0.0f);
-                else
-                    scratch.objectV.assign(cells, Complex(0.0, 0.0));
-                scratch.objectFrac.assign(cells, 0.0f);
-            }
-        }
-
-        // Маска широкоугольной коррекции у PML.
-        wideMask.clear();
-        wideOrig.clear();
-        if (cfg.wideAngle && cfg.wideAnglePmlMask && pmlWidth > 0) {
-            wideMask.assign(static_cast<size_t>(ny) * nz, 1.0);
-            auto smooth = [](double t) {
-                t = std::clamp(t, 0.0, 1.0);
-                return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
-            };
-            const int rampSide = std::clamp((ny - 2 * pmlWidth) / 4, 1, std::max(1, 2 * pmlWidth));
-            const int rampTop = std::clamp((nz - pmlWidth) / 4, 1, std::max(1, 2 * pmlWidth));
-            auto sideWeight = [&](int i, int n) {
-                if (i < pmlWidth || i >= n - pmlWidth)
-                    return 0.0;
-                if (i < pmlWidth + rampSide)
-                    return smooth(static_cast<double>(i - pmlWidth) / rampSide);
-                if (i > n - pmlWidth - rampSide)
-                    return smooth(static_cast<double>(n - pmlWidth - i) / rampSide);
-                return 1.0;
-            };
-            auto topWeight = [&](int m) {
-                if (m >= nz - pmlWidth)
-                    return 0.0;
-                if (m > nz - pmlWidth - rampTop)
-                    return smooth(static_cast<double>(nz - pmlWidth - m) / rampTop);
-                return 1.0;
-            };
-            for (int j = 0; j < ny; ++j)
-                for (int m = 0; m < nz; ++m)
-                    wideMask[static_cast<size_t>(j) * nz + m] = sideWeight(j, ny) * topWeight(m);
-            wideOrig.resize(static_cast<size_t>(ny) * nz);
-        }
-    }
-
-    // Производные рельефа по Y на текущем шаге марша (как в исходном
-    // решателе): сглаживание h(y), затем hy и hyy конечными разностями.
-    void sampleStepTerrain(double xMid, Profile& prof)
-    {
-        const auto tTerrain = Clock::now();
-        for (int j = 0; j < ny; ++j) {
-            const TerrainSample t = sampleTerrain(cfg.terrain, xMid, (j - ny / 2) * dy);
-            if (t.h < -1.0e-9)
-                throw std::invalid_argument("Рельеф h(x,y) должен быть неотрицательным");
-            hx[static_cast<size_t>(j)] = t.hx;
-            hNode[static_cast<size_t>(j)] = t.h;
-        }
-        constexpr double w0 = 0.20416;
-        constexpr double w1 = 0.18017;
-        constexpr double w2 = 0.12383;
-        constexpr double w3 = 0.06628;
-        constexpr double w4 = 0.02763;
-        for (int j = 0; j < ny; ++j) {
-            const int jm1 = std::max(0, j - 1);
-            const int jp1 = std::min(ny - 1, j + 1);
-            const int jm2 = std::max(0, j - 2);
-            const int jp2 = std::min(ny - 1, j + 2);
-            const int jm3 = std::max(0, j - 3);
-            const int jp3 = std::min(ny - 1, j + 3);
-            const int jm4 = std::max(0, j - 4);
-            const int jp4 = std::min(ny - 1, j + 4);
-            hSmooth[static_cast<size_t>(j)] =
-                w0 * hNode[static_cast<size_t>(j)] +
-                w1 * (hNode[static_cast<size_t>(jm1)] + hNode[static_cast<size_t>(jp1)]) +
-                w2 * (hNode[static_cast<size_t>(jm2)] + hNode[static_cast<size_t>(jp2)]) +
-                w3 * (hNode[static_cast<size_t>(jm3)] + hNode[static_cast<size_t>(jp3)]) +
-                w4 * (hNode[static_cast<size_t>(jm4)] + hNode[static_cast<size_t>(jp4)]);
-            hxSmooth[static_cast<size_t>(j)] =
-                w0 * hx[static_cast<size_t>(j)] +
-                w1 * (hx[static_cast<size_t>(jm1)] + hx[static_cast<size_t>(jp1)]) +
-                w2 * (hx[static_cast<size_t>(jm2)] + hx[static_cast<size_t>(jp2)]) +
-                w3 * (hx[static_cast<size_t>(jm3)] + hx[static_cast<size_t>(jp3)]) +
-                w4 * (hx[static_cast<size_t>(jm4)] + hx[static_cast<size_t>(jp4)]);
-        }
-        for (int j = 0; j < ny; ++j)
-            hx[static_cast<size_t>(j)] = hxSmooth[static_cast<size_t>(j)];
-        for (int j = 0; j < ny; ++j) {
-            const int jm = std::max(0, j - 1);
-            const int jp = std::min(ny - 1, j + 1);
-            hy[static_cast<size_t>(j)] =
-                (hSmooth[static_cast<size_t>(jp)] - hSmooth[static_cast<size_t>(jm)]) /
-                ((jp - jm) * dy);
-            hyy[static_cast<size_t>(j)] =
-                (jp > j && j > jm)
-                    ? (hSmooth[static_cast<size_t>(jp)] - 2.0 * hSmooth[static_cast<size_t>(j)] +
-                       hSmooth[static_cast<size_t>(jm)]) /
-                          (dy * dy)
-                    : 0.0;
-        }
-        prof.terrain += since(tTerrain);
-    }
-
-    // Спектральный сдвиг по наклону рельефа вдоль трассы (точный наклон).
-    void applySlopeShear(std::vector<Complex>& field, double step, Profile& prof)
-    {
-        const auto tSlope = Clock::now();
-        bool any = false;
-        for (int j = 0; j < ny; ++j) {
-            if (hx[static_cast<size_t>(j)] != 0.0) {
-                any = true;
-                break;
-            }
-        }
-        if (!any) {
-            prof.slope += since(tSlope);
-            return;
-        }
-
-        const int workers = std::max(1, liveWorkerCount(cfg, ny, nz));
-        if (!shearFft) {
-            const int padNeeded = std::max(16, nz / 8 + 8);
-            int nzp = 16;
-            while (nzp < nz + 2 * padNeeded)
-                nzp <<= 1;
-            shearNz = nzp;
-            shearPad = (shearNz - nz) / 2;
-            shearFft = std::make_unique<Fft2D>(shearNz, workers);
-            shearBuf.assign(static_cast<size_t>(ny) * shearNz, Complex(0.0, 0.0));
-        }
-        shearFft->setThreads(workers);
-
-        const int limit = std::max(1, nz / 8);
-        int maxCells = 0;
-        for (int j = 0; j < ny; ++j)
-            maxCells = std::max(maxCells, static_cast<int>(std::ceil(
-                                              std::abs(hx[static_cast<size_t>(j)]) * step / dz)));
-        const int parts = std::max(1, (maxCells + limit - 1) / limit);
-        const double sub = step / static_cast<double>(parts);
-        const double dkzP = 2.0 * kPi / (static_cast<double>(shearNz) * dz);
-        const double sNyq = 0.5 * static_cast<double>(shearNz);
-        constexpr double kShearDamp = 40.0;
-
-        for (int part = 0; part < parts; ++part) {
-#pragma omp parallel for schedule(static) num_threads(workers) if (workers > 1)
-            for (int j = 0; j < ny; ++j) {
-                const size_t row = static_cast<size_t>(j) * nz;
-                const size_t prow = static_cast<size_t>(j) * shearNz;
-                const Complex ground = field[row];
-                for (int k = 0; k < shearPad; ++k)
-                    shearBuf[prow + static_cast<size_t>(k)] = ground;
-                for (int m = 0; m < nz; ++m)
-                    shearBuf[prow + static_cast<size_t>(shearPad + m)] =
-                        field[row + static_cast<size_t>(m)];
-                for (int k = shearPad + nz; k < shearNz; ++k)
-                    shearBuf[prow + static_cast<size_t>(k)] = Complex(0.0, 0.0);
-            }
-            shearFft->forwardAlongZ(shearBuf, ny, shearNz);
-#pragma omp parallel for schedule(static) num_threads(workers) if (workers > 1)
-            for (int j = 0; j < ny; ++j) {
-                const double hxv = hx[static_cast<size_t>(j)];
-                if (hxv == 0.0)
-                    continue;
-                const size_t prow = static_cast<size_t>(j) * shearNz;
-                for (int m = 0; m < shearNz; ++m) {
-                    const int mm = (m < shearNz / 2) ? m : m - shearNz;
-                    const double phase = mm * dkzP * hxv * sub;
-                    Complex shift(std::cos(phase), std::sin(phase));
-                    const double s = std::abs(mm) / sNyq;
-                    if (s > 0.4) {
-                        const double s2 = s * s;
-                        const double s8 = s2 * s2 * s2 * s2;
-                        shift *= std::exp(-kShearDamp * std::abs(hxv) * sub * s8);
-                    }
-                    shearBuf[prow + static_cast<size_t>(m)] *= shift;
-                }
-            }
-            shearFft->inverseAlongZ(shearBuf, ny, shearNz);
-#pragma omp parallel for schedule(static) num_threads(workers) if (workers > 1)
-            for (int j = 0; j < ny; ++j) {
-                const size_t row = static_cast<size_t>(j) * nz;
-                const size_t prow = static_cast<size_t>(j) * shearNz;
-                for (int m = 0; m < nz; ++m)
-                    field[row + static_cast<size_t>(m)] =
-                        shearBuf[prow + static_cast<size_t>(shearPad + m)];
-            }
-        }
-        prof.slope += since(tSlope);
-    }
-
-    // Широкоугольная коррекция (split-step) в поперечном спектре.
-    void applyWideAngle(std::vector<Complex>& field, double step, Profile& prof)
-    {
-        const auto tWide = Clock::now();
-        constexpr double kHighAngleK0 = 0.5;
-        const int workers = std::max(1, liveWorkerCount(cfg, ny, nz));
-        const std::ptrdiff_t cells = static_cast<std::ptrdiff_t>(field.size());
-        if (!wideMask.empty()) {
-#pragma omp parallel for schedule(static) num_threads(workers) if (workers > 1)
-            for (std::ptrdiff_t i = 0; i < cells; ++i)
-                wideOrig[static_cast<size_t>(i)] = field[static_cast<size_t>(i)];
-        }
-        if (!wideFft) {
-            const int padNeeded = std::max(16, nz / 8 + 8);
-            int nzp = 16;
-            while (nzp < nz + 2 * padNeeded)
-                nzp <<= 1;
-            wideNz = nzp;
-            widePad = (wideNz - nz) / 2;
-            wideFft = std::make_unique<Fft2D>(std::max(ny, wideNz), workers);
-            wideBuf.assign(static_cast<size_t>(ny) * wideNz, Complex(0.0, 0.0));
-        }
-        wideFft->setThreads(workers);
-
-#pragma omp parallel for schedule(static) num_threads(workers) if (workers > 1)
-        for (int j = 0; j < ny; ++j) {
-            const size_t row = static_cast<size_t>(j) * nz;
-            const size_t prow = static_cast<size_t>(j) * wideNz;
-            for (int k = 0; k < widePad; ++k)
-                wideBuf[prow + static_cast<size_t>(k)] = Complex(0.0, 0.0);
-            for (int m = 0; m < nz; ++m)
-                wideBuf[prow + static_cast<size_t>(widePad + m)] = field[row + m];
-            for (int k = widePad + nz; k < wideNz; ++k)
-                wideBuf[prow + static_cast<size_t>(k)] = Complex(0.0, 0.0);
-        }
-        wideFft->forward(wideBuf, ny, wideNz);
-        const double dky = 2.0 * kPi / (static_cast<double>(ny) * dy);
-        const double dkzWide = 2.0 * kPi / (static_cast<double>(wideNz) * dz);
-#pragma omp parallel for schedule(static) num_threads(workers) if (workers > 1)
-        for (int j = 0; j < ny; ++j) {
-            const int jj = (j < ny / 2) ? j : j - ny;
-            const double ky = jj * dky;
-            const double sy = std::sin(0.5 * ky * dy);
-            const double kd2y = 4.0 * sy * sy / (dy * dy);
-            const size_t prow = static_cast<size_t>(j) * wideNz;
-            for (int m = 0; m < wideNz; ++m) {
-                const int mm = (m < wideNz / 2) ? m : m - wideNz;
-                const double kz = mm * dkzWide;
-                const double kp2 = ky * ky + kz * kz;
-                Complex& v = wideBuf[prow + static_cast<size_t>(m)];
-                const double kappa = std::sqrt(kp2);
-                const double kCut0 = 0.74 * k0Block;
-                const double kCut1 = 0.93 * k0Block;
-                const double u = std::clamp((kappa - kCut0) / (k0Block - kCut0), 0.0, 1.0);
-                const double highAngleRate = kHighAngleK0 * k0Block * u * u * (3.0 - 2.0 * u);
-                if (kp2 >= k0Block * k0Block) {
-                    v *= std::exp(-step * (highAngleRate + std::sqrt(kp2 - k0Block * k0Block)));
-                    continue;
-                }
-                const double sz = std::sin(0.5 * kz * dz);
-                const double kd2 = kd2y + 4.0 * sz * sz / (dz * dz);
-                const double s = step * kd2 / (4.0 * k0Block);
-                double phase =
-                    step * (std::sqrt(k0Block * k0Block - kp2) - k0Block) + 2.0 * std::atan(s);
-                if (kappa > kCut0) {
-                    const double t = std::clamp((kappa - kCut0) / (kCut1 - kCut0), 0.0, 1.0);
-                    phase *= 0.5 * (1.0 + std::cos(kPi * t));
-                }
-                if (highAngleRate > 0.0)
-                    v *= std::exp(-step * highAngleRate);
-                v *= Complex(std::cos(phase), std::sin(phase));
-            }
-        }
-        wideFft->inverse(wideBuf, ny, wideNz);
-#pragma omp parallel for schedule(static) num_threads(workers) if (workers > 1)
-        for (int j = 0; j < ny; ++j) {
-            const size_t row = static_cast<size_t>(j) * nz;
-            const size_t prow = static_cast<size_t>(j) * wideNz;
-            if (wideMask.empty()) {
-                for (int m = 0; m < nz; ++m)
-                    field[row + static_cast<size_t>(m)] =
-                        wideBuf[prow + static_cast<size_t>(widePad + m)];
-            } else {
-                for (int m = 0; m < nz; ++m) {
-                    const size_t k = row + static_cast<size_t>(m);
-                    const Complex corrected = wideBuf[prow + static_cast<size_t>(widePad + m)];
-                    field[k] = wideOrig[k] + wideMask[k] * (corrected - wideOrig[k]);
-                }
-            }
-        }
-        prof.wide += since(tWide);
-    }
-};
-
-// Перенос поля между сетками одной физической области (обе — степени
-// двойки) через спектр: повышение — дополнение спектра нулями (с делением
-// найквистовской моды), понижение — отбрасывание частот выше новой
-// найквистовой. Такой перенос точен для полей, разрешённых базовой сеткой.
-struct FreqBins {
-    int dst[2] = {0, 0};
-    double w[2] = {0.0, 0.0};
-    int count = 0;
-    void add(int d, double weight)
-    {
-        if (count < 2) {
-            dst[count] = d;
-            w[count] = weight;
-            ++count;
-        }
-    }
-};
-
-std::vector<FreqBins> freqBinMap(int srcN, int dstN)
-{
-    std::vector<FreqBins> map(static_cast<size_t>(srcN));
-    if (srcN == dstN) {
-        for (int a = 0; a < srcN; ++a)
-            map[static_cast<size_t>(a)].add(a, 1.0);
-        return map;
-    }
-    if (dstN > srcN) {
-        for (int a = 0; a < srcN; ++a) {
-            FreqBins& b = map[static_cast<size_t>(a)];
-            if (a == srcN / 2) {
-                // Найквистовская мода: половина на +N/2, половина на -N/2.
-                b.add(srcN / 2, 0.5);
-                b.add(dstN - srcN / 2, 0.5);
-            } else if (a < srcN / 2) {
-                b.add(a, 1.0);
-            } else {
-                b.add(dstN - (srcN - a), 1.0);
-            }
-        }
-        return map;
-    }
-    for (int a = 0; a < srcN; ++a) {
-        const int fa = (a < srcN / 2) ? a : a - srcN;
-        if (fa >= 0 && fa < dstN / 2)
-            map[static_cast<size_t>(a)].add(fa, 1.0);
-        else if (fa < 0 && fa > -(dstN / 2))
-            map[static_cast<size_t>(a)].add(dstN + fa, 1.0);
-    }
-    return map;
-}
-
-void resampleGridField(const std::vector<Complex>& src, int sNy, int sNz, std::vector<Complex>& dst,
-                       int dNy, int dNz, int threads)
-{
-    dst.assign(static_cast<size_t>(dNy) * static_cast<size_t>(dNz), Complex(0.0, 0.0));
-    if (sNy == dNy && sNz == dNz) {
-        dst = src;
-        return;
-    }
-    std::vector<Complex> spec = src;
-    Fft2D fft(std::max(std::max(sNy, sNz), std::max(dNy, dNz)), std::max(1, threads));
-    fft.forward(spec, sNy, sNz);
-    const std::vector<FreqBins> jm = freqBinMap(sNy, dNy);
-    const std::vector<FreqBins> mm = freqBinMap(sNz, dNz);
-    const double scale = (static_cast<double>(dNy) * dNz) / (static_cast<double>(sNy) * sNz);
-    for (int j = 0; j < sNy; ++j) {
-        const FreqBins& jb = jm[static_cast<size_t>(j)];
-        if (jb.count == 0)
-            continue;
-        for (int m = 0; m < sNz; ++m) {
-            const FreqBins& mb = mm[static_cast<size_t>(m)];
-            if (mb.count == 0)
-                continue;
-            const Complex v = spec[static_cast<size_t>(j) * sNz + m] * scale;
-            for (int ij = 0; ij < jb.count; ++ij)
-                for (int im = 0; im < mb.count; ++im)
-                    dst[static_cast<size_t>(jb.dst[ij]) * dNz + mb.dst[im]] +=
-                        v * (jb.w[ij] * mb.w[im]);
-        }
-    }
-    fft.inverse(dst, dNy, dNz);
-}
-
-void zeroFieldEdges(std::vector<Complex>& f, int ny, int nz)
-{
-    for (int m = 0; m < nz; ++m) {
-        f[static_cast<size_t>(m)] = Complex(0.0, 0.0);
-        f[static_cast<size_t>(ny - 1) * nz + m] = Complex(0.0, 0.0);
-    }
-    for (int j = 0; j < ny; ++j)
-        f[static_cast<size_t>(j) * nz + (nz - 1)] = Complex(0.0, 0.0);
-}
-
-} // namespace
-
-namespace detail {
-
-// Консервативное понижение сетки источника отражённого прохода.
-// Источник на тонкой границе объекта (сфера, наклонная стенка) — почти
-// дельта-функция по контуру, и спектральное обрезание resampleGridField
-// даёт от него звон Гиббса (sinc-хвосты) по всей поперечной плоскости на
-// уровне −40…−50 дБ. Здесь каждая грубая ячейка получает взвешенное среднее
-// мелких ячеек, накрывающих её площадь (для чётного фактора крайние узлы
-// входят с половинным весом): суммарная амплитуда сохраняется, а носитель
-// остаётся локальным — без ряби и фона на периферии.
-void downsampleSourceConservative(const std::vector<Complex>& src, int sNy, int sNz,
-                                  std::vector<Complex>& dst, int dNy, int dNz)
-{
-    dst.assign(static_cast<size_t>(dNy) * static_cast<size_t>(dNz), Complex(0.0, 0.0));
-    if (sNy == dNy && sNz == dNz) {
-        dst = src;
-        return;
-    }
-    if (dNy <= 0 || dNz <= 0 || sNy % dNy != 0 || sNz % dNz != 0) {
-        // Нецелочисленное отношение (сейчас не встречается: фактор
-        // уточнения — степень двойки) — оставляем спектральный перенос.
-        resampleGridField(src, sNy, sNz, dst, dNy, dNz, 1);
-        return;
-    }
-    const int fy = sNy / dNy;
-    const int fz = sNz / dNz;
-    const bool evenY = (fy % 2 == 0);
-    const bool evenZ = (fz % 2 == 0);
-    const int halfY = fy / 2;
-    const int halfZ = fz / 2;
-    const double normY = static_cast<double>(fy);
-    const double normZ = static_cast<double>(fz);
-    for (int j = 0; j < dNy; ++j) {
-        const int centerY = j * fy;
-        for (int m = 0; m < dNz; ++m) {
-            const int centerZ = m * fz;
-            Complex sum(0.0, 0.0);
-            for (int a = -halfY; a <= halfY; ++a) {
-                const int jf = centerY + a;
-                if (jf < 0 || jf >= sNy)
-                    continue;
-                const double wy = (evenY && (a == -halfY || a == halfY)) ? 0.5 : 1.0;
-                for (int b = -halfZ; b <= halfZ; ++b) {
-                    const int mf = centerZ + b;
-                    if (mf < 0 || mf >= sNz)
-                        continue;
-                    const double wz = (evenZ && (b == -halfZ || b == halfZ)) ? 0.5 : 1.0;
-                    sum += src[static_cast<size_t>(jf) * sNz + mf] * (wy * wz);
-                }
-            }
-            dst[static_cast<size_t>(j) * dNz + m] = sum / (normY * normZ);
-        }
-    }
-}
-
-// Лёгкое сглаживание слоя источника по поперечной сетке: биномиальное
-// ядро [0.25, 0.5, 0.25] по каждой оси подавляет высокочастотные гармоники
-// ступенчатой границы объекта, почти не ослабляя основной луч (для
-// поперечных мод в пределах главного лепестка — доли дБ).
-void smoothSourceField(std::vector<Complex>& f, int ny, int nz)
-{
-    if (ny < 3 || nz < 3)
-        return;
-    std::vector<Complex> tmp(f.size(), Complex(0.0, 0.0));
-    for (int j = 0; j < ny; ++j) {
-        const size_t row = static_cast<size_t>(j) * nz;
-        for (int m = 1; m < nz - 1; ++m) {
-            tmp[row + m] = 0.25 * f[row + m - 1] + 0.5 * f[row + m] + 0.25 * f[row + m + 1];
-        }
-    }
-    for (int j = 1; j < ny - 1; ++j) {
-        const size_t row = static_cast<size_t>(j) * nz;
-        const size_t up = static_cast<size_t>(j - 1) * nz;
-        const size_t down = static_cast<size_t>(j + 1) * nz;
-        for (int m = 1; m < nz - 1; ++m) {
-            f[row + m] = 0.25 * tmp[up + m] + 0.5 * tmp[row + m] + 0.25 * tmp[down + m];
-        }
-    }
-    for (int m = 0; m < nz; ++m) {
-        f[static_cast<size_t>(m)] = Complex(0.0, 0.0);
-        f[static_cast<size_t>(ny - 1) * nz + m] = Complex(0.0, 0.0);
-    }
-    for (int j = 0; j < ny; ++j)
-        f[static_cast<size_t>(j) * nz + (nz - 1)] = Complex(0.0, 0.0);
-}
-
-} // namespace detail
 
 namespace {
 
@@ -1085,190 +538,13 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
         // вектор, а не выделяет 4·Ny·Nz комплексных чисел на каждый кадр.
         std::vector<Complex> refScratch;
 
-        auto buildSlice = [&](double xAt, double w, bool withStats, bool needReference,
-                              const std::vector<Complex>* fixedField = nullptr) -> FieldSlice {
-            // Поле на срезе: линейная интерполяция между двумя шагами марша,
-            // чтобы срез стоял ровно на запрошенной дальности. Иначе при
-            // dx = 0.7 м срез «40 м» попадал бы на 40.6 м (первый узел за
-            // целью), и подпись обещала бы не то, что посчитано. В
-            // многопроходном расчёте поле на срезе уже просуммировано и
-            // передаётся готовым массивом fixedField.
-            auto fieldAt = [&](size_t idx) -> Complex {
-                if (fixedField)
-                    return (*fixedField)[idx];
-                return (1.0 - w) * basePrev[idx] + w * baseCurr[idx];
-            };
-
-            // Опорное поле в свободном пространстве: аналитическое
-            // распространение того же углового спектра и обратное БПФ.
-            // Кадру живой карты в режиме «Поле» оно не нужно — это БПФ на
-            // каждый кадр, и его пропуск заметно ускоряет анимацию.
-            const auto tRef = Clock::now();
-            std::vector<Complex>& ref = refScratch;
-            double refMax = 0.0;
-            if (needReference) {
-                refFft.setThreads(liveWorkers());
-                ref.assign(refSpectrum.begin(), refSpectrum.end());
-                const double dxRef = xAt - cfg.x0;
-                for (size_t idx = 0; idx < ref.size(); ++idx) {
-                    // Вертикальный сдвиг источника на его физическую высоту
-                    // h(x0,0): exp(−i·kz·h0) в спектре. В координатах z'
-                    // реальный источник стоит на h_a, а свободное поле должно
-                    // быть полем того же источника на высоте h_a + h(x0,0).
-                    const int mIdx = static_cast<int>(idx % static_cast<size_t>(refNz));
-                    const int mm = (mIdx < refNz / 2) ? mIdx : mIdx - refNz;
-                    const double kzShift = mm * refDkz * sourceTerrainH;
-                    const double kp2 = refKPerp2[idx];
-                    if (cfg.exactReference || cfg.wideAngle) {
-                        // Точный закон распространения свободного поля:
-                        // kx = √(k0² − κ²). Затухающие (κ > k0) компоненты
-                        // экспоненциально убывают, а не осциллируют.
-                        if (kp2 <= k0 * k0) {
-                            const double phase = (std::sqrt(k0 * k0 - kp2) - k0) * dxRef - kzShift;
-                            ref[idx] *= Complex(std::cos(phase), std::sin(phase));
-                        } else {
-                            const double phase = -k0 * dxRef - kzShift;
-                            ref[idx] *= std::exp(-std::sqrt(kp2 - k0 * k0) * dxRef) *
-                                        Complex(std::cos(phase), std::sin(phase));
-                        }
-                    } else {
-                        const double phase = -kp2 * dxRef / (2.0 * k0) - kzShift;
-                        ref[idx] *= Complex(std::cos(phase), std::sin(phase));
-                    }
-                }
-                refFft.inverse(ref, refNy, refNz);
-                for (const Complex& v : ref)
-                    refMax = std::max(refMax, std::abs(v));
-            }
-            prof.refFft += since(tRef);
-
-            FieldSlice slice;
-            slice.x = xAt;
-            slice.hasReference = needReference;
-            slice.refMaxDb = needReference ? 20.0 * std::log10(std::max(refMax, 1.0e-30)) : 0.0;
-            slice.ny = cny;
-            slice.nz = cnz;
-            slice.dy = dy;
-            slice.dz = dz;
-            slice.yMin = (crop - ny / 2) * dy;
-            slice.yMax = (ny - crop - 1 - ny / 2) * dy;
-            slice.zMin = 0.0;
-            slice.zMax = (nz - crop - 1) * dz;
-            slice.values.resize(static_cast<size_t>(cny) * cnz);
-            if (needReference)
-                slice.refDb.assign(static_cast<size_t>(cny) * cnz, -1.0e30f);
-            slice.terrain.resize(cny);
-
-            double statsMin = 1.0e300;
-            double statsMax = -1.0e300;
-            // Численный ноль опорного поля: ниже него |u_free| уже не
-            // отличимо от нуля. Порог, при котором F = поле − опорное
-            // осмыслен, задаётся при выводе (FieldBackend::dynamicRangeDb):
-            // он зависит от того, что показывать, а не от счёта.
-            const double refFloor = needReference ? std::max(1.0e-12, 1.0e-9 * refMax) : 1.0;
-            // Насколько поле превышает максимум свободного поля (см.
-            // FieldSlice::fieldExcessDb). Формула не зависит от опорного
-            // поля в точке, поэтому считаем по всем ячейкам.
-            double fieldExcess = -1.0e300;
-
-            const auto tCells = Clock::now();
-            for (int j = crop; j < ny - crop; ++j) {
-                const int cj = j - crop;
-                const TerrainSample t = sampleTerrain(cfg.terrain, xAt, (j - ny / 2) * dy);
-                slice.terrain[cj] = t.h;
-
-                // Приёмник в точке z' находится на физической высоте
-                // z = h(x,y) + z'. Опорное поле свободного пространства
-                // берём на той же высоте, иначе над приподнятым рельефом
-                // отношение |u|/|u_free| завышается на десятки дБ. Источник
-                // опорного поля уже стоит на своей физической высоте
-                // h(x0,0) + h_a (вертикальный сдвиг спектра выше), поэтому
-                // сдвиг равен h(x,y), а не h(x,y) − h(x0,0).
-                const double shift = t.h / dz;
-                const int shiftLo = static_cast<int>(std::floor(shift));
-                const double shiftFrac = shift - shiftLo;
-                // Строка увеличенной сетки, соответствующая y_j = (j − ny/2)·dy:
-                // (jr − refNy/2)·dy = (j − ny/2)·dy → jr = j + refNy/2 − ny/2.
-                const int jr = j + refNy / 2 - ny / 2;
-                const size_t refRow = static_cast<size_t>(jr) * refNz;
-                // Верхняя граница сетки опорного поля: выше неё поля нет.
-                // Раньше недостающая точка интерполяции считалась нулём, и
-                // ячейка у самой границы получала опорное поле на десятки дБ
-                // ниже настоящего — F раздувался до +20…+30 дБ. Теперь такие
-                // ячейки честно уходят в «нет данных».
-                auto refAbs = [&](int mRef) -> double {
-                    if (mRef < 0 || mRef >= refNz)
-                        return 0.0;
-                    return std::abs(ref[refRow + static_cast<size_t>(mRef)]);
-                };
-
-                for (int m = 0; m < cnz; ++m) {
-                    const size_t full = static_cast<size_t>(j) * nz + m;
-                    const double amp = std::abs(fieldAt(full));
-                    const size_t idx = static_cast<size_t>(cj) * cnz + m;
-
-                    // Храним обе величины сразу: поле (оно от режима не
-                    // зависит) и опорное поле. Множитель F = values - refDb,
-                    // поэтому переключение режима в интерфейсе не требует
-                    // повторного счёта. У кадра без опорного поля refDb пуст.
-                    const double fieldDb = 20.0 * std::log10(std::max(amp, 1.0e-30));
-                    slice.values[idx] = fieldDb;
-
-                    if (needReference) {
-                        // Сдвиг приёмника на h(x,y)/dz. Интерполяция нужна,
-                        // только если сдвиг дробный; при целом сдвиге второй
-                        // отсчёт не используется (и может быть за сеткой).
-                        const int mRefLo = m + shiftLo;
-                        const bool haveLo = mRefLo >= 0 && mRefLo < refNz;
-                        const bool needHi = shiftFrac > 1.0e-12;
-                        const bool haveHi = mRefLo + 1 < refNz;
-                        const bool refKnown = haveLo && (!needHi || haveHi);
-                        double refAmp = 0.0;
-                        if (refKnown) {
-                            refAmp = (1.0 - shiftFrac) * refAbs(mRefLo);
-                            if (needHi)
-                                refAmp += shiftFrac * refAbs(mRefLo + 1);
-                        }
-                        if (!refKnown || refAmp < refFloor)
-                            slice.refDb[idx] = -1.0e30f;
-                        else
-                            slice.refDb[idx] = static_cast<float>(20.0 * std::log10(refAmp));
-
-                        fieldExcess =
-                            std::max(fieldExcess, 20.0 * std::log10(std::max(amp, refFloor) /
-                                                                    std::max(refMax, 1.0e-30)));
-                    }
-
-                    if (withStats) {
-                        const double v = std::clamp(fieldDb, -120.0, 40.0);
-                        statsMin = std::min(statsMin, v);
-                        statsMax = std::max(statsMax, v);
-                    }
-                }
-            }
-
-            slice.fieldExcessDb = fieldExcess;
-            prof.cells += since(tCells);
-
-            if (withStats && statsMin <= statsMax) {
-                slice.minDb = statsMin;
-                slice.maxDb = statsMax;
-            }
-
-            return slice;
-        };
+        SliceBuilder sliceBuilder(cfg, ny, nz, dy, dz, crop, cny, cnz, refKPerp2, refNy, refNz,
+                                  refDkz, sourceTerrainH, k0, refSpectrum, refFft, basePrev,
+                                  baseCurr, refScratch, prof);
 
         // Срез на запрошенную дальность: со статистикой, в список результата.
         // Опорное поле считаем всегда — по нему переключается режим вывода
         // без повторного счёта.
-        auto capture = [&](double xAt, double w) {
-            const auto tCap = Clock::now();
-            res.slices.push_back(buildSlice(xAt, w, true, true));
-            res.fieldExcessDb = std::max(res.fieldExcessDb, res.slices.back().fieldExcessDb);
-            prof.capture += since(tCap);
-            ++prof.captures;
-        };
-
         // Максимальный наклон рельефа вдоль трассы по всей трассе. Нужен
         // только для сообщения о расходимости: он не зависит от того, докуда
         // марш успел дойти, и называет причину, а не следствие.
@@ -1282,79 +558,6 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                         maxSlopeX, std::abs(sampleTerrain(cfg.terrain, xs, (j - ny / 2) * dy).hx));
             }
         }
-
-        // Краткое описание максимума поля для журнала и сообщения об отказе.
-        // Отдельно считаем максимум вне PML: если весь рост сидит в
-        // поглощающем слое, ссылаться на крутизну рельефа бессмысленно — это
-        // счётная неустойчивость границы.
-        auto describePeak = [&](const GridBlock& blk, const std::vector<Complex>& f,
-                                bool& inPmlFlag) {
-            const int bny = blk.ny;
-            const int bnz = blk.nz;
-            const double bdy = blk.dy;
-            const double bdz = blk.dz;
-            const int pmlW = std::max(0, blk.pmlWidth);
-            const int pmlTopZ = bnz - pmlW;
-            auto inPml = [&](int j, int m) {
-                if (pmlW <= 0)
-                    return false;
-                return j < pmlW || j >= bny - pmlW || m >= pmlTopZ;
-            };
-            int peakJ = 0;
-            int peakM = 0;
-            double peak2 = 0.0;
-            for (int j = 1; j < bny - 1; ++j)
-                for (int m = 1; m < bnz - 1; ++m) {
-                    const double a2 = std::norm(f[static_cast<size_t>(j) * bnz + m]);
-                    if (a2 > peak2) {
-                        peak2 = a2;
-                        peakJ = j;
-                        peakM = m;
-                    }
-                }
-            // Ширина по уровню −3 дБ: широкое пятно — многолучевая
-            // интерференция, одна-две ячейки — счётный выброс.
-            int cells3Db = 0;
-            for (int j = 1; j < bny - 1; ++j)
-                for (int m = 1; m < bnz - 1; ++m)
-                    if (std::norm(f[static_cast<size_t>(j) * bnz + m]) > 0.5 * peak2)
-                        ++cells3Db;
-
-            int outJ = 0;
-            int outM = 0;
-            double out2 = 0.0;
-            for (int j = 1; j < bny - 1; ++j)
-                for (int m = 1; m < bnz - 1; ++m) {
-                    if (inPml(j, m))
-                        continue;
-                    const double a2 = std::norm(f[static_cast<size_t>(j) * bnz + m]);
-                    if (a2 > out2) {
-                        out2 = a2;
-                        outJ = j;
-                        outM = m;
-                    }
-                }
-
-            inPmlFlag = inPml(peakJ, peakM);
-            const char* where = "в физической области";
-            if (pmlW > 0 && peakM >= pmlTopZ)
-                where = "в верхнем PML";
-            else if (inPmlFlag)
-                where = "в боковом PML";
-
-            std::ostringstream os;
-            os << "максимум при y = " << ((peakJ - bny / 2) * bdy) << " м, z = " << (peakM * bdz)
-               << " м (" << where << "), ячеек в пределах 3 дБ: " << cells3Db;
-            if (pmlW > 0) {
-                if (out2 > 0.0)
-                    os << ", вне PML максимум " << (10.0 * std::log10(out2))
-                       << " дБ при y = " << ((outJ - bny / 2) * bdy) << " м, z = " << (outM * bdz)
-                       << " м";
-                else
-                    os << ", вне PML поля нет";
-            }
-            return os.str();
-        };
 
         // Марш по X с номинальным шагом dxStep. Шаг, на котором итерации SOR
         // не сошлись, дробится на месте: крутой наклон рельефа вдоль трассы
@@ -1533,7 +736,7 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                             lastFailureX = x + step;
                             maxFieldSeen = std::max(maxFieldSeen, maxAbs);
                             failedStep = step;
-                            lastPeakDesc = describePeak(blk, un, lastPeakInPml);
+                            lastPeakDesc = describeFieldPeak(blk, un, lastPeakInPml);
                             const double xAtPhys = passPhysX(x + step);
                             std::ostringstream os;
                             os << "Поле на " << xAtPhys
@@ -1548,7 +751,7 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                             std::ostringstream os;
                             os << "Поле на " << xAtPhys
                                << " м: |u| = " << (20.0 * std::log10(maxAbs)) << " дБ, "
-                               << describePeak(blk, un, inPmlFlag)
+                               << describeFieldPeak(blk, un, inPmlFlag)
                                << "; шаг принят (сильное поле может быть физическим)";
                             pwe::logging::warn(os.str());
                             lastFieldWarnX = x + step;
@@ -1674,56 +877,9 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                     blk.applyWideAngle(u, step, prof);
                 const int pmlW = std::max(0, blk.pmlWidth);
                 const int pmlTopZ = blk.nz - pmlW;
-                // Сеточная «шахматка» в верхнем PML. Сдвиг по наклону
-                // рельефа на дробное число узлов даёт у кромок «звон», а в
-                // слое моды периода 2–4 узла не поглощают: после пирамиды
-                // поле в слое вырастало на десятки дБ выше входа, и
-                // предохранителю приходилось его срезать. Слой — поглотитель,
-                // поэтому лишнее затухание коротких мод на карту не влияет, а
-                // пятиточечный фильтр u − g·Δ²u/16 почти не трогает волны
-                // длиной в 10+ узлов (g·F ≤ 0.005 за шаг) и снимает до
-                // половины «шахматки» за шаг. Вес g растёт от нуля на входе в
-                // слой, поэтому резкой границы у фильтра нет.
-                if (pmlW > 0 && blk.nz > 8) {
-                    const int bNy = blk.ny;
-                    const int bNz = blk.nz;
-                    const int first = std::max(1, pmlTopZ);
-                    const int last = bNz - 2;
-                    const int base = std::max(0, first - 2);
-                    const int count = bNz - base;
-                    const size_t need = static_cast<size_t>(bNy) * static_cast<size_t>(count);
-                    std::vector<Complex>& pmlFilterBuf = blk.pmlFilterBuf;
-                    if (pmlFilterBuf.size() != need)
-                        pmlFilterBuf.assign(need, Complex(0.0, 0.0));
-                    for (int j = 0; j < bNy; ++j) {
-                        const size_t src = static_cast<size_t>(j) * bNz;
-                        const size_t dst = static_cast<size_t>(j) * count;
-                        for (int m = base; m < bNz; ++m)
-                            pmlFilterBuf[dst + static_cast<size_t>(m - base)] =
-                                u[src + static_cast<size_t>(m)];
-                    }
-                    auto at = [&](int j, int m) -> const Complex& {
-                        return pmlFilterBuf[static_cast<size_t>(j) * count +
-                                            static_cast<size_t>(m - base)];
-                    };
-                    const double rows = std::max(1, bNz - first);
-                    for (int m = first; m <= last; ++m) {
-                        const double t = static_cast<double>(m - first + 1) / rows;
-                        const double g = 0.5 * t * t;
-                        const int m0 = std::max(base, m - 2);
-                        const int m1 = std::max(base, m - 1);
-                        const int m2 = std::min(bNz - 1, m + 1);
-                        const int m3 = std::min(bNz - 1, m + 2);
-                        for (int j = 1; j < bNy - 1; ++j) {
-                            const size_t idx = static_cast<size_t>(j) * bNz + m;
-                            const Complex v = u[idx];
-                            const Complex f = (at(j, m0) - 4.0 * at(j, m1) + 6.0 * v -
-                                               4.0 * at(j, m2) + at(j, m3)) /
-                                              16.0;
-                            u[idx] = v - g * f;
-                        }
-                    }
-                }
+                // Сеточная «шахматка» в верхнем PML: короткие моды
+                // гасятся пятиточечным фильтром внутри поглощающего слоя.
+                detail::filterPmlCheckerboard(u, blk.ny, blk.nz, pmlW, blk.pmlFilterBuf);
                 // Предохранитель пассивности PML: гасит разгон в слое, не
                 // трогая рабочую область (см. detail::applyPmlGuard). Размеры
                 // сетки он проверяет сам и молчит, если слоя нет.
@@ -1813,7 +969,7 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                         // 0 — срез ровно на предыдущем узле.
                         const double w = std::clamp(
                             (targets[nextTarget] - xPrev) / std::max(x - xPrev, 1.0e-12), 0.0, 1.0);
-                        capture(targets[nextTarget], w);
+                        sliceBuilder.capture(res, targets[nextTarget], w);
                         ++nextTarget;
                     }
                 } else {
@@ -1858,7 +1014,7 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                             std::clamp((nextLive - xPrev) / std::max(x - xPrev, 1.0e-12), 0.0, 1.0);
                         const auto tLive = Clock::now();
                         live(std::make_shared<const FieldSlice>(
-                            buildSlice(nextLive, w, false, liveReference)));
+                            sliceBuilder.build(nextLive, w, false, liveReference)));
                         prof.live += since(tLive);
                         ++prof.liveFrames;
                         nextLive += liveStep;
@@ -1891,7 +1047,7 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
 
             if (!multiPass) {
                 while (nextTarget < targets.size()) {
-                    capture(targets[nextTarget], 1.0);
+                    sliceBuilder.capture(res, targets[nextTarget], 1.0);
                     ++nextTarget;
                 }
             } else {
@@ -2139,7 +1295,8 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                 if (targetContrib[k] == 0)
                     continue;
                 const auto tCap = Clock::now();
-                res.slices.push_back(buildSlice(targets[k], 0.0, true, true, &accumFields[k]));
+                res.slices.push_back(
+                    sliceBuilder.build(targets[k], 0.0, true, true, &accumFields[k]));
                 res.fieldExcessDb = std::max(res.fieldExcessDb, res.slices.back().fieldExcessDb);
                 prof.capture += since(tCap);
                 ++prof.captures;

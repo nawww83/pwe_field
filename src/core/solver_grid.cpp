@@ -1,0 +1,519 @@
+#include "solver_grid.hpp"
+
+#include "fft2.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <memory>
+#include <stdexcept>
+#include <vector>
+
+namespace pwe {
+namespace detail {
+
+void GridBlock::setup(const SolverConfig& base, int s, bool objectHere, double k0)
+{
+    k0Block = k0;
+    cfg = base;
+    ny = base.grid.ny * s;
+    nz = base.grid.nz * s;
+    dy = base.grid.dy / static_cast<double>(s);
+    dz = base.grid.dz / static_cast<double>(s);
+    pmlWidth = base.pmlWidth * s;
+    cfg.grid.ny = ny;
+    cfg.grid.nz = nz;
+    cfg.grid.dy = dy;
+    cfg.grid.dz = dz;
+    cfg.pmlWidth = pmlWidth;
+
+    hx.assign(static_cast<size_t>(ny), 0.0);
+    hy.assign(static_cast<size_t>(ny), 0.0);
+    hyy.assign(static_cast<size_t>(ny), 0.0);
+    hNode.assign(static_cast<size_t>(ny), 0.0);
+    hSmooth.assign(static_cast<size_t>(ny), 0.0);
+    hxSmooth.assign(static_cast<size_t>(ny), 0.0);
+
+    pml = makePmlStretch(cfg, ny, nz);
+
+    // Скрчатч-буферы SOR — один набор на возможный поток.
+    {
+        const int wLive = liveWorkerCount(cfg, ny, nz);
+        const int wMax = workerCount(kMaxLiveThreads, ny, nz);
+        const int maxWorkers = std::max(wLive, wMax);
+        const size_t cells = static_cast<size_t>(ny) * static_cast<size_t>(nz);
+        scratch.maxWorkers = maxWorkers;
+        scratch.cpZ.resize(cells);
+        scratch.invZ.resize(cells);
+        scratch.AcoefZ.resize(cells);
+        scratch.alphaBC.resize(static_cast<size_t>(ny));
+        scratch.betaBC.resize(static_cast<size_t>(ny));
+        scratch.gammaBC.resize(static_cast<size_t>(ny));
+        scratch.AcoefBC.resize(static_cast<size_t>(ny));
+        scratch.cpY.resize(cells);
+        scratch.invY.resize(cells);
+        scratch.AySub.resize(static_cast<size_t>(ny));
+        scratch.AySup.resize(static_cast<size_t>(ny));
+        scratch.dpBuf.assign(static_cast<size_t>(maxWorkers),
+                             std::vector<Complex>(static_cast<size_t>(nz)));
+        scratch.lineBuf.assign(static_cast<size_t>(maxWorkers),
+                               std::vector<Complex>(static_cast<size_t>(nz)));
+        scratch.dpYBuf.assign(static_cast<size_t>(maxWorkers),
+                              std::vector<Complex>(static_cast<size_t>(ny)));
+        scratch.lineYBuf.assign(static_cast<size_t>(maxWorkers),
+                                std::vector<Complex>(static_cast<size_t>(ny)));
+        if (objectHere) {
+            if (cfg.object.opaque)
+                scratch.objectMask.assign(cells, 0.0f);
+            else
+                scratch.objectV.assign(cells, Complex(0.0, 0.0));
+            scratch.objectFrac.assign(cells, 0.0f);
+        }
+    }
+
+    // Маска широкоугольной коррекции у PML.
+    wideMask.clear();
+    wideOrig.clear();
+    if (cfg.wideAngle && cfg.wideAnglePmlMask && pmlWidth > 0) {
+        wideMask.assign(static_cast<size_t>(ny) * nz, 1.0);
+        auto smooth = [](double t) {
+            t = std::clamp(t, 0.0, 1.0);
+            return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+        };
+        const int rampSide = std::clamp((ny - 2 * pmlWidth) / 4, 1, std::max(1, 2 * pmlWidth));
+        const int rampTop = std::clamp((nz - pmlWidth) / 4, 1, std::max(1, 2 * pmlWidth));
+        auto sideWeight = [&](int i, int n) {
+            if (i < pmlWidth || i >= n - pmlWidth)
+                return 0.0;
+            if (i < pmlWidth + rampSide)
+                return smooth(static_cast<double>(i - pmlWidth) / rampSide);
+            if (i > n - pmlWidth - rampSide)
+                return smooth(static_cast<double>(n - pmlWidth - i) / rampSide);
+            return 1.0;
+        };
+        auto topWeight = [&](int m) {
+            if (m >= nz - pmlWidth)
+                return 0.0;
+            if (m > nz - pmlWidth - rampTop)
+                return smooth(static_cast<double>(nz - pmlWidth - m) / rampTop);
+            return 1.0;
+        };
+        for (int j = 0; j < ny; ++j)
+            for (int m = 0; m < nz; ++m)
+                wideMask[static_cast<size_t>(j) * nz + m] = sideWeight(j, ny) * topWeight(m);
+        wideOrig.resize(static_cast<size_t>(ny) * nz);
+    }
+}
+
+void GridBlock::sampleStepTerrain(double xMid, Profile& prof)
+{
+    const auto tTerrain = Clock::now();
+    for (int j = 0; j < ny; ++j) {
+        const TerrainSample t = sampleTerrain(cfg.terrain, xMid, (j - ny / 2) * dy);
+        if (t.h < -1.0e-9)
+            throw std::invalid_argument("Рельеф h(x,y) должен быть неотрицательным");
+        hx[static_cast<size_t>(j)] = t.hx;
+        hNode[static_cast<size_t>(j)] = t.h;
+    }
+    constexpr double w0 = 0.20416;
+    constexpr double w1 = 0.18017;
+    constexpr double w2 = 0.12383;
+    constexpr double w3 = 0.06628;
+    constexpr double w4 = 0.02763;
+    for (int j = 0; j < ny; ++j) {
+        const int jm1 = std::max(0, j - 1);
+        const int jp1 = std::min(ny - 1, j + 1);
+        const int jm2 = std::max(0, j - 2);
+        const int jp2 = std::min(ny - 1, j + 2);
+        const int jm3 = std::max(0, j - 3);
+        const int jp3 = std::min(ny - 1, j + 3);
+        const int jm4 = std::max(0, j - 4);
+        const int jp4 = std::min(ny - 1, j + 4);
+        hSmooth[static_cast<size_t>(j)] =
+            w0 * hNode[static_cast<size_t>(j)] +
+            w1 * (hNode[static_cast<size_t>(jm1)] + hNode[static_cast<size_t>(jp1)]) +
+            w2 * (hNode[static_cast<size_t>(jm2)] + hNode[static_cast<size_t>(jp2)]) +
+            w3 * (hNode[static_cast<size_t>(jm3)] + hNode[static_cast<size_t>(jp3)]) +
+            w4 * (hNode[static_cast<size_t>(jm4)] + hNode[static_cast<size_t>(jp4)]);
+        hxSmooth[static_cast<size_t>(j)] =
+            w0 * hx[static_cast<size_t>(j)] +
+            w1 * (hx[static_cast<size_t>(jm1)] + hx[static_cast<size_t>(jp1)]) +
+            w2 * (hx[static_cast<size_t>(jm2)] + hx[static_cast<size_t>(jp2)]) +
+            w3 * (hx[static_cast<size_t>(jm3)] + hx[static_cast<size_t>(jp3)]) +
+            w4 * (hx[static_cast<size_t>(jm4)] + hx[static_cast<size_t>(jp4)]);
+    }
+    for (int j = 0; j < ny; ++j)
+        hx[static_cast<size_t>(j)] = hxSmooth[static_cast<size_t>(j)];
+    for (int j = 0; j < ny; ++j) {
+        const int jm = std::max(0, j - 1);
+        const int jp = std::min(ny - 1, j + 1);
+        hy[static_cast<size_t>(j)] =
+            (hSmooth[static_cast<size_t>(jp)] - hSmooth[static_cast<size_t>(jm)]) /
+            ((jp - jm) * dy);
+        hyy[static_cast<size_t>(j)] = (jp > j && j > jm) ? (hSmooth[static_cast<size_t>(jp)] -
+                                                            2.0 * hSmooth[static_cast<size_t>(j)] +
+                                                            hSmooth[static_cast<size_t>(jm)]) /
+                                                               (dy * dy)
+                                                         : 0.0;
+    }
+    prof.terrain += since(tTerrain);
+}
+
+void GridBlock::applySlopeShear(std::vector<Complex>& field, double step, Profile& prof)
+{
+    const auto tSlope = Clock::now();
+    bool any = false;
+    for (int j = 0; j < ny; ++j) {
+        if (hx[static_cast<size_t>(j)] != 0.0) {
+            any = true;
+            break;
+        }
+    }
+    if (!any) {
+        prof.slope += since(tSlope);
+        return;
+    }
+
+    const int workers = std::max(1, liveWorkerCount(cfg, ny, nz));
+    if (!shearFft) {
+        const int padNeeded = std::max(16, nz / 8 + 8);
+        int nzp = 16;
+        while (nzp < nz + 2 * padNeeded)
+            nzp <<= 1;
+        shearNz = nzp;
+        shearPad = (shearNz - nz) / 2;
+        shearFft = std::make_unique<Fft2D>(shearNz, workers);
+        shearBuf.assign(static_cast<size_t>(ny) * shearNz, Complex(0.0, 0.0));
+    }
+    shearFft->setThreads(workers);
+
+    const int limit = std::max(1, nz / 8);
+    int maxCells = 0;
+    for (int j = 0; j < ny; ++j)
+        maxCells =
+            std::max(maxCells,
+                     static_cast<int>(std::ceil(std::abs(hx[static_cast<size_t>(j)]) * step / dz)));
+    const int parts = std::max(1, (maxCells + limit - 1) / limit);
+    const double sub = step / static_cast<double>(parts);
+    const double dkzP = 2.0 * kPi / (static_cast<double>(shearNz) * dz);
+    const double sNyq = 0.5 * static_cast<double>(shearNz);
+    constexpr double kShearDamp = 40.0;
+
+    for (int part = 0; part < parts; ++part) {
+#pragma omp parallel for schedule(static) num_threads(workers) if (workers > 1)
+        for (int j = 0; j < ny; ++j) {
+            const size_t row = static_cast<size_t>(j) * nz;
+            const size_t prow = static_cast<size_t>(j) * shearNz;
+            const Complex ground = field[row];
+            for (int k = 0; k < shearPad; ++k)
+                shearBuf[prow + static_cast<size_t>(k)] = ground;
+            for (int m = 0; m < nz; ++m)
+                shearBuf[prow + static_cast<size_t>(shearPad + m)] =
+                    field[row + static_cast<size_t>(m)];
+            for (int k = shearPad + nz; k < shearNz; ++k)
+                shearBuf[prow + static_cast<size_t>(k)] = Complex(0.0, 0.0);
+        }
+        shearFft->forwardAlongZ(shearBuf, ny, shearNz);
+#pragma omp parallel for schedule(static) num_threads(workers) if (workers > 1)
+        for (int j = 0; j < ny; ++j) {
+            const double hxv = hx[static_cast<size_t>(j)];
+            if (hxv == 0.0)
+                continue;
+            const size_t prow = static_cast<size_t>(j) * shearNz;
+            for (int m = 0; m < shearNz; ++m) {
+                const int mm = (m < shearNz / 2) ? m : m - shearNz;
+                const double phase = mm * dkzP * hxv * sub;
+                Complex shift(std::cos(phase), std::sin(phase));
+                const double s = std::abs(mm) / sNyq;
+                if (s > 0.4) {
+                    const double s2 = s * s;
+                    const double s8 = s2 * s2 * s2 * s2;
+                    shift *= std::exp(-kShearDamp * std::abs(hxv) * sub * s8);
+                }
+                shearBuf[prow + static_cast<size_t>(m)] *= shift;
+            }
+        }
+        shearFft->inverseAlongZ(shearBuf, ny, shearNz);
+#pragma omp parallel for schedule(static) num_threads(workers) if (workers > 1)
+        for (int j = 0; j < ny; ++j) {
+            const size_t row = static_cast<size_t>(j) * nz;
+            const size_t prow = static_cast<size_t>(j) * shearNz;
+            for (int m = 0; m < nz; ++m)
+                field[row + static_cast<size_t>(m)] =
+                    shearBuf[prow + static_cast<size_t>(shearPad + m)];
+        }
+    }
+    prof.slope += since(tSlope);
+}
+
+void GridBlock::applyWideAngle(std::vector<Complex>& field, double step, Profile& prof)
+{
+    const auto tWide = Clock::now();
+    constexpr double kHighAngleK0 = 0.5;
+    const int workers = std::max(1, liveWorkerCount(cfg, ny, nz));
+    const std::ptrdiff_t cells = static_cast<std::ptrdiff_t>(field.size());
+    if (!wideMask.empty()) {
+#pragma omp parallel for schedule(static) num_threads(workers) if (workers > 1)
+        for (std::ptrdiff_t i = 0; i < cells; ++i)
+            wideOrig[static_cast<size_t>(i)] = field[static_cast<size_t>(i)];
+    }
+    if (!wideFft) {
+        const int padNeeded = std::max(16, nz / 8 + 8);
+        int nzp = 16;
+        while (nzp < nz + 2 * padNeeded)
+            nzp <<= 1;
+        wideNz = nzp;
+        widePad = (wideNz - nz) / 2;
+        wideFft = std::make_unique<Fft2D>(std::max(ny, wideNz), workers);
+        wideBuf.assign(static_cast<size_t>(ny) * wideNz, Complex(0.0, 0.0));
+    }
+    wideFft->setThreads(workers);
+
+#pragma omp parallel for schedule(static) num_threads(workers) if (workers > 1)
+    for (int j = 0; j < ny; ++j) {
+        const size_t row = static_cast<size_t>(j) * nz;
+        const size_t prow = static_cast<size_t>(j) * wideNz;
+        for (int k = 0; k < widePad; ++k)
+            wideBuf[prow + static_cast<size_t>(k)] = Complex(0.0, 0.0);
+        for (int m = 0; m < nz; ++m)
+            wideBuf[prow + static_cast<size_t>(widePad + m)] = field[row + m];
+        for (int k = widePad + nz; k < wideNz; ++k)
+            wideBuf[prow + static_cast<size_t>(k)] = Complex(0.0, 0.0);
+    }
+    wideFft->forward(wideBuf, ny, wideNz);
+    const double dky = 2.0 * kPi / (static_cast<double>(ny) * dy);
+    const double dkzWide = 2.0 * kPi / (static_cast<double>(wideNz) * dz);
+#pragma omp parallel for schedule(static) num_threads(workers) if (workers > 1)
+    for (int j = 0; j < ny; ++j) {
+        const int jj = (j < ny / 2) ? j : j - ny;
+        const double ky = jj * dky;
+        const double sy = std::sin(0.5 * ky * dy);
+        const double kd2y = 4.0 * sy * sy / (dy * dy);
+        const size_t prow = static_cast<size_t>(j) * wideNz;
+        for (int m = 0; m < wideNz; ++m) {
+            const int mm = (m < wideNz / 2) ? m : m - wideNz;
+            const double kz = mm * dkzWide;
+            const double kp2 = ky * ky + kz * kz;
+            Complex& v = wideBuf[prow + static_cast<size_t>(m)];
+            const double kappa = std::sqrt(kp2);
+            const double kCut0 = 0.74 * k0Block;
+            const double kCut1 = 0.93 * k0Block;
+            const double u = std::clamp((kappa - kCut0) / (k0Block - kCut0), 0.0, 1.0);
+            const double highAngleRate = kHighAngleK0 * k0Block * u * u * (3.0 - 2.0 * u);
+            if (kp2 >= k0Block * k0Block) {
+                v *= std::exp(-step * (highAngleRate + std::sqrt(kp2 - k0Block * k0Block)));
+                continue;
+            }
+            const double sz = std::sin(0.5 * kz * dz);
+            const double kd2 = kd2y + 4.0 * sz * sz / (dz * dz);
+            const double s = step * kd2 / (4.0 * k0Block);
+            double phase =
+                step * (std::sqrt(k0Block * k0Block - kp2) - k0Block) + 2.0 * std::atan(s);
+            if (kappa > kCut0) {
+                const double t = std::clamp((kappa - kCut0) / (kCut1 - kCut0), 0.0, 1.0);
+                phase *= 0.5 * (1.0 + std::cos(kPi * t));
+            }
+            if (highAngleRate > 0.0)
+                v *= std::exp(-step * highAngleRate);
+            v *= Complex(std::cos(phase), std::sin(phase));
+        }
+    }
+    wideFft->inverse(wideBuf, ny, wideNz);
+#pragma omp parallel for schedule(static) num_threads(workers) if (workers > 1)
+    for (int j = 0; j < ny; ++j) {
+        const size_t row = static_cast<size_t>(j) * nz;
+        const size_t prow = static_cast<size_t>(j) * wideNz;
+        if (wideMask.empty()) {
+            for (int m = 0; m < nz; ++m)
+                field[row + static_cast<size_t>(m)] =
+                    wideBuf[prow + static_cast<size_t>(widePad + m)];
+        } else {
+            for (int m = 0; m < nz; ++m) {
+                const size_t k = row + static_cast<size_t>(m);
+                const Complex corrected = wideBuf[prow + static_cast<size_t>(widePad + m)];
+                field[k] = wideOrig[k] + wideMask[k] * (corrected - wideOrig[k]);
+            }
+        }
+    }
+    prof.wide += since(tWide);
+}
+
+// Перенос поля между сетками одной физической области (обе — степени
+// двойки) через спектр: повышение — дополнение спектра нулями (с делением
+// найквистовской моды), понижение — отбрасывание частот выше новой
+// найквистовой. Такой перенос точен для полей, разрешённых базовой сеткой.
+struct FreqBins {
+    int dst[2] = {0, 0};
+    double w[2] = {0.0, 0.0};
+    int count = 0;
+    void add(int d, double weight)
+    {
+        if (count < 2) {
+            dst[count] = d;
+            w[count] = weight;
+            ++count;
+        }
+    }
+};
+
+std::vector<FreqBins> freqBinMap(int srcN, int dstN)
+{
+    std::vector<FreqBins> map(static_cast<size_t>(srcN));
+    if (srcN == dstN) {
+        for (int a = 0; a < srcN; ++a)
+            map[static_cast<size_t>(a)].add(a, 1.0);
+        return map;
+    }
+    if (dstN > srcN) {
+        for (int a = 0; a < srcN; ++a) {
+            FreqBins& b = map[static_cast<size_t>(a)];
+            if (a == srcN / 2) {
+                // Найквистовская мода: половина на +N/2, половина на -N/2.
+                b.add(srcN / 2, 0.5);
+                b.add(dstN - srcN / 2, 0.5);
+            } else if (a < srcN / 2) {
+                b.add(a, 1.0);
+            } else {
+                b.add(dstN - (srcN - a), 1.0);
+            }
+        }
+        return map;
+    }
+    for (int a = 0; a < srcN; ++a) {
+        const int fa = (a < srcN / 2) ? a : a - srcN;
+        if (fa >= 0 && fa < dstN / 2)
+            map[static_cast<size_t>(a)].add(fa, 1.0);
+        else if (fa < 0 && fa > -(dstN / 2))
+            map[static_cast<size_t>(a)].add(dstN + fa, 1.0);
+    }
+    return map;
+}
+
+void resampleGridField(const std::vector<Complex>& src, int sNy, int sNz, std::vector<Complex>& dst,
+                       int dNy, int dNz, int threads)
+{
+    dst.assign(static_cast<size_t>(dNy) * static_cast<size_t>(dNz), Complex(0.0, 0.0));
+    if (sNy == dNy && sNz == dNz) {
+        dst = src;
+        return;
+    }
+    std::vector<Complex> spec = src;
+    Fft2D fft(std::max(std::max(sNy, sNz), std::max(dNy, dNz)), std::max(1, threads));
+    fft.forward(spec, sNy, sNz);
+    const std::vector<FreqBins> jm = freqBinMap(sNy, dNy);
+    const std::vector<FreqBins> mm = freqBinMap(sNz, dNz);
+    const double scale = (static_cast<double>(dNy) * dNz) / (static_cast<double>(sNy) * sNz);
+    for (int j = 0; j < sNy; ++j) {
+        const FreqBins& jb = jm[static_cast<size_t>(j)];
+        if (jb.count == 0)
+            continue;
+        for (int m = 0; m < sNz; ++m) {
+            const FreqBins& mb = mm[static_cast<size_t>(m)];
+            if (mb.count == 0)
+                continue;
+            const Complex v = spec[static_cast<size_t>(j) * sNz + m] * scale;
+            for (int ij = 0; ij < jb.count; ++ij)
+                for (int im = 0; im < mb.count; ++im)
+                    dst[static_cast<size_t>(jb.dst[ij]) * dNz + mb.dst[im]] +=
+                        v * (jb.w[ij] * mb.w[im]);
+        }
+    }
+    fft.inverse(dst, dNy, dNz);
+}
+
+void zeroFieldEdges(std::vector<Complex>& f, int ny, int nz)
+{
+    for (int m = 0; m < nz; ++m) {
+        f[static_cast<size_t>(m)] = Complex(0.0, 0.0);
+        f[static_cast<size_t>(ny - 1) * nz + m] = Complex(0.0, 0.0);
+    }
+    for (int j = 0; j < ny; ++j)
+        f[static_cast<size_t>(j) * nz + (nz - 1)] = Complex(0.0, 0.0);
+}
+
+// Консервативное понижение сетки источника отражённого прохода.
+// Источник на тонкой границе объекта (сфера, наклонная стенка) — почти
+// дельта-функция по контуру, и спектральное обрезание resampleGridField
+// даёт от него звон Гиббса (sinc-хвосты) по всей поперечной плоскости на
+// уровне −40…−50 дБ. Здесь каждая грубая ячейка получает взвешенное среднее
+// мелких ячеек, накрывающих её площадь (для чётного фактора крайние узлы
+// входят с половинным весом): суммарная амплитуда сохраняется, а носитель
+// остаётся локальным — без ряби и фона на периферии.
+void downsampleSourceConservative(const std::vector<Complex>& src, int sNy, int sNz,
+                                  std::vector<Complex>& dst, int dNy, int dNz)
+{
+    dst.assign(static_cast<size_t>(dNy) * static_cast<size_t>(dNz), Complex(0.0, 0.0));
+    if (sNy == dNy && sNz == dNz) {
+        dst = src;
+        return;
+    }
+    if (dNy <= 0 || dNz <= 0 || sNy % dNy != 0 || sNz % dNz != 0) {
+        // Нецелочисленное отношение (сейчас не встречается: фактор
+        // уточнения — степень двойки) — оставляем спектральный перенос.
+        resampleGridField(src, sNy, sNz, dst, dNy, dNz, 1);
+        return;
+    }
+    const int fy = sNy / dNy;
+    const int fz = sNz / dNz;
+    const bool evenY = (fy % 2 == 0);
+    const bool evenZ = (fz % 2 == 0);
+    const int halfY = fy / 2;
+    const int halfZ = fz / 2;
+    const double normY = static_cast<double>(fy);
+    const double normZ = static_cast<double>(fz);
+    for (int j = 0; j < dNy; ++j) {
+        const int centerY = j * fy;
+        for (int m = 0; m < dNz; ++m) {
+            const int centerZ = m * fz;
+            Complex sum(0.0, 0.0);
+            for (int a = -halfY; a <= halfY; ++a) {
+                const int jf = centerY + a;
+                if (jf < 0 || jf >= sNy)
+                    continue;
+                const double wy = (evenY && (a == -halfY || a == halfY)) ? 0.5 : 1.0;
+                for (int b = -halfZ; b <= halfZ; ++b) {
+                    const int mf = centerZ + b;
+                    if (mf < 0 || mf >= sNz)
+                        continue;
+                    const double wz = (evenZ && (b == -halfZ || b == halfZ)) ? 0.5 : 1.0;
+                    sum += src[static_cast<size_t>(jf) * sNz + mf] * (wy * wz);
+                }
+            }
+            dst[static_cast<size_t>(j) * dNz + m] = sum / (normY * normZ);
+        }
+    }
+}
+
+// Лёгкое сглаживание слоя источника по поперечной сетке: биномиальное
+// ядро [0.25, 0.5, 0.25] по каждой оси подавляет высокочастотные гармоники
+// ступенчатой границы объекта, почти не ослабляя основной луч (для
+// поперечных мод в пределах главного лепестка — доли дБ).
+void smoothSourceField(std::vector<Complex>& f, int ny, int nz)
+{
+    if (ny < 3 || nz < 3)
+        return;
+    std::vector<Complex> tmp(f.size(), Complex(0.0, 0.0));
+    for (int j = 0; j < ny; ++j) {
+        const size_t row = static_cast<size_t>(j) * nz;
+        for (int m = 1; m < nz - 1; ++m) {
+            tmp[row + m] = 0.25 * f[row + m - 1] + 0.5 * f[row + m] + 0.25 * f[row + m + 1];
+        }
+    }
+    for (int j = 1; j < ny - 1; ++j) {
+        const size_t row = static_cast<size_t>(j) * nz;
+        const size_t up = static_cast<size_t>(j - 1) * nz;
+        const size_t down = static_cast<size_t>(j + 1) * nz;
+        for (int m = 1; m < nz - 1; ++m) {
+            f[row + m] = 0.25 * tmp[up + m] + 0.5 * tmp[row + m] + 0.25 * tmp[down + m];
+        }
+    }
+    for (int m = 0; m < nz; ++m) {
+        f[static_cast<size_t>(m)] = Complex(0.0, 0.0);
+        f[static_cast<size_t>(ny - 1) * nz + m] = Complex(0.0, 0.0);
+    }
+    for (int j = 0; j < ny; ++j)
+        f[static_cast<size_t>(j) * nz + (nz - 1)] = Complex(0.0, 0.0);
+}
+
+} // namespace detail
+} // namespace pwe

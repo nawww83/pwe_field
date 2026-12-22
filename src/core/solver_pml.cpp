@@ -348,5 +348,53 @@ PmlGuardStats applyPmlGuard(std::vector<Complex>& u, int ny, int nz, int pmlW, i
     return out;
 }
 
+// Сеточная «шахматка» в верхнем PML. Сдвиг по наклону рельефа на дробное
+// число узлов даёт у кромок «звон», а в слое моды периода 2–4 узла не
+// поглощают: после пирамиды поле в слое вырастало на десятки дБ выше входа,
+// и предохранителю приходилось его срезать. Слой — поглотитель, поэтому
+// лишнее затухание коротких мод на карту не влияет, а пятиточечный фильтр
+// u − g·Δ²u/16 почти не трогает волны длиной в 10+ узлов (g·F ≤ 0.005 за
+// шаг) и снимает до половины «шахматки» за шаг. Вес g растёт от нуля на
+// входе в слой, поэтому резкой границы у фильтра нет.
+void filterPmlCheckerboard(std::vector<Complex>& u, int ny, int nz, int pmlW,
+                           std::vector<Complex>& buf)
+{
+    if (pmlW <= 0 || nz <= 8)
+        return;
+    const int pmlTopZ = nz - pmlW;
+    const int first = std::max(1, pmlTopZ);
+    const int last = nz - 2;
+    const int base = std::max(0, first - 2);
+    const int count = nz - base;
+    const size_t need = static_cast<size_t>(ny) * static_cast<size_t>(count);
+    if (buf.size() != need)
+        buf.assign(need, Complex(0.0, 0.0));
+    for (int j = 0; j < ny; ++j) {
+        const size_t src = static_cast<size_t>(j) * nz;
+        const size_t dst = static_cast<size_t>(j) * count;
+        for (int m = base; m < nz; ++m)
+            buf[dst + static_cast<size_t>(m - base)] = u[src + static_cast<size_t>(m)];
+    }
+    auto at = [&](int j, int m) -> const Complex& {
+        return buf[static_cast<size_t>(j) * count + static_cast<size_t>(m - base)];
+    };
+    const double rows = std::max(1, nz - first);
+    for (int m = first; m <= last; ++m) {
+        const double t = static_cast<double>(m - first + 1) / rows;
+        const double g = 0.5 * t * t;
+        const int m0 = std::max(base, m - 2);
+        const int m1 = std::max(base, m - 1);
+        const int m2 = std::min(nz - 1, m + 1);
+        const int m3 = std::min(nz - 1, m + 2);
+        for (int j = 1; j < ny - 1; ++j) {
+            const size_t idx = static_cast<size_t>(j) * nz + m;
+            const Complex v = u[idx];
+            const Complex f =
+                (at(j, m0) - 4.0 * at(j, m1) + 6.0 * v - 4.0 * at(j, m2) + at(j, m3)) / 16.0;
+            u[idx] = v - g * f;
+        }
+    }
+}
+
 } // namespace detail
 } // namespace pwe

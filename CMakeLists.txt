@@ -95,6 +95,8 @@ add_library(pwe_core STATIC
     src/core/terrain.cpp
     src/core/object.cpp
     src/core/solver.cpp
+    src/core/solver_grid.cpp
+    src/core/solver_slice.cpp
     src/core/solver_step.cpp
     src/core/solver_threads.cpp
     src/core/solver_pml.cpp

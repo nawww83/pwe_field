@@ -1,0 +1,74 @@
+#pragma once
+
+#include "solver_internal.hpp"
+
+#include <memory>
+#include <vector>
+
+// Сеточный блок марша и перенос поля между поперечными сетками. Вынесено из
+// solver.cpp, чтобы основной файл решателя описывал только маршрут расчёта.
+namespace pwe {
+namespace detail {
+
+// ---------------------------------------------------------------------------
+// Сеточный блок марша: всё, что зависит от поперечной сетки (ny, nz, dy, dz,
+// PML, производные рельефа, буферы SOR и спектральных поправок). Марш обычно
+// идёт на базовом блоке; внутри крупного объекта он переключается на
+// уточнённый блок (та же физическая область, шаги dy/S, dz/S, размеры
+// ny·S, nz·S, толщина PML в узлах тоже ×S) и возвращается на базовый после
+// выхода из объекта. См. planObjectRefinement и MarchGrid.
+// ---------------------------------------------------------------------------
+struct GridBlock {
+    SolverConfig cfg; // копия конфига с подменёнными grid и pmlWidth
+    int ny = 0;
+    int nz = 0;
+    double dy = 0.0;
+    double dz = 0.0;
+    int pmlWidth = 0;
+
+    PmlStretch pml;
+    std::vector<double> hx, hy, hyy, hNode, hSmooth, hxSmooth;
+    SorScratch scratch;
+
+    std::vector<double> wideMask;
+    std::vector<Complex> wideOrig;
+    std::vector<Complex> wideBuf;
+    std::unique_ptr<Fft2D> wideFft;
+    int wideNz = 0;
+    int widePad = 0;
+
+    std::unique_ptr<Fft2D> shearFft;
+    std::vector<Complex> shearBuf;
+    int shearNz = 0;
+    int shearPad = 0;
+
+    std::vector<Complex> pmlFilterBuf;
+
+    double k0Block = 0.0;
+
+    // s — целочисленный фактор уточнения (1 — базовая сетка). objectHere —
+    // будет ли этот блок считать шаги внутри объекта (тогда заранее
+    // выделяются буферы объекта).
+    void setup(const SolverConfig& base, int s, bool objectHere, double k0);
+
+    // Производные рельефа по Y на текущем шаге марша (как в исходном
+    // решателе): сглаживание h(y), затем hy и hyy конечными разностями.
+    void sampleStepTerrain(double xMid, Profile& prof);
+
+    // Спектральный сдвиг по наклону рельефа вдоль трассы (точный наклон).
+    void applySlopeShear(std::vector<Complex>& field, double step, Profile& prof);
+
+    // Широкоугольная коррекция (split-step) в поперечном спектре.
+    void applyWideAngle(std::vector<Complex>& field, double step, Profile& prof);
+};
+
+// Перенос поля между сетками одной физической области (обе — степени
+// двойки) через спектр: повышение — дополнение спектра нулями (с делением
+// найквистовской моды), понижение — отбрасывание частот выше новой
+// найквистовой. Такой перенос точен для полей, разрешённых базовой сеткой.
+void resampleGridField(const std::vector<Complex>& src, int sNy, int sNz, std::vector<Complex>& dst,
+                       int dNy, int dNz, int threads);
+void zeroFieldEdges(std::vector<Complex>& f, int ny, int nz);
+
+} // namespace detail
+} // namespace pwe
