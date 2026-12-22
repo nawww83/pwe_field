@@ -2039,6 +2039,41 @@ void runObject()
         const ObjectGeometry gsf = prepareObject(spf, flat, freq);
         check(!gsf.terrainFoundation, "Объект: фундамент по рельефу не применяется к сфере");
 
+        // Фундамент тоннеля: нижние кромки стен следуют рельефу, наружный
+        // свод остаётся на горизонтальной отметке центра, сечение по высоте
+        // пересчитывается между ними.
+        ObjectConfig tcf = tc;
+        tcf.terrainFoundation = true;
+        TerrainConfig planeX = plane;
+        planeX.slopeX = 0.2;
+        planeX.slopeY = 0.0;
+        const ObjectGeometry gtf = prepareObject(tcf, planeX, freq);
+        const ObjectGeometry gtSlope = prepareObject(tc, planeX, freq);
+        const double hCenterX = sampleTerrain(planeX, tc.centerX, tc.centerY).h;
+        const double tunnelTop = hCenterX + tc.baseZ + tc.tunnelHeight + tc.wallThickness;
+        const double hLowX = sampleTerrain(planeX, 47.0, 0.0).h;
+        const double hHighX = sampleTerrain(planeX, 53.0, 0.0).h;
+        const double lowBottom = hLowX + tc.baseZ;
+        const bool tunnelLowReg =
+            objectContains(gtSlope, 47.0, -3.25, lowBottom + 0.05, hLowX);
+        const bool tunnelLowFound =
+            objectContains(gtf, 47.0, -3.25, lowBottom + 0.05, hLowX);
+        const bool tunnelCrownFound =
+            objectContains(gtf, 53.0, 0.0, tunnelTop - 0.05, hHighX);
+        check(gtf.enabled && gtf.terrainFoundation &&
+                  std::abs(gtf.zTop - tunnelTop) < 1.0e-12 &&
+                  std::abs(gtf.maxZ - tunnelTop) < 1.0e-12 &&
+                  gtf.minZ < hCenterX + tc.baseZ - 0.5 && !tunnelLowReg &&
+                  tunnelLowFound && tunnelCrownFound,
+              "Объект: фундамент тоннеля следует рельефу, свод остаётся горизонтальным",
+              "minZ=" + std::to_string(gtf.minZ) + ", low=" +
+                  std::to_string(tunnelLowReg) + "/" + std::to_string(tunnelLowFound) +
+                  ", crown=" + std::to_string(tunnelCrownFound));
+        const Vec3 nTunnelSlope =
+            objectNormal(gtf, 47.0, -3.25, lowBottom + 1.0, hLowX);
+        check(nTunnelSlope.y < -0.99 && std::abs(nTunnelSlope.z) < 1.0e-9,
+              "Объект: нормаль боковой стенки тоннеля с фундаментом");
+
         ObjectConfig off = oc;
         off.enabled = false;
         const ObjectGeometry go = prepareObject(off, flat, freq);

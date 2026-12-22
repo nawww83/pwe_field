@@ -835,12 +835,14 @@ int main(int argc, char* argv[])
         tunnelItem[QStringLiteral("archWidth")] = 6.0;
         tunnelItem[QStringLiteral("archHeight")] = 2.5;
         tunnelItem[QStringLiteral("wallThickness")] = 0.5;
+        tunnelItem[QStringLiteral("foundation")] = true;
         QVariantMap tunnelParams = draft;
         tunnelParams[QStringLiteral("objects")] = QVariantList{tunnelItem};
         const QVariantMap tunnelAdvice = backend.advise(tunnelParams);
         const QString tunnelInfo = tunnelAdvice.value(QStringLiteral("objectInfo")).toString();
         const bool tunnelOk = tunnelAdvice.value(QStringLiteral("ok")).toBool() &&
-                              tunnelInfo.contains(QStringLiteral("уточняется"));
+                              tunnelInfo.contains(QStringLiteral("уточняется")) &&
+                              tunnelInfo.contains(QStringLiteral("Фундамент по рельефу"));
         if (!tunnelOk) {
             std::cout << "grid:    FAIL тоннель в подсказке: ok="
                       << tunnelAdvice.value(QStringLiteral("ok")).toBool()

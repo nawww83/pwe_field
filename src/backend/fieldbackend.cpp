@@ -1813,7 +1813,8 @@ QVariantMap FieldBackend::advise(const QVariantMap& params) const
         }
         bool anyFoundation = false;
         for (const pwe::ObjectConfig& oc : advObjects) {
-            if (oc.terrainFoundation && oc.shape == pwe::ObjectShape::Box)
+            if (oc.terrainFoundation &&
+                (oc.shape == pwe::ObjectShape::Box || oc.shape == pwe::ObjectShape::Tunnel))
                 anyFoundation = true;
         }
         if (anyFoundation) {

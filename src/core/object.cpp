@@ -69,25 +69,59 @@ bool tunnelInsideOutline(const ObjectGeometry& g, double v, double w, bool outer
     return half >= 0.0 && std::abs(v) <= half + 1.0e-12;
 }
 
-bool pointInsideTunnel(const ObjectGeometry& g, double x, double y, double z)
+double tunnelOuterHeight(const ObjectGeometry& g)
+{
+    return g.tunnelHeight + g.wallThickness;
+}
+
+// Высота w в системе координат сечения тоннеля. Без фундамента сечение
+// жёсткое (w = z − zBase). С фундаментом низ в точке (x,y) равен
+// terrainH + terrainGapM, а наружный свод остаётся на горизонтальной
+// отметке zTop, поэтому по высоте сечение линейно сжимается/растягивается.
+bool tunnelLocalW(const ObjectGeometry& g, double z, double terrainH, double& w,
+                  double& zScale)
+{
+    if (g.terrainFoundation) {
+        const double outerHeight = tunnelOuterHeight(g);
+        const double bottom = terrainH + g.terrainGapM;
+        const double span = g.zTop - bottom;
+        if (!(outerHeight > 1.0e-12) || !(span > 1.0e-12))
+            return false;
+        zScale = span / outerHeight;
+        w = (z - bottom) / zScale;
+    } else {
+        zScale = 1.0;
+        w = z - g.zBase;
+    }
+    return true;
+}
+
+bool pointInsideTunnel(const ObjectGeometry& g, double x, double y, double z,
+                       double terrainH)
 {
     double u = 0.0;
     double v = 0.0;
     tunnelLocal(g, x, y, u, v);
     if (std::abs(u) > g.halfX + 1.0e-12)
         return false;
-    const double w = z - g.zBase;
+    double w = 0.0;
+    double zScale = 1.0;
+    if (!tunnelLocalW(g, z, terrainH, w, zScale))
+        return false;
     if (w < -1.0e-12)
         return false;
     return tunnelInsideOutline(g, v, w, true) && !tunnelInsideOutline(g, v, w, false);
 }
 
-Vec3 tunnelNormal(const ObjectGeometry& g, double x, double y, double z)
+Vec3 tunnelNormal(const ObjectGeometry& g, double x, double y, double z, double terrainH)
 {
     double u = 0.0;
     double v = 0.0;
     tunnelLocal(g, x, y, u, v);
-    const double w = z - g.zBase;
+    double w = 0.0;
+    double zScale = 1.0;
+    if (!tunnelLocalW(g, z, terrainH, w, zScale))
+        return Vec3{0.0, 0.0, 1.0};
     const double t = g.wallThickness;
     const double aI = 0.5 * g.archWidth;
     const double aO = aI + t;
@@ -125,27 +159,42 @@ Vec3 tunnelNormal(const ObjectGeometry& g, double x, double y, double z)
     }
 
     // Арочный свод: наружный и внутренний эллипсы с полуосями (aO, hO) и
-    // (aI, hA). Для точек ниже пяты вертикальная координата относительно
-    // пяты прижимается к нулю: там эллипс продолжается в стенку с той же
-    // горизонтальной нормалью. Нормаль наружного свода — +grad q (наружу от
-    // оси), внутреннего — −grad q (из материала в просвет).
-    const double dzArch = std::max(0.0, w - spring);
-    auto considerArch = [&](double A, double B, bool outer) {
-        const double q = std::sqrt((v / A) * (v / A) + (dzArch / B) * (dzArch / B));
-        const double denom = std::max(q, 1.0e-12);
-        double gv = (v / (A * A)) / denom;
-        double gw = (dzArch / (B * B)) / denom;
-        const double gn = std::sqrt(gv * gv + gw * gw);
-        if (!(gn > 1.0e-15))
-            return;
-        gv /= gn;
-        gw /= gn;
-        const double dist = std::abs(q - 1.0) / gn;
-        const double sign = outer ? 1.0 : -1.0;
-        consider(dist, 0.0, sign * gv, sign * gw);
-    };
-    considerArch(aO, hO, true);
-    considerArch(aI, hA, false);
+    // (aI, hA). Для точек ниже пяты свод не рассматриваем: там контур
+    // вертикальной стенки уже задан выше, а совпадающее продолжение эллипса
+    // давало бы ту же плоскость с машинной погрешностью и могло перебить
+    // нормаль стенки. Нормаль наружного свода — +grad q (наружу от оси),
+    // внутреннего — −grad q (из материала в просвет).
+    if (w > spring + 1.0e-12) {
+        const double dzArch = w - spring;
+        auto considerArch = [&](double A, double B, bool outer) {
+            const double q = std::sqrt((v / A) * (v / A) + (dzArch / B) * (dzArch / B));
+            const double denom = std::max(q, 1.0e-12);
+            double gv = (v / (A * A)) / denom;
+            double gw = (dzArch / (B * B)) / denom;
+            const double gn = std::sqrt(gv * gv + gw * gw);
+            if (!(gn > 1.0e-15))
+                return;
+            gv /= gn;
+            gw /= gn;
+            const double dist = std::abs(q - 1.0) / gn;
+            const double sign = outer ? 1.0 : -1.0;
+            consider(dist, 0.0, sign * gv, sign * gw);
+        };
+        considerArch(aO, hO, true);
+        considerArch(aI, hA, false);
+    }
+
+    // При фундаменте вертикальный масштаб сечения zScale меняет наклон
+    // свода: градиент по физической z равен градиенту по w, делённому на
+    // zScale.
+    if (g.terrainFoundation)
+        nw /= zScale;
+    const double nlen = std::sqrt(nu * nu + nv * nv + nw * nw);
+    if (nlen > 1.0e-15) {
+        nu /= nlen;
+        nv /= nlen;
+        nw /= nlen;
+    }
 
     // Неиспользованные локальные компоненты (1, 0) и (0, 1) — оси u и v.
     return Vec3{g.cosYaw * nu - g.sinYaw * nv, g.sinYaw * nu + g.cosYaw * nv, nw};
@@ -193,7 +242,6 @@ ObjectGeometry prepareObject(const ObjectConfig& obj, const TerrainConfig& terra
         g.sinYaw = std::sin(yaw);
         g.zBase = hCenter + obj.baseZ;
         g.zTop = g.zBase + outerHeight;
-        g.minZ = g.zBase;
         g.maxZ = g.zTop;
         const double ex = std::abs(g.cosYaw) * g.halfX + std::abs(g.sinYaw) * outerHalfY;
         const double ey = std::abs(g.sinYaw) * g.halfX + std::abs(g.cosYaw) * outerHalfY;
@@ -201,7 +249,26 @@ ObjectGeometry prepareObject(const ObjectConfig& obj, const TerrainConfig& terra
         g.maxX = g.centerX + ex;
         g.minY = g.centerY - ey;
         g.maxY = g.centerY + ey;
-        g.terrainFoundation = false;
+        g.terrainFoundation = obj.terrainFoundation;
+        g.terrainGapM = obj.baseZ;
+        if (g.terrainFoundation) {
+            // Самый низкий рельеф под повёрнутым основанием тоннеля — для
+            // габаритов и подсказок; расчёт берёт местную землю построчно.
+            double hMin = hCenter;
+            constexpr int kSamples = 4;
+            for (int iu = -kSamples; iu <= kSamples; ++iu) {
+                for (int iv = -kSamples; iv <= kSamples; ++iv) {
+                    const double u = g.halfX * static_cast<double>(iu) / kSamples;
+                    const double v = outerHalfY * static_cast<double>(iv) / kSamples;
+                    const double x = g.centerX + g.cosYaw * u - g.sinYaw * v;
+                    const double y = g.centerY + g.sinYaw * u + g.cosYaw * v;
+                    hMin = std::min(hMin, sampleTerrain(terrain, x, y).h);
+                }
+            }
+            g.minZ = hMin + obj.baseZ;
+        } else {
+            g.minZ = g.zBase;
+        }
         return g;
     }
 
@@ -271,7 +338,7 @@ bool objectContains(const ObjectGeometry& g, double x, double y, double z)
     if (g.shape == ObjectShape::Sphere)
         return pointInsideSphere(g, x, y, z);
     if (g.shape == ObjectShape::Tunnel)
-        return pointInsideTunnel(g, x, y, z);
+        return pointInsideTunnel(g, x, y, z, g.zBase - g.terrainGapM);
     return pointInsideBox(g, x, y, z);
 }
 
@@ -279,7 +346,11 @@ bool objectContains(const ObjectGeometry& g, double x, double y, double z, doubl
 {
     if (!g.enabled)
         return false;
-    if (!g.terrainFoundation || g.shape != ObjectShape::Box)
+    if (!g.terrainFoundation)
+        return objectContains(g, x, y, z);
+    if (g.shape == ObjectShape::Tunnel)
+        return pointInsideTunnel(g, x, y, z, terrainH);
+    if (g.shape != ObjectShape::Box)
         return objectContains(g, x, y, z);
     if (!pointInBoxFootprint(g, x, y))
         return false;
@@ -473,7 +544,7 @@ Vec3 objectNormal(const ObjectGeometry& g, double x, double y, double z, double 
         return Vec3{dx / r, dy / r, dz / r};
     }
     if (g.shape == ObjectShape::Tunnel)
-        return tunnelNormal(g, x, y, z);
+        return tunnelNormal(g, x, y, z, terrainH);
 
     const double du = x - g.centerX;
     const double dv = y - g.centerY;

@@ -490,15 +490,44 @@ void TerrainViewItem::paint(QPainter* painter)
             const double hA = object.archHeight;
             const double hO = hA + object.wallThickness;
             const double spring = object.tunnelHeight - hA;
+            const double outerHeight = object.tunnelHeight + object.wallThickness;
             auto tunnelPoint = [&](double u, double v, double w) {
-                return std::array<double, 3>{object.centerX + object.cosYaw * u - object.sinYaw * v,
-                                             object.centerY + object.sinYaw * u + object.cosYaw * v,
-                                             object.zBase + w};
+                const double x = object.centerX + object.cosYaw * u - object.sinYaw * v;
+                const double y = object.centerY + object.sinYaw * u + object.cosYaw * v;
+                double z = object.zBase + w;
+                if (object.terrainFoundation) {
+                    const double terrainH = pwe::sampleTerrain(cfg, x, y).h;
+                    const double bottom =
+                        std::min(terrainH + object.terrainGapM, object.zTop);
+                    const double scale =
+                        outerHeight > 1.0e-12
+                            ? std::max(0.0, (object.zTop - bottom) / outerHeight)
+                            : 1.0;
+                    z = bottom + w * scale;
+                }
+                return std::array<double, 3>{x, y, z};
             };
 
             constexpr int kLen = 8;
             constexpr int kArch = 24;
             constexpr int kWall = 4;
+
+            // Клетка, целиком ушедшая под поднявшийся выше свода рельеф,
+            // вырождается в лежащий на zTop плоский четырёхугольник; её не
+            // рисуем, как и верхние клетки параллелепипеда с фундаментом.
+            auto addTunnelQuad = [&](const std::array<double, 3>& p0,
+                                     const std::array<double, 3>& p1,
+                                     const std::array<double, 3>& p2,
+                                     const std::array<double, 3>& p3) {
+                if (object.terrainFoundation) {
+                    const auto atTop = [&](const std::array<double, 3>& p) {
+                        return p[2] >= object.zTop - 1.0e-9;
+                    };
+                    if (atTop(p0) && atTop(p1) && atTop(p2) && atTop(p3))
+                        return;
+                }
+                addObjectQuad(p0, p1, p2, p3);
+            };
 
             // Наружная и внутренняя поверхности арочного свода.
             for (int outer = 0; outer < 2; ++outer) {
@@ -514,7 +543,7 @@ void TerrainViewItem::paint(QPainter* painter)
                         const double v1 = A * std::cos(th1);
                         const double w0 = spring + B * std::sin(th0);
                         const double w1 = spring + B * std::sin(th1);
-                        addObjectQuad(tunnelPoint(u0, v0, w0), tunnelPoint(u1, v0, w0),
+                        addTunnelQuad(tunnelPoint(u0, v0, w0), tunnelPoint(u1, v0, w0),
                                       tunnelPoint(u1, v1, w1), tunnelPoint(u0, v1, w1));
                     }
                 }
@@ -531,7 +560,7 @@ void TerrainViewItem::paint(QPainter* painter)
                         for (int iw = 0; iw < kWall; ++iw) {
                             const double w0 = spring * static_cast<double>(iw) / kWall;
                             const double w1 = spring * static_cast<double>(iw + 1) / kWall;
-                            addObjectQuad(tunnelPoint(u0, v, w0), tunnelPoint(u1, v, w0),
+                            addTunnelQuad(tunnelPoint(u0, v, w0), tunnelPoint(u1, v, w0),
                                           tunnelPoint(u1, v, w1), tunnelPoint(u0, v, w1));
                         }
                     }
@@ -552,14 +581,14 @@ void TerrainViewItem::paint(QPainter* painter)
                     const double vO1 = aO * std::cos(th1);
                     const double wO0 = spring + hO * std::sin(th0);
                     const double wO1 = spring + hO * std::sin(th1);
-                    addObjectQuad(tunnelPoint(u, vI0, wI0), tunnelPoint(u, vO0, wO0),
+                    addTunnelQuad(tunnelPoint(u, vI0, wI0), tunnelPoint(u, vO0, wO0),
                                   tunnelPoint(u, vO1, wO1), tunnelPoint(u, vI1, wI1));
                 }
                 for (int side = -1; side <= 1; side += 2) {
                     for (int iw = 0; iw < kWall; ++iw) {
                         const double w0 = spring * static_cast<double>(iw) / kWall;
                         const double w1 = spring * static_cast<double>(iw + 1) / kWall;
-                        addObjectQuad(tunnelPoint(u, side * aI, w0), tunnelPoint(u, side * aO, w0),
+                        addTunnelQuad(tunnelPoint(u, side * aI, w0), tunnelPoint(u, side * aO, w0),
                                       tunnelPoint(u, side * aO, w1), tunnelPoint(u, side * aI, w1));
                     }
                 }
@@ -694,7 +723,9 @@ void TerrainViewItem::paint(QPainter* painter)
                                                      .arg(QString::number(object.epsR, 'g', 4),
                                                           QString::number(object.sigma, 'g', 4));
         const QString foundation =
-            (object.terrainFoundation && object.shape == pwe::ObjectShape::Box)
+            (object.terrainFoundation &&
+             (object.shape == pwe::ObjectShape::Box ||
+              object.shape == pwe::ObjectShape::Tunnel))
                 ? QStringLiteral(", фундамент по рельефу")
                 : QString();
         QString info;
@@ -707,7 +738,7 @@ void TerrainViewItem::paint(QPainter* painter)
         } else if (object.shape == pwe::ObjectShape::Tunnel) {
             info =
                 prefix + QStringLiteral("тоннель L = %1 м, арка %2×%3 м, высота %4 м, стены %5 м, "
-                                        "центр (x = %6, y = %7), поворот %8°, %9")
+                                        "центр (x = %6, y = %7), поворот %8°, %9%10")
                              .arg(QString::number(object.tunnelLength, 'g', 4),
                                   QString::number(object.archWidth, 'g', 4),
                                   QString::number(object.archHeight, 'g', 4),
@@ -715,7 +746,7 @@ void TerrainViewItem::paint(QPainter* painter)
                                   QString::number(object.wallThickness, 'g', 4),
                                   QString::number(object.centerX, 'g', 5),
                                   QString::number(object.centerY, 'g', 5),
-                                  QString::number(object.yawDeg, 'g', 4), material);
+                                  QString::number(object.yawDeg, 'g', 4), material, foundation);
         } else {
             info = prefix +
                    QStringLiteral("параллелепипед %1×%2×%3 м, центр (x = %4, y = %5), поворот %6°, "
