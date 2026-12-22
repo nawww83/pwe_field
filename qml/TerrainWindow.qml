@@ -173,7 +173,8 @@ Window {
                         "objectRadius": calcParams.objectRadius,
                         "objectEpsR": calcParams.objectEpsR,
                         "objectSigma": calcParams.objectSigma,
-                        "objectOpaque": calcParams.objectOpaque
+                        "objectOpaque": calcParams.objectOpaque,
+                        "objects": calcParams.objects
                     })
                 }
             }

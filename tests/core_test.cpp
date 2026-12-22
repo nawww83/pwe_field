@@ -2320,6 +2320,11 @@ void runObject()
         badPass4.object.reflectionPasses = 4;
         check(!badResult(badPass4).ok, "Объект: 4 прохода отражения отклоняются");
 
+        SolverConfig badList = cfg;
+        badList.objects = {cfg.object};
+        badList.objects[0].sizeY = -2.0;
+        check(!badResult(badList).ok, "Объект: неверный размер в списке отклоняется");
+
         // Нормали и коэффициент отражения: непрозрачная передняя грань
         // даёт R = −1 при падении на неё и 0 для уходящей волны; диэлектрик
         // при нормальном падении — R = (1 − √ε)/(1 + √ε).
@@ -2735,6 +2740,76 @@ void runObject()
                       std::abs(ph12 * phSlice - roundTrip) < 1.0e-12,
                   "Отражения: фазовые множители проходов согласованы");
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Несколько крупных объектов в одной области: поле считается со всеми,
+    // список главнее одиночного object, подсказка видит оба и берёт максимум
+    // проходов отражения.
+    // ------------------------------------------------------------------
+    {
+        SolverConfig cfg = baseConfig();
+        cfg.grid.ny = 64;
+        cfg.grid.nz = 64;
+        cfg.grid.dy = 0.2;
+        cfg.grid.dz = 0.2;
+        cfg.xMax = 40.0;
+        cfg.dx = 1.0;
+        cfg.antenna.height = 8.0;
+        cfg.antenna.elevationDeg = 0.0;
+        cfg.antenna.beamWidthYDeg = 20.0;
+        cfg.antenna.beamWidthZDeg = 20.0;
+        cfg.sorMaxIter = 80;
+        cfg.sliceRanges = {35.0};
+        cfg.maxCells = static_cast<long long>(cfg.grid.ny) * cfg.grid.nz;
+
+        ObjectConfig a;
+        a.enabled = true;
+        a.shape = ObjectShape::Box;
+        a.centerX = 12.0;
+        a.centerY = 0.0;
+        a.baseZ = 0.0;
+        a.sizeX = 4.0;
+        a.sizeY = 8.0;
+        a.sizeZ = 10.0;
+        a.opaque = true;
+        ObjectConfig b;
+        b.enabled = true;
+        b.shape = ObjectShape::Box;
+        b.centerX = 26.0;
+        b.centerY = 0.0;
+        b.baseZ = 0.0;
+        b.sizeX = 4.0;
+        b.sizeY = 6.0;
+        b.sizeZ = 8.0;
+        b.epsR = 4.0;
+        b.sigma = 0.0;
+        b.opaque = false;
+
+        cfg.objects = {a, b};
+        const SolverResult both = PweSolver().run(cfg);
+        cfg.objects = {a};
+        const SolverResult one = PweSolver().run(cfg);
+        double diff = 0.0;
+        if (both.ok && one.ok && both.slices.size() == 1 && one.slices.size() == 1 &&
+            both.slices[0].values.size() == one.slices[0].values.size()) {
+            for (size_t i = 0; i < both.slices[0].values.size(); ++i)
+                diff = std::max(diff, std::abs(both.slices[0].values[i] - one.slices[0].values[i]));
+        }
+        check(both.ok && one.ok && both.slices.size() == 1 && one.slices.size() == 1 &&
+                  diff > 1.0e-6,
+              "Объекты: расчёт со списком из двух объектов учитывает оба",
+              "разница=" + std::to_string(diff) + " / " + both.error);
+
+        b.reflectionPasses = 2;
+        a.reflectionPasses = 1;
+        cfg.objects = {a, b};
+        const SolverAdvice adv = adviseSolver(cfg);
+        check(adv.objectCount == 2 && adv.objectReflectionPasses == 2 &&
+                  std::abs(adv.objectReflectionTimeMultiplier - 1.5) < 1.0e-12,
+              "Объекты: подсказка агрегирует число объектов и проходы отражения",
+              "объектов=" + std::to_string(adv.objectCount) +
+                  ", проходов=" + std::to_string(adv.objectReflectionPasses));
     }
 }
 

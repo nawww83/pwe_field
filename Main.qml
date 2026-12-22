@@ -213,6 +213,11 @@ ApplicationWindow {
         // 2 — прямой + обратный (однократное отражение), 3 — прямой +
         // обратный + прямой (двукратное). См. docs/model.md § 5.10.
         property int objectReflectionPasses: 1
+        // Список крупных объектов (записи с теми же полями, что и плоские
+        // ключи object*, но без префикса). Активный объект редактируется
+        // плоскими ключами p.object*; при переключении они сохраняются сюда.
+        property var objects: []
+        property int objectsRevision: 0
         // Рефракция в атмосфере: эффективный радиус Земли R_eff = k·R⊕.
         property bool earthRefraction: false
         property real earthRadiusFactor: 1.3333333
@@ -269,6 +274,17 @@ ApplicationWindow {
     property real terrainSlopeXDeg: 0
     property real terrainSlopeYDeg: 0
     property bool terrainSlopesReady: false
+    // Активный объект списка p.objects: его поля редактируются плоскими
+    // ключами p.object*. loadingObject подавляет обратную запись в список
+    // во время загрузки активного объекта/сеанса.
+    property int activeObjectIndex: 0
+    property bool loadingObject: false
+    property string objectFieldsKey: [
+        p.objectEnabled, p.objectShape, p.objectCenterX, p.objectCenterY, p.objectBaseZ,
+        p.objectFoundation, p.objectSizeX, p.objectSizeY, p.objectSizeZ, p.objectYawDeg,
+        p.objectRadius, p.objectEpsR, p.objectSigma, p.objectOpaque, p.objectReflectionPasses
+    ].join("|")
+    onObjectFieldsKeyChanged: if (!window.loadingObject) window.storeActiveObject()
     // Всё, от чего зависит подсказка. Изменение строки перезапускает
     // отложенный пересчёт: при вводе чисел не нужно читать файл высот на
     // каждое нажатие.
@@ -287,7 +303,8 @@ ApplicationWindow {
         p.objectEnabled, p.objectShape, p.objectCenterX, p.objectCenterY, p.objectBaseZ,
         p.objectFoundation,
         p.objectSizeX, p.objectSizeY, p.objectSizeZ, p.objectYawDeg, p.objectRadius,
-        p.objectEpsR, p.objectSigma, p.objectOpaque, p.objectReflectionPasses
+        p.objectEpsR, p.objectSigma, p.objectOpaque, p.objectReflectionPasses,
+        p.objectsRevision
     ].join("|")
     // На первичной инициализации таймер может быть ещё не создан.
     onAdviceKeyChanged: if (adviceTimer) adviceTimer.restart()
@@ -553,6 +570,7 @@ ApplicationWindow {
             // чтобы подпись авто-сетки совпадала с подсказкой.
             "objectEnabled": p.objectEnabled ? 1 : 0,
             "objectReflectionPasses": p.objectReflectionPasses,
+            "objects": window.objectsForParams(),
             "threads": p.threads
         })
 
@@ -643,7 +661,8 @@ ApplicationWindow {
             "objectEpsR": p.objectEpsR,
             "objectSigma": p.objectSigma,
             "objectOpaque": p.objectOpaque ? 1 : 0,
-            "objectReflectionPasses": p.objectReflectionPasses
+            "objectReflectionPasses": p.objectReflectionPasses,
+            "objects": window.objectsForParams()
         };
     }
 
@@ -708,6 +727,8 @@ ApplicationWindow {
     property var defaultSettings: null
 
     Component.onCompleted: {
+        p.objects = [window.objectRecordFromP()]
+        window.activeObjectIndex = 0
         defaultSettings = ({
             "frequencyMHz": p.frequencyMHz,
             "xMax": p.xMax,
@@ -764,6 +785,7 @@ ApplicationWindow {
             "objectSigma": p.objectSigma,
             "objectOpaque": p.objectOpaque,
             "objectReflectionPasses": p.objectReflectionPasses,
+            "objects": window.objectsForParams(),
             "earthRefraction": p.earthRefraction,
             "earthRadiusFactor": p.earthRadiusFactor,
             "earthM0": p.earthM0,
@@ -917,7 +939,8 @@ ApplicationWindow {
                 "objectEpsR": p.objectEpsR,
                 "objectSigma": p.objectSigma,
                 "objectOpaque": p.objectOpaque,
-                "objectReflectionPasses": p.objectReflectionPasses
+                "objectReflectionPasses": p.objectReflectionPasses,
+                "objects": window.objectsForParams()
             },
             "grid": {
                 "auto": autoGrid.checked,
@@ -946,9 +969,17 @@ ApplicationWindow {
         autoGridQuality.currentIndex = 0
         terrainMemory = ({})
 
-        for (const key in defaultSettings)
+        window.loadingObject = true
+        for (const key in defaultSettings) {
+            if (key === "objects")
+                continue
             p[key] = defaultSettings[key]
-
+        }
+        const restoredObjects = JSON.parse(JSON.stringify(defaultSettings.objects || []))
+        p.objects = restoredObjects.length > 0 ? restoredObjects : [window.objectRecordFromP()]
+        window.activeObjectIndex = 0
+        window.loadingObject = false
+        p.objectsRevision += 1
         p.autoSpanY = 0
         p.autoSpanZ = 0
         // Заставляем 3D перечитать рельеф, даже если путь к файлу совпал.
@@ -1143,22 +1174,35 @@ ApplicationWindow {
         p.earthRefraction = q.earthRefraction === true
         p.earthRadiusFactor = sessionNumber(q.earthRadiusFactor, p.earthRadiusFactor, 0.5, 4)
         p.earthM0 = sessionNumber(q.refractivityM0, p.earthM0, 0, 500)
-        p.objectEnabled = q.objectEnabled === true
-        p.objectShape = sessionChoice(q.objectShape, ["box", "sphere"], p.objectShape)
-        p.objectCenterX = sessionNumber(q.objectCenterX, p.objectCenterX, -100000, 100000)
-        p.objectCenterY = sessionNumber(q.objectCenterY, p.objectCenterY, -1000, 1000)
-        p.objectBaseZ = sessionNumber(q.objectBaseZ, p.objectBaseZ, 0, 5000)
-        p.objectFoundation = q.objectFoundation === true
-        p.objectSizeX = sessionNumber(q.objectSizeX, p.objectSizeX, 0.1, 5000)
-        p.objectSizeY = sessionNumber(q.objectSizeY, p.objectSizeY, 0.1, 5000)
-        p.objectSizeZ = sessionNumber(q.objectSizeZ, p.objectSizeZ, 0.1, 5000)
-        p.objectYawDeg = sessionNumber(q.objectYawDeg, p.objectYawDeg, -180, 180)
-        p.objectRadius = sessionNumber(q.objectRadius, p.objectRadius, 0.1, 2500)
-        p.objectEpsR = sessionNumber(q.objectEpsR, p.objectEpsR, 1.01, 100)
-        p.objectSigma = sessionNumber(q.objectSigma, p.objectSigma, 0, 10)
-        p.objectOpaque = q.objectOpaque === true
-        // Старые сеансы без ключа означают один прямой проход.
-        p.objectReflectionPasses = sessionInteger(q.objectReflectionPasses, 1, 1, 3)
+        const objectDefaults = window.objectRecordFromP()
+        let sessionObjects = []
+        if (q.objects && q.objects.length > 0) {
+            for (let i = 0; i < q.objects.length; ++i)
+                sessionObjects.push(window.sessionObject(q.objects[i], objectDefaults))
+        } else {
+            sessionObjects.push(window.sessionObject(q, objectDefaults))
+        }
+        p.objects = sessionObjects
+        window.activeObjectIndex = 0
+        p.objectsRevision += 1
+        const firstObject = sessionObjects[0]
+        window.loadingObject = true
+        p.objectEnabled = firstObject.enabled
+        p.objectShape = firstObject.shape
+        p.objectCenterX = firstObject.centerX
+        p.objectCenterY = firstObject.centerY
+        p.objectBaseZ = firstObject.baseZ
+        p.objectFoundation = firstObject.foundation
+        p.objectSizeX = firstObject.sizeX
+        p.objectSizeY = firstObject.sizeY
+        p.objectSizeZ = firstObject.sizeZ
+        p.objectYawDeg = firstObject.yawDeg
+        p.objectRadius = firstObject.radius
+        p.objectEpsR = firstObject.epsR
+        p.objectSigma = firstObject.sigma
+        p.objectOpaque = firstObject.opaque
+        p.objectReflectionPasses = firstObject.reflectionPasses
+        window.loadingObject = false
         p.pmlWidth = sessionInteger(q.pmlWidth, p.pmlWidth, 0, 48)
         p.pmlStrength = sessionNumber(q.pmlStrength, p.pmlStrength, 0.5, 30)
         // Авто PML включено по умолчанию: отсутствие ключа в старом сеансе
@@ -1235,6 +1279,163 @@ ApplicationWindow {
     // разорвал), поэтому при программном изменении p обновляем их явно:
     // здесь — полная синхронизация после сеанса/сброса, ниже — точечно на
     // каждое изменение свойства.
+    // Записи списка объектов: плоские ключи p.object*, но без префикса.
+    function objectRecordFromP() {
+        return {
+            "enabled": p.objectEnabled,
+            "shape": p.objectShape,
+            "centerX": p.objectCenterX,
+            "centerY": p.objectCenterY,
+            "baseZ": p.objectBaseZ,
+            "foundation": p.objectFoundation,
+            "sizeX": p.objectSizeX,
+            "sizeY": p.objectSizeY,
+            "sizeZ": p.objectSizeZ,
+            "yawDeg": p.objectYawDeg,
+            "radius": p.objectRadius,
+            "epsR": p.objectEpsR,
+            "sigma": p.objectSigma,
+            "opaque": p.objectOpaque,
+            "reflectionPasses": p.objectReflectionPasses
+        }
+    }
+
+    function loadObjectIntoP(o) {
+        if (!o)
+            return
+        window.loadingObject = true
+        try {
+            p.objectEnabled = o.enabled === true
+            p.objectShape = o.shape === "sphere" ? "sphere" : "box"
+            p.objectCenterX = Number(o.centerX)
+            p.objectCenterY = Number(o.centerY)
+            p.objectBaseZ = Number(o.baseZ)
+            p.objectFoundation = o.foundation === true
+            p.objectSizeX = Number(o.sizeX)
+            p.objectSizeY = Number(o.sizeY)
+            p.objectSizeZ = Number(o.sizeZ)
+            p.objectYawDeg = Number(o.yawDeg)
+            p.objectRadius = Number(o.radius)
+            p.objectEpsR = Number(o.epsR)
+            p.objectSigma = Number(o.sigma)
+            p.objectOpaque = o.opaque === true
+            p.objectReflectionPasses = Math.max(1, Math.min(3,
+                Math.round(Number(o.reflectionPasses))))
+        } finally {
+            window.loadingObject = false
+        }
+    }
+
+    function storeActiveObject() {
+        const rec = window.objectRecordFromP()
+        if (!p.objects || p.objects.length === 0) {
+            p.objects = [rec]
+            window.activeObjectIndex = 0
+            return
+        }
+        const idx = Math.max(0, Math.min(window.activeObjectIndex, p.objects.length - 1))
+        const arr = p.objects.slice()
+        arr[idx] = rec
+        p.objects = arr
+    }
+
+    // Список для backend/3D: активный объект берётся из p.object* (он мог
+    // быть только что изменён), остальные — из сохранённых записей.
+    function objectsForParams() {
+        const base = (p.objects && p.objects.length > 0)
+                     ? p.objects : [window.objectRecordFromP()]
+        const arr = base.slice()
+        const idx = Math.max(0, Math.min(window.activeObjectIndex, arr.length - 1))
+        arr[idx] = window.objectRecordFromP()
+        return arr
+    }
+
+    function loadObjectAt(index) {
+        if (!p.objects || index < 0 || index >= p.objects.length)
+            return
+        if (index !== window.activeObjectIndex)
+            window.storeActiveObject()
+        window.activeObjectIndex = index
+        window.loadObjectIntoP(p.objects[index])
+        p.objectsRevision += 1
+        syncParamControls()
+    }
+
+    function addObject() {
+        window.storeActiveObject()
+        const rec = {
+            "enabled": true,
+            "shape": "box",
+            "centerX": p.xMax * 0.5,
+            "centerY": 0.0,
+            "baseZ": 0.0,
+            "foundation": false,
+            "sizeX": 20.0,
+            "sizeY": 16.0,
+            "sizeZ": 15.0,
+            "yawDeg": 0.0,
+            "radius": 8.0,
+            "epsR": 4.0,
+            "sigma": 0.001,
+            "opaque": false,
+            "reflectionPasses": 1
+        }
+        const arr = p.objects.slice()
+        arr.push(rec)
+        p.objects = arr
+        window.activeObjectIndex = arr.length - 1
+        window.loadObjectIntoP(rec)
+        p.objectsRevision += 1
+        syncParamControls()
+    }
+
+    function removeActiveObject() {
+        if (!p.objects || p.objects.length <= 1)
+            return
+        const arr = p.objects.slice()
+        const idx = Math.max(0, Math.min(window.activeObjectIndex, arr.length - 1))
+        arr.splice(idx, 1)
+        p.objects = arr
+        window.activeObjectIndex = Math.max(0, Math.min(idx, arr.length - 1))
+        window.loadObjectIntoP(arr[window.activeObjectIndex])
+        p.objectsRevision += 1
+        syncParamControls()
+    }
+
+    // Нормализация объекта из сеанса: новые записи списка (короткие ключи)
+    // и старый одиночный формат (плоские object* в корне params).
+    function sessionObject(item, fallback) {
+        const o = item || ({})
+        const d = fallback || ({})
+        const pick = function(shortKey, longKey) {
+            if (o[shortKey] !== undefined)
+                return o[shortKey]
+            if (o[longKey] !== undefined)
+                return o[longKey]
+            if (d[shortKey] !== undefined)
+                return d[shortKey]
+            return d[longKey]
+        }
+        return {
+            "enabled": pick("enabled", "objectEnabled") === true,
+            "shape": sessionChoice(pick("shape", "objectShape"), ["box", "sphere"], "box"),
+            "centerX": sessionNumber(pick("centerX", "objectCenterX"), 90.0, -100000, 100000),
+            "centerY": sessionNumber(pick("centerY", "objectCenterY"), 0.0, -1000, 1000),
+            "baseZ": sessionNumber(pick("baseZ", "objectBaseZ"), 0.0, 0, 5000),
+            "foundation": pick("foundation", "objectFoundation") === true,
+            "sizeX": sessionNumber(pick("sizeX", "objectSizeX"), 20.0, 0.1, 5000),
+            "sizeY": sessionNumber(pick("sizeY", "objectSizeY"), 16.0, 0.1, 5000),
+            "sizeZ": sessionNumber(pick("sizeZ", "objectSizeZ"), 15.0, 0.1, 5000),
+            "yawDeg": sessionNumber(pick("yawDeg", "objectYawDeg"), 0.0, -180, 180),
+            "radius": sessionNumber(pick("radius", "objectRadius"), 8.0, 0.1, 2500),
+            "epsR": sessionNumber(pick("epsR", "objectEpsR"), 4.0, 1.01, 100),
+            "sigma": sessionNumber(pick("sigma", "objectSigma"), 0.001, 0, 10),
+            "opaque": pick("opaque", "objectOpaque") === true,
+            "reflectionPasses": sessionInteger(
+                pick("reflectionPasses", "objectReflectionPasses"), 1, 1, 3)
+        }
+    }
+
     function syncParamControls() {
         frequencyParam.value = p.frequencyMHz
         antennaHeightParam.value = p.antennaHeight
@@ -1258,6 +1459,8 @@ ApplicationWindow {
         earthM0Param.value = p.earthM0
         epsParam.value = p.epsR
         sigmaParam.value = p.groundSigma
+        objectSelector.currentIndex = Math.max(
+            0, Math.min(window.activeObjectIndex, Math.max(0, p.objects.length - 1)))
         objectEnabledBox.checked = p.objectEnabled
         objectShapeCombo.currentIndex = p.objectShape === "sphere" ? 1 : 0
         objectCenterXParam.value = p.objectCenterX
@@ -2583,8 +2786,53 @@ ApplicationWindow {
 
                         Section {
                             id: objectSection
-                            title: "Объект"
+                            title: "Объекты"
                             warning: window.objectAdviceNote
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 8
+
+                                Label {
+                                    text: "Объект:"
+                                    color: "#c7ced8"
+                                    font.pixelSize: 11
+                                    Layout.alignment: Qt.AlignVCenter
+                                }
+
+                                ComboBox {
+                                    id: objectSelector
+                                    Layout.fillWidth: true
+                                    Layout.minimumWidth: 180
+                                    font.pixelSize: 12
+                                    wheelEnabled: false
+                                    model: (p.objects || []).map(function(o, i) {
+                                        return "Объект " + (i + 1)
+                                               + (o && o.enabled === false ? " (выкл.)" : "")
+                                    })
+                                    currentIndex: Math.min(window.activeObjectIndex,
+                                                           Math.max(0, p.objects.length - 1))
+                                    onActivated: (index) => window.loadObjectAt(index)
+                                }
+                            }
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 8
+
+                                Item { Layout.fillWidth: true }
+
+                                Button {
+                                    text: "Добавить"
+                                    onClicked: window.addObject()
+                                }
+
+                                Button {
+                                    text: "Удалить"
+                                    enabled: p.objects.length > 1
+                                    onClicked: window.removeActiveObject()
+                                }
+                            }
 
                             RowLayout {
                                 Layout.fillWidth: true

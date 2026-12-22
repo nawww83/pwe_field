@@ -46,10 +46,11 @@ struct GridBlock {
 
     double k0Block = 0.0;
 
-    // s — целочисленный фактор уточнения (1 — базовая сетка). objectHere —
-    // будет ли этот блок считать шаги внутри объекта (тогда заранее
-    // выделяются буферы объекта).
-    void setup(const SolverConfig& base, int s, bool objectHere, double k0);
+    // s — целочисленный фактор уточнения (1 — базовая сетка). Буферы
+    // объектов выделяются заранее, если блок может считать шаги с
+    // непрозрачными (withOpaque) или диэлектрическими (withDielectric)
+    // объектами.
+    void setup(const SolverConfig& base, int s, bool withOpaque, bool withDielectric, double k0);
 
     // Производные рельефа по Y на текущем шаге марша (как в исходном
     // решателе): сглаживание h(y), затем hy и hyy конечными разностями.

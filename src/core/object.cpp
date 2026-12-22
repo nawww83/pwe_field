@@ -50,6 +50,7 @@ ObjectGeometry prepareObject(const ObjectConfig& obj, const TerrainConfig& terra
     g.epsR = obj.epsR;
     g.sigma = obj.sigma;
     g.opaque = obj.opaque;
+    g.reflectionPasses = obj.reflectionPasses;
 
     const double f = (std::isfinite(frequencyHz) && frequencyHz > 0.0) ? frequencyHz : 1.0;
     const double k0 = 2.0 * kPi * f / kSpeedOfLight;
@@ -76,6 +77,7 @@ ObjectGeometry prepareObject(const ObjectConfig& obj, const TerrainConfig& terra
     g.halfY = 0.5 * std::max(obj.sizeY, 0.0);
     g.halfZ = 0.5 * std::max(obj.sizeZ, 0.0);
     const double yaw = obj.yawDeg * kPi / 180.0;
+    g.yawDeg = obj.yawDeg;
     g.cosYaw = std::cos(yaw);
     g.sinYaw = std::sin(yaw);
     g.zBase = hCenter + obj.baseZ; // абсолютная нижняя грань в центре
@@ -137,7 +139,9 @@ bool objectContains(const ObjectGeometry& g, double x, double y, double z, doubl
     return z >= bottom - 1.0e-12 && z <= g.zTop + 1.0e-12;
 }
 
-ObjectRefinement planObjectRefinement(const SolverConfig& cfg, const ObjectGeometry& g)
+namespace {
+
+ObjectRefinement planSingleObjectRefinement(const SolverConfig& cfg, const ObjectGeometry& g)
 {
     ObjectRefinement out;
     if (!g.enabled)
@@ -152,12 +156,11 @@ ObjectRefinement planObjectRefinement(const SolverConfig& cfg, const ObjectGeome
 
     const double lambda = kSpeedOfLight / std::max(cfg.frequencyHz, 1.0e-9);
     double req = 1.0;
-    if (!cfg.object.opaque) {
+    if (!g.opaque) {
         // Внутри диэлектрика длина волны λ/n: шаг должен быть не больше
         // λ/(10·n). n берётся по модулю комплексной ε, чтобы потери тоже
         // учитывались в оценке длины волны.
-        const double omega = 2.0 * kPi * cfg.frequencyHz;
-        const Complex eps(cfg.object.epsR, cfg.object.sigma / (omega * kEps0));
+        const Complex eps = g.n2minus1 + Complex(1.0, 0.0);
         const double n = std::sqrt(std::max(std::abs(eps), 1.0e-12));
         const double limit = lambda / (10.0 * n);
         req = std::max(req, hmax / limit);
@@ -183,6 +186,58 @@ ObjectRefinement planObjectRefinement(const SolverConfig& cfg, const ObjectGeome
     // сеткой. Фактический фактор дополнительно ограничивается памятью.
     constexpr int kMaxRefineScale = 4;
     int s = std::min(need, kMaxRefineScale);
+    const long long baseCells =
+        static_cast<long long>(cfg.grid.ny) * static_cast<long long>(cfg.grid.nz);
+    auto fits = [&](int cand) {
+        if (cand <= 1)
+            return true;
+        const long long fny = static_cast<long long>(cfg.grid.ny) * cand;
+        const long long fnz = static_cast<long long>(cfg.grid.nz) * cand;
+        if (cfg.maxGridNy > 0 && fny > cfg.maxGridNy)
+            return false;
+        if (cfg.maxGridNz > 0 && fnz > cfg.maxGridNz)
+            return false;
+        if (cfg.maxCells > 0 && baseCells + fny * fnz > cfg.maxCells)
+            return false;
+        return true;
+    };
+    while (s > 1 && !fits(s))
+        s >>= 1;
+    out.scale = s;
+    out.limited = (s < out.requiredScale);
+    out.active = (s > 1);
+    return out;
+}
+
+} // namespace
+
+ObjectRefinement planObjectRefinement(const SolverConfig& cfg, const ObjectGeometry& g)
+{
+    return planSingleObjectRefinement(cfg, g);
+}
+
+ObjectRefinement planObjectRefinement(const SolverConfig& cfg,
+                                      const std::vector<ObjectGeometry>& objects)
+{
+    ObjectRefinement out;
+    std::vector<ObjectGeometry> active;
+    for (const ObjectGeometry& g : objects) {
+        if (!g.enabled)
+            continue;
+        if (!(g.maxX > cfg.x0 && g.minX < cfg.xMax))
+            continue;
+        active.push_back(g);
+        const ObjectRefinement one = planSingleObjectRefinement(cfg, g);
+        out.requiredScale = std::max(out.requiredScale, one.requiredScale);
+    }
+    if (active.empty() || out.requiredScale <= 1)
+        return out;
+
+    // Один уточнённый блок используется на всех объектах, поэтому фактор
+    // общий — максимальный из требуемых. Проверка пределов та же, что для
+    // одиночного объекта (см. planSingleObjectRefinement).
+    constexpr int kMaxRefineScale = 4;
+    int s = std::min(out.requiredScale, kMaxRefineScale);
     const long long baseCells =
         static_cast<long long>(cfg.grid.ny) * static_cast<long long>(cfg.grid.nz);
     auto fits = [&](int cand) {
@@ -290,8 +345,8 @@ Vec3 objectNormal(const ObjectGeometry& g, double x, double y, double z, double 
         local = Vec3{0.0, 0.0, (w >= 0.0) ? 1.0 : -1.0};
 
     // Поворот из собственных осей (u, v, z) обратно в физические (x, y, z).
-    return Vec3{g.cosYaw * local.x - g.sinYaw * local.y,
-                g.sinYaw * local.x + g.cosYaw * local.y, local.z};
+    return Vec3{g.cosYaw * local.x - g.sinYaw * local.y, g.sinYaw * local.x + g.cosYaw * local.y,
+                local.z};
 }
 
 Complex objectReflectionCoeff(const ObjectGeometry& g, Polarization polarization,

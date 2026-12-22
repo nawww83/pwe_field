@@ -12,7 +12,8 @@
 namespace pwe {
 namespace detail {
 
-void GridBlock::setup(const SolverConfig& base, int s, bool objectHere, double k0)
+void GridBlock::setup(const SolverConfig& base, int s, bool withOpaque, bool withDielectric,
+                      double k0)
 {
     k0Block = k0;
     cfg = base;
@@ -62,11 +63,9 @@ void GridBlock::setup(const SolverConfig& base, int s, bool objectHere, double k
                               std::vector<Complex>(static_cast<size_t>(ny)));
         scratch.lineYBuf.assign(static_cast<size_t>(maxWorkers),
                                 std::vector<Complex>(static_cast<size_t>(ny)));
-        if (objectHere) {
-            if (cfg.object.opaque)
-                scratch.objectMask.assign(cells, 0.0f);
-            else
-                scratch.objectV.assign(cells, Complex(0.0, 0.0));
+        if (withOpaque || withDielectric) {
+            scratch.objectMask.assign(cells, 0.0f);
+            scratch.objectV.assign(cells, Complex(0.0, 0.0));
             scratch.objectFrac.assign(cells, 0.0f);
         }
     }

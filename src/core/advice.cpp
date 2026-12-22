@@ -249,37 +249,61 @@ SolverAdvice adviseSolver(const SolverConfig& cfg)
     // разрешать хотя бы λ/(10·n). Ограничения на шаг по X нет: ПУ считает
     // медленно меняющуюся комплексную амплитуду, а объёмный член в схеме
     // Кранка–Николсона безусловно устойчив при любом dx.
-    if (cfg.object.enabled) {
-        const ObjectGeometry g = prepareObject(cfg.object, cfg.terrain, cfg.frequencyHz);
-        if (g.enabled) {
-            const ObjectRefinement refine = planObjectRefinement(cfg, g);
+    {
+        std::vector<ObjectGeometry> objects;
+        for (const ObjectConfig& oc : enabledObjectConfigs(cfg)) {
+            ObjectGeometry g = prepareObject(oc, cfg.terrain, cfg.frequencyHz);
+            if (!g.enabled)
+                continue;
+            objects.push_back(g);
+        }
+        adv.objectCount = static_cast<int>(objects.size());
+        if (!objects.empty()) {
+            const ObjectRefinement refine = planObjectRefinement(cfg, objects);
             adv.objectAutoRefineRequired = refine.requiredScale;
             adv.objectAutoRefineFactor = refine.scale;
             adv.objectAutoRefineLimited = refine.limited;
-            adv.objectReflectionPasses =
-                (cfg.object.reflectionPasses > 1) ? cfg.object.reflectionPasses : 1;
-            adv.objectReflectionTimeMultiplier =
-                reflectionTimeMultiplier(adv.objectReflectionPasses, true);
+
             const double omega = 2.0 * kPi * cfg.frequencyHz;
-            const Complex eps(cfg.object.epsR, cfg.object.sigma / (omega * kEps0));
-            const double n = std::sqrt(std::max(std::abs(eps), 1.0e-12));
-            adv.objectCellLimitM = lambda / (10.0 * n);
-            if (!cfg.object.opaque) {
-                const double hCell = std::max(cfg.grid.dy, cfg.grid.dz);
-                adv.objectResolutionLow = hCell > adv.objectCellLimitM * (1.0 + 1.0e-9);
-            }
+            const double hCell = std::max(cfg.grid.dy, cfg.grid.dz);
             const double physYMin = (static_cast<double>(crop) - cfg.grid.ny / 2.0) * cfg.grid.dy;
             const double physYMax =
                 (static_cast<double>(cfg.grid.ny - crop - 1) - cfg.grid.ny / 2.0) * cfg.grid.dy;
-            const double hCenter = sampleTerrain(cfg.terrain, g.centerX, g.centerY).h;
-            const bool overlapsX = g.maxX > cfg.x0 && g.minX < cfg.xMax;
-            const bool overlapsY = g.maxY > physYMin && g.minY < physYMax;
-            const bool belowGround = g.maxZ < 0.0;
-            const bool aboveTop = g.minZ > hCenter + adv.physicalTopZM + 1.0e-9;
-            adv.objectOutsidePhysical = !overlapsX || !overlapsY || belowGround || aboveTop;
-            const bool sideInPml = overlapsY && (g.minY < physYMin || g.maxY > physYMax);
-            const bool topInPml = g.maxZ > hCenter + adv.physicalTopZM + 1.0e-9;
-            adv.objectInPml = !adv.objectOutsidePhysical && (sideInPml || topInPml);
+
+            bool anyOutside = false;
+            bool anyPml = false;
+            int maxPasses = 1;
+            for (const ObjectGeometry& g : objects) {
+                maxPasses = std::max(maxPasses, g.reflectionPasses);
+                if (!g.opaque) {
+                    const Complex eps = g.n2minus1 + Complex(1.0, 0.0);
+                    const double n = std::sqrt(std::max(std::abs(eps), 1.0e-12));
+                    const double limit = lambda / (10.0 * n);
+                    if (adv.objectCellLimitM <= 0.0)
+                        adv.objectCellLimitM = limit;
+                    else
+                        adv.objectCellLimitM = std::min(adv.objectCellLimitM, limit);
+                    if (hCell > limit * (1.0 + 1.0e-9))
+                        adv.objectResolutionLow = true;
+                }
+                const double hCenter = sampleTerrain(cfg.terrain, g.centerX, g.centerY).h;
+                const bool overlapsX = g.maxX > cfg.x0 && g.minX < cfg.xMax;
+                const bool overlapsY = g.maxY > physYMin && g.minY < physYMax;
+                const bool belowGround = g.maxZ < 0.0;
+                const bool aboveTop = g.minZ > hCenter + adv.physicalTopZM + 1.0e-9;
+                const bool outside = !overlapsX || !overlapsY || belowGround || aboveTop;
+                if (outside)
+                    anyOutside = true;
+                const bool sideInPml = overlapsY && (g.minY < physYMin || g.maxY > physYMax);
+                const bool topInPml = g.maxZ > hCenter + adv.physicalTopZM + 1.0e-9;
+                if (!outside && (sideInPml || topInPml))
+                    anyPml = true;
+            }
+            adv.objectOutsidePhysical = anyOutside;
+            adv.objectInPml = anyPml;
+            adv.objectReflectionPasses = (maxPasses > 1) ? std::min(maxPasses, 3) : 1;
+            adv.objectReflectionTimeMultiplier =
+                reflectionTimeMultiplier(adv.objectReflectionPasses, true);
         }
     }
 

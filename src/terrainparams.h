@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <vector>
 
 namespace terrainparams {
 
@@ -149,7 +150,7 @@ inline pwe::TerrainConfig config(const QVariantMap& p)
 
 // Крупный объект в области расчёта — те же ключи и значения по умолчанию,
 // что разбирает backend, чтобы 3D-вид показывал ровно то, что считается.
-inline pwe::ObjectConfig objectConfig(const QVariantMap& p)
+inline pwe::ObjectConfig objectConfig(const QVariantMap& p, int defaultPasses = 1)
 {
     pwe::ObjectConfig c;
     c.enabled = flag(p, "objectEnabled", false);
@@ -168,8 +169,83 @@ inline pwe::ObjectConfig objectConfig(const QVariantMap& p)
     c.epsR = number(p, "objectEpsR", 4.0);
     c.sigma = number(p, "objectSigma", 0.001);
     c.opaque = flag(p, "objectOpaque", false);
-    c.reflectionPasses = std::clamp(integer(p, "objectReflectionPasses", 1), 1, 3);
+    c.reflectionPasses = std::clamp(integer(p, "objectReflectionPasses", defaultPasses), 1, 3);
     return c;
+}
+
+// Один объект из списка "objects": ключи элемента — без префикса object
+// (enabled, shape, centerX, ...). Также принимаются и полные object*-ключи,
+// если элемент сохранён старой версией.
+inline pwe::ObjectConfig objectConfigFromItem(const QVariantMap& item, int defaultPasses)
+{
+    pwe::ObjectConfig c;
+    auto num = [&](const char* shortKey, const char* longKey, double def) {
+        if (item.contains(QString::fromLatin1(shortKey)))
+            return number(item, shortKey, def);
+        return number(item, longKey, def);
+    };
+    auto intVal = [&](const char* shortKey, const char* longKey, int def) {
+        if (item.contains(QString::fromLatin1(shortKey)))
+            return integer(item, shortKey, def);
+        return integer(item, longKey, def);
+    };
+    auto str = [&](const char* shortKey, const char* longKey, const QString& def) {
+        if (item.contains(QString::fromLatin1(shortKey)))
+            return text(item, shortKey, def);
+        return text(item, longKey, def);
+    };
+    auto boolVal = [&](const char* shortKey, const char* longKey, bool def) {
+        if (item.contains(QString::fromLatin1(shortKey)))
+            return flag(item, shortKey, def);
+        return flag(item, longKey, def);
+    };
+    c.enabled = boolVal("enabled", "objectEnabled", false);
+    c.shape = (str("shape", "objectShape", QStringLiteral("box")) == QStringLiteral("sphere"))
+                  ? pwe::ObjectShape::Sphere
+                  : pwe::ObjectShape::Box;
+    c.centerX = num("centerX", "objectCenterX", 90.0);
+    c.centerY = num("centerY", "objectCenterY", 0.0);
+    c.baseZ = num("baseZ", "objectBaseZ", 0.0);
+    c.terrainFoundation = boolVal("foundation", "objectFoundation", false);
+    c.sizeX = num("sizeX", "objectSizeX", 20.0);
+    c.sizeY = num("sizeY", "objectSizeY", 16.0);
+    c.sizeZ = num("sizeZ", "objectSizeZ", 15.0);
+    c.yawDeg = num("yawDeg", "objectYawDeg", 0.0);
+    c.radius = num("radius", "objectRadius", 8.0);
+    c.epsR = num("epsR", "objectEpsR", 4.0);
+    c.sigma = num("sigma", "objectSigma", 0.001);
+    c.opaque = boolVal("opaque", "objectOpaque", false);
+    c.reflectionPasses =
+        std::clamp(intVal("reflectionPasses", "objectReflectionPasses", defaultPasses), 1, 3);
+    return c;
+}
+
+// Список крупных объектов. Если в параметрах есть ключ "objects" (список
+// объектов), он главный; иначе берётся прежний одиночный набор плоских
+// ключей object*. Пустой список означает отсутствие объектов (возвращается
+// один выключенный объект, чтобы cfg.objects оставался непустым).
+inline std::vector<pwe::ObjectConfig> objectConfigs(const QVariantMap& p, int defaultPasses = 1)
+{
+    const auto it = p.constFind(QStringLiteral("objects"));
+    if (it != p.constEnd()) {
+        const QVariantList list = it->toList();
+        std::vector<pwe::ObjectConfig> out;
+        out.reserve(static_cast<size_t>(std::max<qsizetype>(list.size(), 1)));
+        for (const QVariant& entry : list) {
+            const QVariantMap item = entry.toMap();
+            if (item.isEmpty())
+                continue;
+            out.push_back(objectConfigFromItem(item, defaultPasses));
+        }
+        if (out.empty()) {
+            pwe::ObjectConfig off;
+            off.enabled = false;
+            off.reflectionPasses = 1;
+            out.push_back(off);
+        }
+        return out;
+    }
+    return {objectConfig(p, defaultPasses)};
 }
 
 } // namespace terrainparams

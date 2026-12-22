@@ -604,27 +604,11 @@ bool FieldBackend::configFromParams(const QVariantMap& params, pwe::SolverConfig
                            ? pwe::Polarization::Vertical
                            : pwe::Polarization::Horizontal;
 
-    // Крупный объект в области расчёта (см. src/core/object.hpp): объёмное
-    // включение с электрофизическими свойствами или непрозрачная маска.
-    cfg.object.enabled = paramInt(params, "objectEnabled", 0) != 0;
-    cfg.object.shape =
-        (paramString(params, "objectShape", QStringLiteral("box")) == QStringLiteral("sphere"))
-            ? pwe::ObjectShape::Sphere
-            : pwe::ObjectShape::Box;
-    cfg.object.centerX = paramDouble(params, "objectCenterX", 90.0);
-    cfg.object.centerY = paramDouble(params, "objectCenterY", 0.0);
-    cfg.object.baseZ = paramDouble(params, "objectBaseZ", 0.0);
-    cfg.object.terrainFoundation = paramInt(params, "objectFoundation", 0) != 0;
-    cfg.object.sizeX = paramDouble(params, "objectSizeX", 20.0);
-    cfg.object.sizeY = paramDouble(params, "objectSizeY", 16.0);
-    cfg.object.sizeZ = paramDouble(params, "objectSizeZ", 15.0);
-    cfg.object.yawDeg = paramDouble(params, "objectYawDeg", 0.0);
-    cfg.object.radius = paramDouble(params, "objectRadius", 8.0);
-    cfg.object.epsR = paramDouble(params, "objectEpsR", 4.0);
-    cfg.object.sigma = paramDouble(params, "objectSigma", 0.001);
-    cfg.object.opaque = paramInt(params, "objectOpaque", 0) != 0;
-    cfg.object.reflectionPasses =
-        std::clamp(paramInt(params, "objectReflectionPasses", m_objectReflectionPasses), 1, 3);
+    // Крупные объекты в области расчёта (см. src/core/object.hpp): объёмные
+    // включения с электрофизическими свойствами или непрозрачные маски.
+    // Список "objects" главный; старые плоские ключи object* дают один объект.
+    cfg.objects = terrainparams::objectConfigs(params, m_objectReflectionPasses);
+    cfg.object = cfg.objects.front();
 
     // Пределы авто-уточнения сетки внутри объекта: суммарно базовая и
     // уточнённая сетки должны оставаться в бюджете по числу ячеек.
@@ -729,10 +713,13 @@ void FieldBackend::start(const QVariantMap& params)
     const long long cells = static_cast<long long>(std::max(cfg.grid.ny, 0)) *
                             static_cast<long long>(std::max(cfg.grid.nz, 0));
     const long long sliceCount = static_cast<long long>(cfg.sliceRanges.size());
+    double objectBytes = 0.0;
+    for (const pwe::ObjectConfig& oc : pwe::enabledObjectConfigs(cfg))
+        objectBytes += static_cast<double>(cells) * (oc.opaque ? 4.0 : 16.0);
     const double totalBytes =
         static_cast<double>(cells) *
             (kBytesPerCell + kBytesPerSliceCell * static_cast<double>(sliceCount)) +
-        (cfg.object.enabled ? static_cast<double>(cells) * (cfg.object.opaque ? 4.0 : 16.0) : 0.0);
+        objectBytes;
     if (cells > m_maxCells) {
         setStatus(QStringLiteral("Расчёт не запущен"));
         setErrorText(QStringLiteral("Сетка %1 × %2 = %3 ячеек превышает предел по памяти "
@@ -775,11 +762,19 @@ void FieldBackend::start(const QVariantMap& params)
            << ", анимация=" << (paramInt(params, "liveMap", 1) != 0 ? 1 : 0);
         if (!newTerrainFileName.isEmpty())
             os << ", файл высот: " << newTerrainFileName.toStdString();
-        if (cfg.object.enabled) {
-            os << ", объект="
-               << (cfg.object.shape == pwe::ObjectShape::Sphere ? "сфера" : "параллелепипед")
-               << (cfg.object.opaque ? " (непрозрачный)" : "") << " в (" << cfg.object.centerX
-               << ", " << cfg.object.centerY << ")";
+        const std::vector<pwe::ObjectConfig> logObjects = pwe::enabledObjectConfigs(cfg);
+        if (logObjects.size() == 1) {
+            const pwe::ObjectConfig& oc = logObjects.front();
+            os << ", объект=" << (oc.shape == pwe::ObjectShape::Sphere ? "сфера" : "параллелепипед")
+               << (oc.opaque ? " (непрозрачный)" : "") << " в (" << oc.centerX << ", " << oc.centerY
+               << ")";
+        } else if (!logObjects.empty()) {
+            os << ", объектов=" << logObjects.size() << ":";
+            for (const pwe::ObjectConfig& oc : logObjects) {
+                os << " " << (oc.shape == pwe::ObjectShape::Sphere ? "сфера" : "параллелепипед")
+                   << (oc.opaque ? " (непрозрачный)" : "") << " в (" << oc.centerX << ", "
+                   << oc.centerY << ");";
+            }
         }
         if (m_budgetBytes > 0.0)
             os << ", бюджет ОЗУ=" << formatBytes(m_budgetBytes).toStdString();
@@ -1284,9 +1279,16 @@ QVariantMap FieldBackend::suggestGrid(const QVariantMap& params) const
     // то есть вчетверо увеличивает число ячеек и время расчёта. Звон от
     // источника отражения снят консервативным переносом (см. solver.cpp), а
     // не мелким шагом. Переменные нужны и ниже — для оценки времени.
-    const bool objectEnabled = paramInt(params, "objectEnabled", 0) != 0;
-    const int reflectionPasses =
-        std::clamp(paramInt(params, "objectReflectionPasses", m_objectReflectionPasses), 1, 3);
+    const std::vector<pwe::ObjectConfig> sgObjects =
+        terrainparams::objectConfigs(params, m_objectReflectionPasses);
+    bool objectEnabled = false;
+    int reflectionPasses = 1;
+    for (const pwe::ObjectConfig& oc : sgObjects) {
+        if (!oc.enabled)
+            continue;
+        objectEnabled = true;
+        reflectionPasses = std::max(reflectionPasses, std::clamp(oc.reflectionPasses, 1, 3));
+    }
     if (objectEnabled && reflectionPasses > 1 && q.gridDiv > 5.0) {
         dyTarget = std::min(dyTarget, lambda / 5.0);
         dzTarget = std::min(dzTarget, lambda / 5.0);
@@ -1762,7 +1764,13 @@ QVariantMap FieldBackend::advise(const QVariantMap& params) const
     // панели, а не в общем предупреждении решателя.
     QStringList objectLines;
     QStringList objectInfoLines;
-    if (cfg.object.enabled) {
+    const std::vector<pwe::ObjectConfig> advObjects = pwe::enabledObjectConfigs(cfg);
+    if (!advObjects.empty()) {
+        if (a.objectCount > 1) {
+            objectInfoLines << QStringLiteral("Включено объектов: %1 — поле, автоуточнение сетки и "
+                                              "отражения учитывают все объекты списка.")
+                                   .arg(a.objectCount);
+        }
         if (a.objectAutoRefineFactor > 1 || a.objectAutoRefineRequired > 1) {
             if (a.objectAutoRefineFactor > 1) {
                 const int f = a.objectAutoRefineFactor;
@@ -1790,7 +1798,12 @@ QVariantMap FieldBackend::advise(const QVariantMap& params) const
             objectLines << QStringLiteral("Объект не попадает в видимую область расчёта: "
                                           "проверьте центр, размеры, высоту и дальность xMax.");
         }
-        if (cfg.object.terrainFoundation && cfg.object.shape == pwe::ObjectShape::Box) {
+        bool anyFoundation = false;
+        for (const pwe::ObjectConfig& oc : advObjects) {
+            if (oc.terrainFoundation && oc.shape == pwe::ObjectShape::Box)
+                anyFoundation = true;
+        }
+        if (anyFoundation) {
             objectInfoLines << QStringLiteral(
                 "Фундамент по рельефу: низ объекта следует местной земле, а верх "
                 "остаётся горизонтальным на заданной отметке.");
@@ -1809,11 +1822,18 @@ QVariantMap FieldBackend::advise(const QVariantMap& params) const
                                         ? QStringLiteral("прямой + обратный")
                                         : QStringLiteral("прямой + обратный + прямой"))
                                .arg(QString::number(a.objectReflectionTimeMultiplier, 'g', 2));
-            if (a.objectReflectionPasses >= 3)
-                text += QStringLiteral(" Для одиночного объекта впереди источника проход 3 "
-                                       "часто пропускается: повторное отражение возникает, "
-                                       "только если на пути обратной волны есть грань, "
-                                       "обращённая в сторону +x.");
+            if (a.objectReflectionPasses >= 3) {
+                if (a.objectCount > 1)
+                    text += QStringLiteral(" Для нескольких объектов проход 3 возникает, "
+                                           "только если на пути обратной волны есть грань, "
+                                           "обращённая в сторону +x (например, у объекта "
+                                           "впереди другого).");
+                else
+                    text += QStringLiteral(" Для одиночного объекта впереди источника проход 3 "
+                                           "часто пропускается: повторное отражение возникает, "
+                                           "только если на пути обратной волны есть грань, "
+                                           "обращённая в сторону +x.");
+            }
             objectInfoLines << text;
         }
     }

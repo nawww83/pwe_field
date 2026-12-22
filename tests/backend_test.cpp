@@ -787,6 +787,45 @@ int main(int argc, char* argv[])
             ++failures;
         }
 
+        // Список объектов "objects" главнее плоских ключей: два объекта,
+        // у одного отражения 2 прохода — множитель времени ×1.5 и в
+        // авто-сетке, и в подсказке, хотя плоский objectEnabled = 0.
+        QVariantMap objItem1;
+        objItem1[QStringLiteral("enabled")] = true;
+        objItem1[QStringLiteral("shape")] = QStringLiteral("box");
+        objItem1[QStringLiteral("centerX")] = 90.0;
+        objItem1[QStringLiteral("centerY")] = 0.0;
+        objItem1[QStringLiteral("sizeX")] = 20.0;
+        objItem1[QStringLiteral("sizeY")] = 16.0;
+        objItem1[QStringLiteral("sizeZ")] = 15.0;
+        objItem1[QStringLiteral("epsR")] = 4.0;
+        objItem1[QStringLiteral("sigma")] = 0.0;
+        objItem1[QStringLiteral("reflectionPasses")] = 1;
+        QVariantMap objItem2 = objItem1;
+        objItem2[QStringLiteral("centerX")] = 140.0;
+        objItem2[QStringLiteral("reflectionPasses")] = 2;
+        QVariantList objList;
+        objList << objItem1 << objItem2;
+        QVariantMap listParams = draft;
+        listParams[QStringLiteral("objectEnabled")] = 0;
+        listParams[QStringLiteral("objectReflectionPasses")] = 1;
+        listParams[QStringLiteral("objects")] = objList;
+        const QVariantMap listGrid = backend.suggestGrid(listParams);
+        const QVariantMap listAdvice = backend.advise(listParams);
+        const double listGridMult =
+            listGrid.value(QStringLiteral("reflectionTimeMultiplier")).toDouble();
+        const double listAdviceMult =
+            listAdvice.value(QStringLiteral("objectReflectionTimeMultiplier")).toDouble();
+        const QString listInfo = listAdvice.value(QStringLiteral("objectInfo")).toString();
+        const bool listOk = std::abs(listGridMult - 1.5) < 1.0e-12 &&
+                            std::abs(listAdviceMult - 1.5) < 1.0e-12 &&
+                            listInfo.contains(QStringLiteral("×1.5"));
+        if (!listOk) {
+            std::cout << "grid:    FAIL список объектов: сетка " << listGridMult << ", подсказка "
+                      << listAdviceMult << ", info=" << listInfo.toStdString() << '\n';
+            ++failures;
+        }
+
         // Крутая пирамида: авто-сетка должна уплотнить шаг под наклон.
         // Без этого шаг задаётся только лучом и высотой, и крутая грань
         // считается на слишком грубой сетке.

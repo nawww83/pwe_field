@@ -1,7 +1,7 @@
 #include "terrainviewitem.h"
 
-#include "object.hpp"
 #include "colormap.hpp"
+#include "object.hpp"
 #include "terrain.hpp"
 #include "terrainfile.h"
 #include "terrainparams.h"
@@ -142,14 +142,18 @@ void TerrainViewItem::paint(QPainter* painter)
         return;
     }
 
-    // Крупный объект показывается по тем же параметрам, что уходят в расчёт.
+    // Крупные объекты показываются по тем же параметрам, что уходят в расчёт.
     // Геометрия зависит только от рельефа и размеров; частота нужна лишь для
     // комплексной проницаемости, которую вид не рисует, но передаём настоящую.
-    const pwe::ObjectConfig objectCfg = terrainparams::objectConfig(m_params);
     const double frequencyHz =
         std::max(1.0, terrainparams::number(m_params, "frequencyMHz", 1000.0)) * 1.0e6;
-    const pwe::ObjectGeometry object = pwe::prepareObject(objectCfg, cfg, frequencyHz);
-    const bool hasObject = object.enabled;
+    std::vector<pwe::ObjectGeometry> objects;
+    for (const pwe::ObjectConfig& objectCfg : terrainparams::objectConfigs(m_params)) {
+        pwe::ObjectGeometry g = pwe::prepareObject(objectCfg, cfg, frequencyHz);
+        if (g.enabled)
+            objects.push_back(g);
+    }
+    const bool hasObjects = !objects.empty();
 
     // Источник поля: антенна стоит в начале трассы (x = 0, y = 0), её фазовый
     // центр — на высоте antennaHeight над поверхностью в этой точке.
@@ -184,9 +188,12 @@ void TerrainViewItem::paint(QPainter* painter)
     // Верх шкалы включает антенну и объект: иначе их высоту нельзя было бы
     // сравнить с неровностями поверхности — они рисовались бы в разных
     // масштабах.
-    const double zScaleMin = hasObject ? std::min(hMin, object.minZ) : hMin;
-    const double zScaleMax =
-        std::max({hMax, hAntTop, hasObject ? object.maxZ : hMax});
+    double zScaleMin = hMin;
+    double zScaleMax = std::max(hMax, hAntTop);
+    for (const pwe::ObjectGeometry& object : objects) {
+        zScaleMin = std::min(zScaleMin, object.minZ);
+        zScaleMax = std::max(zScaleMax, object.maxZ);
+    }
     // 1 м — запас для совсем плоской поверхности: иначе масштаб в подписи
     // делился бы на ноль.
     const double hRange = std::max(zScaleMax - zScaleMin, 1.0);
@@ -235,9 +242,9 @@ void TerrainViewItem::paint(QPainter* painter)
         minY = std::min(minY, p.sy);
         maxY = std::max(maxY, p.sy);
     }
-    // Объект может выступать за рельеф по высоте или стоять у края трассы —
-    // его габариты тоже входят в кадр.
-    if (hasObject) {
+    // Объекты могут выступать за рельеф по высоте или стоять у края трассы —
+    // их габариты тоже входят в кадр.
+    for (const pwe::ObjectGeometry& object : objects) {
         for (const double px : {object.minX, object.maxX}) {
             for (const double py : {object.minY, object.maxY}) {
                 for (const double pz : {object.minZ, object.maxZ}) {
@@ -329,19 +336,16 @@ void TerrainViewItem::paint(QPainter* painter)
         }
     }
 
-    // Объект: объёмная фигура в той же сортировке по глубине, что и ячейки
+    // Объекты: объёмные фигуры в той же сортировке по глубине, что и ячейки
     // рельефа, поэтому гребень перед зданием его честно перекрывает, а не
     // остаётся нарисованным поверх. Поверхности дробятся на небольшие
     // четырёхугольники: так лучше сортировка с крупными ячейками рельефа и
     // заметнее изгиб фундамента по рельефу.
-    if (hasObject) {
-        const QColor objectBase =
-            object.opaque ? QColor(186, 194, 210) : QColor(82, 190, 214);
+    for (const pwe::ObjectGeometry& object : objects) {
+        const QColor objectBase = object.opaque ? QColor(186, 194, 210) : QColor(82, 190, 214);
 
-        auto addObjectQuad = [&](const std::array<double, 3>& p0,
-                                 const std::array<double, 3>& p1,
-                                 const std::array<double, 3>& p2,
-                                 const std::array<double, 3>& p3) {
+        auto addObjectQuad = [&](const std::array<double, 3>& p0, const std::array<double, 3>& p1,
+                                 const std::array<double, 3>& p2, const std::array<double, 3>& p3) {
             const auto w0 = worldFromPhysical(p0[0], p0[1], p0[2]);
             const auto w1 = worldFromPhysical(p1[0], p1[1], p1[2]);
             const auto w2 = worldFromPhysical(p2[0], p2[1], p2[2]);
@@ -360,15 +364,13 @@ void TerrainViewItem::paint(QPainter* painter)
                 ny /= nn;
                 nz /= nn;
             }
-            const double diff =
-                nn > 1.0e-18 ? std::abs(nx * lx + ny * ly + nz * lz) : 0.0;
+            const double diff = nn > 1.0e-18 ? std::abs(nx * lx + ny * ly + nz * lz) : 0.0;
             const double shade = 0.55 + 0.45 * std::clamp(diff, 0.0, 1.0);
 
             Cell cell;
             cell.depth =
-                0.25 *
-                (project(w0[0], w0[1], w0[2]).depth + project(w1[0], w1[1], w1[2]).depth +
-                 project(w2[0], w2[1], w2[2]).depth + project(w3[0], w3[1], w3[2]).depth);
+                0.25 * (project(w0[0], w0[1], w0[2]).depth + project(w1[0], w1[1], w1[2]).depth +
+                        project(w2[0], w2[1], w2[2]).depth + project(w3[0], w3[1], w3[2]).depth);
             cell.poly << toScreen(project(w0[0], w0[1], w0[2]))
                       << toScreen(project(w1[0], w1[1], w1[2]))
                       << toScreen(project(w2[0], w2[1], w2[2]))
@@ -384,9 +386,9 @@ void TerrainViewItem::paint(QPainter* painter)
             const double hy = object.halfY;
             const double topZ = object.zTop;
             auto boxPoint = [&](double u, double v, double z) {
-                return std::array<double, 3>{
-                    object.centerX + object.cosYaw * u - object.sinYaw * v,
-                    object.centerY + object.sinYaw * u + object.cosYaw * v, z};
+                return std::array<double, 3>{object.centerX + object.cosYaw * u - object.sinYaw * v,
+                                             object.centerY + object.sinYaw * u + object.cosYaw * v,
+                                             z};
             };
             auto boxBottomAt = [&](double x, double y) {
                 if (!object.terrainFoundation)
@@ -439,8 +441,8 @@ void TerrainViewItem::paint(QPainter* painter)
                         const double z01 = b0 + (topZ - b0) * t1;
                         const double z10 = b1 + (topZ - b1) * t0;
                         const double z11 = b1 + (topZ - b1) * t1;
-                        addObjectQuad({q0[0], q0[1], z00}, {q1[0], q1[1], z10},
-                                      {q1[0], q1[1], z11}, {q0[0], q0[1], z01});
+                        addObjectQuad({q0[0], q0[1], z00}, {q1[0], q1[1], z10}, {q1[0], q1[1], z11},
+                                      {q0[0], q0[1], z01});
                     }
                 }
             };
@@ -593,47 +595,50 @@ void TerrainViewItem::paint(QPainter* painter)
     painter->setPen(kText);
     const QString title =
         cfg.kind == pwe::TerrainKind::HeightFile
-            ? (hasObject
-                   ? QStringLiteral("Поверхность h(x, y) из файла высот, объект и источник поля")
+            ? (hasObjects
+                   ? QStringLiteral("Поверхность h(x, y) из файла высот, объекты и источник поля")
                    : QStringLiteral("Поверхность h(x, y) из файла высот и источник поля"))
-            : (hasObject ? QStringLiteral("Поверхность h(x, y), объект и источник поля")
-                         : QStringLiteral("Поверхность h(x, y) и источник поля"));
+            : (hasObjects ? QStringLiteral("Поверхность h(x, y), объекты и источник поля")
+                          : QStringLiteral("Поверхность h(x, y) и источник поля"));
     painter->drawText(QRectF(16.0, 12.0, width() - 32.0, 18.0), Qt::AlignLeft | Qt::AlignVCenter,
                       title);
 
-    if (hasObject) {
-        const QString material =
-            object.opaque
-                ? QStringLiteral("непрозрачный")
-                : QStringLiteral("εr = %1, σ = %2 См/м")
-                      .arg(QString::number(object.epsR, 'g', 4),
-                           QString::number(object.sigma, 'g', 4));
+    double infoY = 32.0;
+    for (size_t oi = 0; oi < objects.size(); ++oi) {
+        const pwe::ObjectGeometry& object = objects[oi];
+        const QString prefix = objects.size() > 1 ? QStringLiteral("Объект %1: ").arg(oi + 1)
+                                                  : QStringLiteral("Объект: ");
+        const QString material = object.opaque ? QStringLiteral("непрозрачный")
+                                               : QStringLiteral("εr = %1, σ = %2 См/м")
+                                                     .arg(QString::number(object.epsR, 'g', 4),
+                                                          QString::number(object.sigma, 'g', 4));
         const QString foundation =
             (object.terrainFoundation && object.shape == pwe::ObjectShape::Box)
                 ? QStringLiteral(", фундамент по рельефу")
                 : QString();
         QString info;
         if (object.shape == pwe::ObjectShape::Sphere) {
-            info = QStringLiteral("Объект: сфера R = %1 м, центр (x = %2, y = %3, z = %4 м), %5")
-                       .arg(QString::number(object.radius, 'g', 4),
-                            QString::number(object.centerX, 'g', 5),
-                            QString::number(object.centerY, 'g', 5),
-                            QString::number(object.zBase, 'g', 5), material);
+            info = prefix + QStringLiteral("сфера R = %1 м, центр (x = %2, y = %3, z = %4 м), %5")
+                                .arg(QString::number(object.radius, 'g', 4),
+                                     QString::number(object.centerX, 'g', 5),
+                                     QString::number(object.centerY, 'g', 5),
+                                     QString::number(object.zBase, 'g', 5), material);
         } else {
-            info = QStringLiteral(
-                       "Объект: параллелепипед %1×%2×%3 м, центр (x = %4, y = %5), поворот %6°, "
-                       "%7%8")
+            info = prefix +
+                   QStringLiteral("параллелепипед %1×%2×%3 м, центр (x = %4, y = %5), поворот %6°, "
+                                  "%7%8")
                        .arg(QString::number(2.0 * object.halfX, 'g', 4),
                             QString::number(2.0 * object.halfY, 'g', 4),
                             QString::number(2.0 * object.halfZ, 'g', 4),
                             QString::number(object.centerX, 'g', 5),
                             QString::number(object.centerY, 'g', 5),
-                            QString::number(objectCfg.yawDeg, 'g', 4), material, foundation);
+                            QString::number(object.yawDeg, 'g', 4), material, foundation);
         }
         painter->setPen(object.opaque ? QColor(186, 194, 210) : QColor(112, 214, 234));
         painter->setFont(f);
-        painter->drawText(QRectF(16.0, 32.0, width() - 32.0, 18.0),
+        painter->drawText(QRectF(16.0, infoY, width() - 32.0, 18.0),
                           Qt::AlignLeft | Qt::AlignVCenter, info);
+        infoY += 18.0;
     }
 }
 

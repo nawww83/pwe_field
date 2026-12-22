@@ -83,7 +83,11 @@ struct SolverConfig {
     // Крупный объект в области расчёта (здание, сфера и т. п.): объёмное
     // включение с электрофизическими свойствами либо непрозрачная маска.
     // См. src/core/object.hpp.
+    // object — прежний одиночный объект (для обратной совместимости);
+    // objects — список объектов. Если список непуст, используется он, а
+    // object игнорируется.
     ObjectConfig object;
+    std::vector<ObjectConfig> objects;
 
     // Пределы для авто-уточнения поперечной сетки внутри объекта (задаёт
     // backend по доступной памяти). 0 — без ограничения. maxCells — суммарное
@@ -185,6 +189,26 @@ struct SolverConfig {
     const std::atomic_bool* skipLiveReference = nullptr;
 };
 
+// Список объектов конфигурации: при непустом objects он главный, иначе
+// используется одиночный object (обратная совместимость).
+inline std::vector<ObjectConfig> objectConfigs(const SolverConfig& cfg)
+{
+    if (!cfg.objects.empty())
+        return cfg.objects;
+    return {cfg.object};
+}
+
+// Включённые объекты конфигурации (в порядке списка).
+inline std::vector<ObjectConfig> enabledObjectConfigs(const SolverConfig& cfg)
+{
+    std::vector<ObjectConfig> out;
+    for (const ObjectConfig& o : objectConfigs(cfg)) {
+        if (o.enabled)
+            out.push_back(o);
+    }
+    return out;
+}
+
 // План автоматического уточнения поперечной сетки (Y–Z) внутри крупного
 // объекта. Пока волна идёт вне объекта, марш идёт на базовой сетке; при
 // входе в диапазон x объекта поле интерполируется на сетку, уплотнённую в
@@ -197,6 +221,10 @@ struct ObjectRefinement {
     bool limited = false;  // пределы не позволяют взять requiredScale
 };
 ObjectRefinement planObjectRefinement(const SolverConfig& cfg, const ObjectGeometry& g);
+// Общий план для нескольких объектов: максимальный требуемый фактор и
+// общие пределы памяти/размеров сетки.
+ObjectRefinement planObjectRefinement(const SolverConfig& cfg,
+                                      const std::vector<ObjectGeometry>& objects);
 
 // Результат автонастройки PML: что выбрано и при каком расчётном угле.
 struct PmlAutoResult {
@@ -296,6 +324,7 @@ struct SolverAdvice {
     // предупреждения о положении. Шаг по X отдельного ограничения не имеет:
     // ПУ моделирует медленно меняющуюся амплитуду, а схема Кранка–Николсона
     // для объёмного члена безусловно устойчива.
+    int objectCount = 0;              // число включённых объектов
     bool objectResolutionLow = false; // dy или dz больше λ/(10·n)
     bool objectOutsidePhysical = false; // объект не попадает в видимую область
     bool objectInPml = false; // объект попадает в поглощающий слой

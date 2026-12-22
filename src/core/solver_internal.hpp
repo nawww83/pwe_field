@@ -419,7 +419,7 @@ int sorStep(const SolverConfig& cfg, double k0, double dx, const std::vector<dou
             Complex eta, const std::vector<Complex>& u, std::vector<Complex>& un,
             double& maxFieldAbs, bool& converged, Profile& prof, SorScratch& scratch,
             const std::atomic_bool* pause, const std::atomic_bool* cancel,
-            const ObjectGeometry& obj = ObjectGeometry{},
+            const std::vector<ObjectGeometry>& objects = {},
             const std::vector<double>* hNode = nullptr, double xMid = 0.0);
 
 } // namespace detail

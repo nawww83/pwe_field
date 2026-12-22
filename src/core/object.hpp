@@ -30,8 +30,8 @@ struct Vec3 {
 // Непрозрачный объект (opaque) задаётся жёстким нулём поля внутри (u = 0):
 // это модель идеальной тени/идеально проводящего препятствия.
 enum class ObjectShape {
-    Box,    // параллелепипед (здание): размеры sizeX × sizeY × sizeZ
-    Sphere  // сфера радиуса radius
+    Box,   // параллелепипед (здание): размеры sizeX × sizeY × sizeZ
+    Sphere // сфера радиуса radius
 };
 
 struct ObjectConfig {
@@ -102,6 +102,7 @@ struct ObjectGeometry {
     double radius = 0.0;
     double cosYaw = 1.0;
     double sinYaw = 0.0;
+    double yawDeg = 0.0;
 
     // Габариты в абсолютных физических координатах, м.
     double minX = 0.0;
@@ -117,6 +118,7 @@ struct ObjectGeometry {
     double epsR = 1.0;
     double sigma = 0.0;
     bool opaque = false;
+    int reflectionPasses = 1;
 };
 
 // Подготовить геометрию объекта по конфигурации и рельефу. Если объект

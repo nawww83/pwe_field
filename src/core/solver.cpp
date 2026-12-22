@@ -136,13 +136,19 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
         res.pml = pmlInfo;
         validate(cfg);
 
-        // Геометрия крупного объекта привязана к рельефу в его центре, поэтому
+        // Геометрия крупных объектов привязана к рельефу в их центрах, поэтому
         // готовится один раз перед маршем (см. src/core/object.cpp).
-        const ObjectGeometry object = prepareObject(cfg.object, cfg.terrain, cfg.frequencyHz);
+        std::vector<ObjectGeometry> objects;
+        for (const ObjectConfig& oc : enabledObjectConfigs(cfg)) {
+            ObjectGeometry g = prepareObject(oc, cfg.terrain, cfg.frequencyHz);
+            if (g.enabled)
+                objects.push_back(g);
+        }
+        const bool hasObjects = !objects.empty();
 
-        // План авто-уточнения поперечной сетки внутри объекта (если она
+        // План авто-уточнения поперечной сетки внутри объектов (если оно
         // требуется и помещается в пределы памяти).
-        const ObjectRefinement refinePlan = planObjectRefinement(cfg, object);
+        const ObjectRefinement refinePlan = planObjectRefinement(cfg, objects);
 
         const int ny = cfg.grid.ny;
         const int nz = cfg.grid.nz;
@@ -195,22 +201,26 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                << ", wideAngle=" << (cfg.wideAngle ? 1 : 0)
                << ", spectralSlope=" << (cfg.spectralSlope ? 1 : 0)
                << ", exactReference=" << (cfg.exactReference ? 1 : 0);
-            if (object.enabled) {
-                os << ", объект="
-                   << (object.shape == ObjectShape::Sphere ? "сфера" : "параллелепипед")
-                   << (object.opaque ? " (непрозрачный)" : "") << ", центр=(" << object.centerX
-                   << ", " << object.centerY << "), zBase=" << object.zBase;
-                if (object.terrainFoundation)
-                    os << " (фундамент по рельефу)";
-                if (object.shape == ObjectShape::Sphere)
-                    os << ", R=" << object.radius;
-                else
-                    os << ", размеры=" << (2.0 * object.halfX) << "×" << (2.0 * object.halfY) << "×"
-                       << (2.0 * object.halfZ);
-                if (!object.opaque)
-                    os << ", epsR=" << object.epsR << ", sigma=" << object.sigma;
+            if (hasObjects) {
+                os << ", объектов=" << objects.size();
+                for (size_t oi = 0; oi < objects.size(); ++oi) {
+                    const ObjectGeometry& object = objects[oi];
+                    os << (oi == 0 ? ": " : "; ")
+                       << (object.shape == ObjectShape::Sphere ? "сфера" : "параллелепипед")
+                       << (object.opaque ? " (непрозрачный)" : "") << ", центр=(" << object.centerX
+                       << ", " << object.centerY << "), zBase=" << object.zBase;
+                    if (object.terrainFoundation)
+                        os << " (фундамент по рельефу)";
+                    if (object.shape == ObjectShape::Sphere)
+                        os << ", R=" << object.radius;
+                    else
+                        os << ", размеры=" << (2.0 * object.halfX) << "×" << (2.0 * object.halfY)
+                           << "×" << (2.0 * object.halfZ);
+                    if (!object.opaque)
+                        os << ", epsR=" << object.epsR << ", sigma=" << object.sigma;
+                }
                 if (refinePlan.active)
-                    os << ", автоуточнение сетки в объекте=×" << refinePlan.scale << " (сетка "
+                    os << ", автоуточнение сетки в объектах=×" << refinePlan.scale << " (сетка "
                        << (ny * refinePlan.scale) << "×" << (nz * refinePlan.scale)
                        << ", dy=" << (dy / refinePlan.scale) << " м, dz=" << (dz / refinePlan.scale)
                        << " м)";
@@ -298,17 +308,51 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
         // Базовый блок — сетка, выбранная пользователем/авто-сеткой (она не
         // зависит от объекта). Уточнённый блок строится по плану и живёт
         // только пока марш находится в диапазоне x объекта.
+        bool anyOpaque = false;
+        bool anyDielectric = false;
+        for (const ObjectGeometry& object : objects) {
+            if (object.opaque)
+                anyOpaque = true;
+            else
+                anyDielectric = true;
+        }
         GridBlock baseBlock;
-        baseBlock.setup(cfg, 1, cfg.object.enabled && !refinePlan.active, k0);
+        baseBlock.setup(cfg, 1, anyOpaque, anyDielectric, k0);
         GridBlock fineBlock;
         if (refinePlan.active)
-            fineBlock.setup(cfg, refinePlan.scale, true, k0);
+            fineBlock.setup(cfg, refinePlan.scale, anyOpaque, anyDielectric, k0);
 
-        // Эффективное число проходов: без объекта отражений нет, поэтому
-        // остаётся только прямой проход.
-        const int requestedPasses =
-            (object.enabled && cfg.object.reflectionPasses > 1) ? cfg.object.reflectionPasses : 1;
+        // Эффективное число проходов: без объектов отражений нет, поэтому
+        // остаётся только прямой проход. При нескольких объектах каждый
+        // может задать своё число проходов — берём максимальное, а участие
+        // конкретного объекта в источнике следующего прохода проверяется по
+        // его reflectionPasses.
+        int requestedPasses = 1;
+        for (const ObjectGeometry& object : objects) {
+            if (object.reflectionPasses > requestedPasses)
+                requestedPasses = std::min(object.reflectionPasses, 3);
+        }
         const bool multiPass = requestedPasses > 1;
+
+        // Есть ли тройной проход: у одиночной выпуклой фигуры обратная волна
+        // встречает грань с n_x > 0 только у повёрнутого параллелепипеда.
+        // С несколькими объектами такая грань есть и у объекта, стоящего
+        // впереди другого (между отражающими объектами и источником).
+        auto objectPairAllowsPass3 = [&]() {
+            for (size_t a = 0; a < objects.size(); ++a) {
+                const ObjectGeometry& ga = objects[a];
+                if (ga.shape == ObjectShape::Box && std::abs(ga.sinYaw) > 1.0e-6)
+                    return true;
+                for (size_t b = 0; b < objects.size(); ++b) {
+                    if (a == b)
+                        continue;
+                    if (ga.maxX < objects[b].minX)
+                        return true;
+                }
+            }
+            return false;
+        };
+        const bool pass3Possible = objectPairAllowsPass3();
 
         // Веса проходов для доли прогресса и оценки остатка. Первый проход
         // идёт по всей трассе (с уточнённой сеткой внутри объекта и под
@@ -321,20 +365,32 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
         if (multiPass) {
             constexpr double kReflMeterCost = 0.4;
             if (requestedPasses >= 2) {
-                const double reflStart = std::clamp(object.minX, cfg.x0, cfg.xMax);
+                double reflStart = cfg.x0;
+                bool any = false;
+                for (const ObjectGeometry& object : objects) {
+                    if (object.reflectionPasses < 2)
+                        continue;
+                    const double sx = std::clamp(object.minX, cfg.x0, cfg.xMax);
+                    if (!any || sx > reflStart) {
+                        reflStart = sx;
+                        any = true;
+                    }
+                }
                 passWeight[2] = kReflMeterCost * std::max(0.0, reflStart - cfg.x0);
             }
-            if (requestedPasses >= 3) {
-                // Проход 3 рождается на грани с n_x > 0. У сферы и у
-                // неповёрнутого параллелепипеда впереди источника таких
-                // граней на пути обратной волны нет, и проход пропускается —
-                // вес для него не резервируем.
-                const bool pass3Possible =
-                    object.shape == ObjectShape::Box && std::abs(object.sinYaw) > 1.0e-6;
-                if (pass3Possible) {
-                    const double reflEnd = std::clamp(object.maxX, cfg.x0, cfg.xMax);
-                    passWeight[3] = kReflMeterCost * std::max(0.0, cfg.xMax - reflEnd);
+            if (requestedPasses >= 3 && pass3Possible) {
+                double reflEnd = cfg.xMax;
+                bool any = false;
+                for (const ObjectGeometry& object : objects) {
+                    if (object.reflectionPasses < 3)
+                        continue;
+                    const double ex = std::clamp(object.maxX, cfg.x0, cfg.xMax);
+                    if (!any || ex < reflEnd) {
+                        reflEnd = ex;
+                        any = true;
+                    }
                 }
+                passWeight[3] = kReflMeterCost * std::max(0.0, cfg.xMax - reflEnd);
             }
         }
         double totalPassWeight = passWeight[1] + passWeight[2] + passWeight[3];
@@ -403,20 +459,16 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
         bool passCollectNext = false;
         double passSStart = cfg.x0;
         double passSEnd = cfg.xMax;
-        double enterS = std::clamp(object.minX, cfg.x0, cfg.xMax);
-        double exitS = std::clamp(object.maxX, cfg.x0, cfg.xMax);
         std::vector<SourceLayer>* passNextSources = nullptr;
         const std::vector<SourceLayer>* passInjLayers = nullptr;
         size_t passInjIdx = 0;
-        // Объект для шага SOR в текущем проходе. В отражённых проходах
-        // (2 и 3) источник стоит у поверхности объекта (внутри его габарита);
-        // чтобы ни непрозрачная маска, ни объёмный член диэлектрика не гасили
-        // только что родившуюся волну до выхода наружу, объект для поля в этих
-        // проходах прозрачен (objectFrac при этом всё равно заполняется для
-        // сбора источников следующего прохода). Для одиночного объекта это
-        // осознанное упрощение: на проходе 2 волна уходит от объекта к
-        // источнику, а проход 3 при отсутствии встречной грани не рождается.
-        ObjectGeometry passObject = object;
+        // Объекты для шага SOR в текущем проходе. В прямом проходе это все
+        // включённые объекты. В отражённых проходах (2 и 3) объекты для поля
+        // прозрачны: источник стоит у их поверхности, и маска/объёмный член
+        // погасили бы только что родившуюся волну. На проходе 2 остаются
+        // только объекты, которым нужен проход 3: их objectFrac заполняется
+        // для сбора источников повторного отражения. На проходе 3 объектов нет.
+        std::vector<ObjectGeometry> passObjects;
         std::vector<float> prevObjectFrac;
         std::vector<bool> passTargetDone;
         // Сколько проходов дали вклад в каждый запрошенный срез: при
@@ -483,6 +535,68 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                 pwe::logging::event(os.str());
             }
             prof.setup += since(tSwitch);
+        };
+
+        // Границы объектов в локальной координате текущего прохода.
+        auto localObjectSpan = [&](const ObjectGeometry& o) {
+            double a = passBackward ? (cfg.xMax - o.maxX) : o.minX;
+            double b = passBackward ? (cfg.xMax - o.minX) : o.maxX;
+            a = std::clamp(a, passSStart, passSEnd);
+            b = std::clamp(b, passSStart, passSEnd);
+            return std::pair<double, double>(a, b);
+        };
+        auto insidePassObject = [&](double xx) {
+            for (const ObjectGeometry& o : passObjects) {
+                const auto [a, b] = localObjectSpan(o);
+                if (xx >= a - epsX && xx < b - epsX)
+                    return true;
+            }
+            return false;
+        };
+        auto insideCurvedObject = [&](double xx) {
+            for (const ObjectGeometry& o : objects) {
+                const auto [a, b] = localObjectSpan(o);
+                if (xx < a - epsX || xx >= b - epsX)
+                    continue;
+                if (o.shape == ObjectShape::Sphere ||
+                    (o.shape == ObjectShape::Box && std::abs(o.sinYaw) > 1.0e-6))
+                    return true;
+            }
+            return false;
+        };
+        // Шаги выравниваются по границам всех объектов (и в отражённых
+        // проходах тоже) — так вход в объект не перескакивается одним шагом.
+        auto nextObjectBoundary = [&](double xx) {
+            double dist = 1.0e30;
+            for (const ObjectGeometry& o : objects) {
+                const auto [a, b] = localObjectSpan(o);
+                if (a > xx + epsX)
+                    dist = std::min(dist, a - xx);
+                if (b > xx + epsX)
+                    dist = std::min(dist, b - xx);
+            }
+            return dist;
+        };
+        auto hasOpaquePassObject = [&]() {
+            for (const ObjectGeometry& o : passObjects) {
+                if (o.opaque)
+                    return true;
+            }
+            return false;
+        };
+        auto fieldObjectAt = [&](double xPhys) {
+            for (const ObjectGeometry& o : passObjects) {
+                if (xPhys >= o.minX && xPhys <= o.maxX)
+                    return true;
+            }
+            return false;
+        };
+        auto sourceObjectAt = [&](double xPhys) {
+            for (const ObjectGeometry& o : objects) {
+                if (o.reflectionPasses > passIndex && xPhys >= o.minX && xPhys <= o.maxX)
+                    return true;
+            }
+            return false;
         };
 
         // Порог предупреждения о сильном поле. |u| нормировано на источник,
@@ -660,12 +774,12 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                     return false;
                 }
 
-                // Переключение сетки на границах x объекта: внутри объекта
-                // марш идёт на уточнённом блоке, вне — на базовом.
+                // Переключение сетки на границах x объектов: внутри любого
+                // объекта марш идёт на уточнённом блоке, вне — на базовом.
                 if (passAdaptive) {
-                    if (!fineActive && x >= enterS - epsX && x < exitS - epsX)
+                    if (!fineActive && insidePassObject(x))
                         switchToFine();
-                    else if (fineActive && x >= exitS - epsX)
+                    else if (fineActive && !insidePassObject(x))
                         switchToBase();
                 }
                 injectAtCurrent();
@@ -676,22 +790,16 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                 // Внутри искривлённого/повёрнутого объекта при учёте
                 // отражений шаг по X не крупнее λ/6: нормаль и коэффициент
                 // отражения меняются вдоль границы плавно.
-                if (multiPass && object.enabled) {
-                    const bool curved =
-                        object.shape == ObjectShape::Sphere ||
-                        (object.shape == ObjectShape::Box && std::abs(object.sinYaw) > 1.0e-6);
-                    if (curved && x >= enterS - epsX && x < exitS - epsX)
-                        stepMax = std::min(stepMax, res.wavelength / 6.0);
-                }
+                if (multiPass && insideCurvedObject(x))
+                    stepMax = std::min(stepMax, res.wavelength / 6.0);
                 double step = std::min(stepHint, stepMax);
-                // Шаги выравниваются по границам объекта, чтобы переход
+                // Шаги выравниваются по границам объектов, чтобы переход
                 // сетки приходился точно на узел марша, а в многопроходном
                 // расчёте — чтобы вход в объект не перескакивался одним шагом.
-                if (passAdaptive || (multiPass && object.enabled)) {
-                    if (x < enterS - epsX)
-                        step = std::min(step, enterS - x);
-                    else if (x < exitS - epsX)
-                        step = std::min(step, exitS - x);
+                if (passAdaptive || multiPass) {
+                    const double toBoundary = nextObjectBoundary(x);
+                    if (toBoundary < 1.0e29)
+                        step = std::min(step, toBoundary);
                 }
                 // И на координаты впрыска источников отражённого прохода.
                 if (multiPass && passInjLayers && passInjIdx < passInjLayers->size()) {
@@ -716,8 +824,8 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                     un = u;
                     maxAbs = 0.0;
                     iters = sorStep(blk.cfg, k0, step, blk.hx, blk.hy, blk.hyy, blk.pml, eta, u, un,
-                                    maxAbs, converged, prof, blk.scratch, pause, cancel, passObject,
-                                    &blk.hNode, xMidPhys);
+                                    maxAbs, converged, prof, blk.scratch, pause, cancel,
+                                    passObjects, &blk.hNode, xMidPhys);
                     // Отмена могла прийти во время итераций: шаг не принят,
                     // и дробить его, чтобы потом всё равно остановиться,
                     // незачем.
@@ -784,8 +892,7 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
 
                 const double xMidLocal = x + 0.5 * step;
                 const double xMidPhys = passPhysX(xMidLocal);
-                const bool objectAtStep =
-                    object.enabled && xMidPhys >= object.minX && xMidPhys <= object.maxX;
+                const bool objectAtStep = sourceObjectAt(xMidPhys);
 
                 // Сбор источников для следующего (отражённого) прохода.
                 // Δf = max(0, f_curr − f_prev) по каждой ячейке: вход волны в
@@ -839,9 +946,28 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                                 if (df <= 0.0)
                                     continue;
                                 const double z = h + m * blk.dz;
-                                const Vec3 nrm = objectNormal(object, xMidPhys, y, z, h);
-                                const Complex refl = objectReflectionCoeff(object, cfg.polarization,
-                                                                           nrm, incidentDir);
+                                // У нескольких объектов берём тот, чья доля в
+                                // этой ячейке максимальна (у перекрытия — один
+                                // источник с нормалью доминирующей поверхности).
+                                const ObjectGeometry* srcObject = nullptr;
+                                double bestFrac = 0.0;
+                                for (const ObjectGeometry& o : objects) {
+                                    if (o.reflectionPasses <= passIndex)
+                                        continue;
+                                    if (xMidPhys < o.minX || xMidPhys > o.maxX)
+                                        continue;
+                                    const double f = objectFraction(o, xMidPhys, y, h, m * blk.dz,
+                                                                    blk.dy, blk.dz);
+                                    if (f > bestFrac) {
+                                        bestFrac = f;
+                                        srcObject = &o;
+                                    }
+                                }
+                                if (!srcObject)
+                                    continue;
+                                const Vec3 nrm = objectNormal(*srcObject, xMidPhys, y, z, h);
+                                const Complex refl = objectReflectionCoeff(
+                                    *srcObject, cfg.polarization, nrm, incidentDir);
                                 const Complex val = (df * refl * u[idx]) * phaseFactor;
                                 if (std::norm(val) > 0.0) {
                                     src[idx] = val;
@@ -915,7 +1041,8 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                 // на (1−f) каждый шаг работало бы как лишнее поглощение.
                 // Маска актуальна только для шага, середина которого внутри
                 // объекта (вне объекта буфер мог остаться с прошлого шага).
-                if (objectAtStep && passObject.opaque && !blk.scratch.objectMask.empty()) {
+                if (fieldObjectAt(xMidPhys) && hasOpaquePassObject() &&
+                    !blk.scratch.objectMask.empty()) {
                     const int bNy = blk.ny;
                     const int bNz = blk.nz;
                     const std::vector<float>& objectMask = blk.scratch.objectMask;
@@ -1092,10 +1219,6 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
             passAdaptive = adaptive && (passIndex == 1);
             passSStart = passBackward ? 0.0 : cfg.x0;
             passSEnd = passBackward ? (cfg.xMax - cfg.x0) : cfg.xMax;
-            const double sObjMin = passBackward ? (cfg.xMax - object.maxX) : object.minX;
-            const double sObjMax = passBackward ? (cfg.xMax - object.minX) : object.maxX;
-            enterS = std::clamp(sObjMin, passSStart, passSEnd);
-            exitS = std::clamp(sObjMax, passSStart, passSEnd);
             passCollectNext = multiPass && passIndex < requestedPasses;
             passNextSources = nullptr;
             passInjLayers = nullptr;
@@ -1128,10 +1251,21 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
 
             active = &baseBlock;
             fineActive = false;
-            passObject = object;
-            if (multiPass && passIndex > 1) {
-                passObject.opaque = false;
-                passObject.n2minus1 = Complex(0.0, 0.0);
+            passObjects.clear();
+            if (!multiPass || passIndex == 1) {
+                passObjects = objects;
+            } else if (passIndex < requestedPasses) {
+                // В отражённом проходе поле видит объекты прозрачными, но
+                // objectFrac нужен для сбора источников следующего прохода —
+                // только от объектов, которым этот проход нужен.
+                for (const ObjectGeometry& o : objects) {
+                    if (o.reflectionPasses <= passIndex)
+                        continue;
+                    ObjectGeometry transparent = o;
+                    transparent.opaque = false;
+                    transparent.n2minus1 = Complex(0.0, 0.0);
+                    passObjects.push_back(transparent);
+                }
             }
             x = passSStart;
             steps = 0;
@@ -1183,10 +1317,8 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
 
             // Начальное переключение сетки, если объект начинается у начала
             // прохода.
-            if (passAdaptive && !fineActive && x <= passSStart + epsX && enterS <= x + epsX &&
-                x < exitS - epsX) {
+            if (passAdaptive && !fineActive && x <= passSStart + epsX && insidePassObject(x))
                 switchToFine();
-            }
 
             diverged = false;
             res.effectiveDx = cfg.dx;
