@@ -607,10 +607,10 @@ bool FieldBackend::configFromParams(const QVariantMap& params, pwe::SolverConfig
     // Крупный объект в области расчёта (см. src/core/object.hpp): объёмное
     // включение с электрофизическими свойствами или непрозрачная маска.
     cfg.object.enabled = paramInt(params, "objectEnabled", 0) != 0;
-    cfg.object.shape = (paramString(params, "objectShape", QStringLiteral("box")) ==
-                        QStringLiteral("sphere"))
-                           ? pwe::ObjectShape::Sphere
-                           : pwe::ObjectShape::Box;
+    cfg.object.shape =
+        (paramString(params, "objectShape", QStringLiteral("box")) == QStringLiteral("sphere"))
+            ? pwe::ObjectShape::Sphere
+            : pwe::ObjectShape::Box;
     cfg.object.centerX = paramDouble(params, "objectCenterX", 90.0);
     cfg.object.centerY = paramDouble(params, "objectCenterY", 0.0);
     cfg.object.baseZ = paramDouble(params, "objectBaseZ", 0.0);
@@ -732,9 +732,7 @@ void FieldBackend::start(const QVariantMap& params)
     const double totalBytes =
         static_cast<double>(cells) *
             (kBytesPerCell + kBytesPerSliceCell * static_cast<double>(sliceCount)) +
-        (cfg.object.enabled ? static_cast<double>(cells) *
-                                  (cfg.object.opaque ? 4.0 : 16.0)
-                            : 0.0);
+        (cfg.object.enabled ? static_cast<double>(cells) * (cfg.object.opaque ? 4.0 : 16.0) : 0.0);
     if (cells > m_maxCells) {
         setStatus(QStringLiteral("Расчёт не запущен"));
         setErrorText(QStringLiteral("Сетка %1 × %2 = %3 ячеек превышает предел по памяти "
@@ -780,8 +778,8 @@ void FieldBackend::start(const QVariantMap& params)
         if (cfg.object.enabled) {
             os << ", объект="
                << (cfg.object.shape == pwe::ObjectShape::Sphere ? "сфера" : "параллелепипед")
-               << (cfg.object.opaque ? " (непрозрачный)" : "") << " в ("
-               << cfg.object.centerX << ", " << cfg.object.centerY << ")";
+               << (cfg.object.opaque ? " (непрозрачный)" : "") << " в (" << cfg.object.centerX
+               << ", " << cfg.object.centerY << ")";
         }
         if (m_budgetBytes > 0.0)
             os << ", бюджет ОЗУ=" << formatBytes(m_budgetBytes).toStdString();
@@ -1268,10 +1266,9 @@ QVariantMap FieldBackend::suggestGrid(const QVariantMap& params) const
     // У плоского рельефа амплитуда не используется: не завышаем из-за неё
     // верхнюю границу области (иначе 5 м запаса перескакивают через степень
     // двойки по Z и удваивают сетку).
-    const double terrainAmp =
-        (terrainCfg.kind == pwe::TerrainKind::Flat)
-            ? 0.0
-            : std::max(paramDouble(params, "terrainAmplitude", 0.0), 0.0);
+    const double terrainAmp = (terrainCfg.kind == pwe::TerrainKind::Flat)
+                                  ? 0.0
+                                  : std::max(paramDouble(params, "terrainAmplitude", 0.0), 0.0);
     int pml = std::clamp(paramInt(params, "pmlWidth", 16), 0, 48); // уточняется ниже
 
     const GridQuality q =
@@ -1532,16 +1529,13 @@ QVariantMap FieldBackend::suggestGrid(const QVariantMap& params) const
     const double slopeFactor = spectralSlope ? 1.08 : 1.0;
     // Отражения от крупного объекта: дополнительные проходы идут без
     // уточнённой сетки и только на участке от первого источника до границы
-    // трассы, поэтому берём половинную стоимость прохода. Непрозрачный/
-    // диэлектрический объект без отражений и выключенный объект множитель
-    // не меняют.
-    const double reflectionFactor =
-        (objectEnabled && reflectionPasses > 1)
-            ? (1.0 + 0.5 * static_cast<double>(reflectionPasses - 1))
-            : 1.0;
+    // трассы, поэтому берём половинную стоимость прохода (см.
+    // pwe::reflectionTimeMultiplier). Непрозрачный/диэлектрический объект без
+    // отражений и выключенный объект множитель не меняют.
+    const double reflectionFactor = pwe::reflectionTimeMultiplier(reflectionPasses, objectEnabled);
 
-    const double estSec =
-        secPerCellIter * cells * steps * estIterations * wideFactor * slopeFactor * reflectionFactor;
+    const double estSec = secPerCellIter * cells * steps * estIterations * wideFactor *
+                          slopeFactor * reflectionFactor;
 
     const QString timeText = formatEstimate(estSec);
 
@@ -1592,8 +1586,14 @@ QVariantMap FieldBackend::suggestGrid(const QVariantMap& params) const
     if (slopeRefined)
         note += QStringLiteral(" · шаг уплотнён под наклон рельефа (|h_x| ≤ %1, |h_y| ≤ %2)")
                     .arg(numfmt::number(slopes.maxSlopeX, 2), numfmt::number(slopes.maxSlopeY, 2));
-    if (reflectionFactor > 1.0)
-        note += QStringLiteral(" · отражения от объекта: ×%1 проходов").arg(reflectionPasses);
+    if (reflectionFactor > 1.0) {
+        note += QStringLiteral(" · отражения от объекта: %1 проход(а/ов), время ×%2")
+                    .arg(reflectionPasses)
+                    .arg(QString::number(reflectionFactor, 'g', 2));
+        if (reflectionPasses >= 3)
+            note += QStringLiteral(" (проход 3 для одиночного объекта впереди источника "
+                                   "пропускается)");
+    }
 
     // После округления сетки и ограничения Ny/Nz физическая область может
     // оказаться уже перетяжки источника. Это главная причина «широкого»
@@ -1766,10 +1766,9 @@ QVariantMap FieldBackend::advise(const QVariantMap& params) const
         if (a.objectAutoRefineFactor > 1 || a.objectAutoRefineRequired > 1) {
             if (a.objectAutoRefineFactor > 1) {
                 const int f = a.objectAutoRefineFactor;
-                objectInfoLines << QStringLiteral(
-                                       "Внутри объекта поперечная сетка автоматически "
-                                       "уточняется ×%1 (%2 × %3, dy = %4 м, dz = %5 м), "
-                                       "а после выхода возвращается к базовой %6 × %7.")
+                objectInfoLines << QStringLiteral("Внутри объекта поперечная сетка автоматически "
+                                                  "уточняется ×%1 (%2 × %3, dy = %4 м, dz = %5 м), "
+                                                  "а после выхода возвращается к базовой %6 × %7.")
                                        .arg(f)
                                        .arg(cfg.grid.ny * f)
                                        .arg(cfg.grid.nz * f)
@@ -1802,14 +1801,20 @@ QVariantMap FieldBackend::advise(const QVariantMap& params) const
                                           "сдвиньте объект.");
         }
         if (a.objectReflectionPasses > 1) {
-            objectInfoLines << QStringLiteral(
-                "Учёт отражений от объекта: %1 прохода(ов) (%2). Оценка времени расчёта "
-                "увеличена примерно ×%3.")
-                                   .arg(a.objectReflectionPasses)
-                                   .arg(a.objectReflectionPasses == 2
-                                            ? QStringLiteral("прямой + обратный")
-                                            : QStringLiteral("прямой + обратный + прямой"))
-                                   .arg(a.objectReflectionPasses);
+            QString text = QStringLiteral("Учёт отражений от объекта: %1 прохода(ов) (%2). Оценка "
+                                          "времени расчёта увеличена примерно ×%3: дополнительные "
+                                          "проходы идут не по всей трассе и без уточнения сетки.")
+                               .arg(a.objectReflectionPasses)
+                               .arg(a.objectReflectionPasses == 2
+                                        ? QStringLiteral("прямой + обратный")
+                                        : QStringLiteral("прямой + обратный + прямой"))
+                               .arg(QString::number(a.objectReflectionTimeMultiplier, 'g', 2));
+            if (a.objectReflectionPasses >= 3)
+                text += QStringLiteral(" Для одиночного объекта впереди источника проход 3 "
+                                       "часто пропускается: повторное отражение возникает, "
+                                       "только если на пути обратной волны есть грань, "
+                                       "обращённая в сторону +x.");
+            objectInfoLines << text;
         }
     }
 
@@ -1817,6 +1822,7 @@ QVariantMap FieldBackend::advise(const QVariantMap& params) const
     out.insert(QStringLiteral("objectNote"), objectLines.join(QLatin1Char('\n')));
     out.insert(QStringLiteral("objectInfo"), objectInfoLines.join(QLatin1Char('\n')));
     out.insert(QStringLiteral("objectWarning"), !objectLines.isEmpty());
+    out.insert(QStringLiteral("objectReflectionTimeMultiplier"), a.objectReflectionTimeMultiplier);
     out.insert(QStringLiteral("maxSlopeDeg"), a.maxSlopeDeg);
     out.insert(QStringLiteral("maxSlopeYDeg"), a.maxSlopeYDeg);
     out.insert(QStringLiteral("slopeShearM"), a.slopeShearM);

@@ -88,6 +88,19 @@ TerrainSlopes estimateTerrainSlopes(const TerrainConfig& terrain, double x0, dou
     return out;
 }
 
+double reflectionTimeMultiplier(int passes, bool enabled)
+{
+    if (!enabled || passes <= 1)
+        return 1.0;
+    // Отражённые проходы (2 и 3) начинаются от первого источника на объекте
+    // и идут только до начала трассы, по базовой сетке и без уточнения
+    // внутри объекта. Замер на «Черновике»: проход 1/2 — 83 с, проход 2/2 —
+    // 16 с (длина ~половины трассы), поэтому вклад дополнительного прохода
+    // берём как половину прямого (верхняя оценка для длинного объекта у
+    // источника).
+    return 1.0 + 0.5 * static_cast<double>(passes - 1);
+}
+
 SolverAdvice adviseSolver(const SolverConfig& cfg)
 {
     SolverAdvice adv;
@@ -245,6 +258,8 @@ SolverAdvice adviseSolver(const SolverConfig& cfg)
             adv.objectAutoRefineLimited = refine.limited;
             adv.objectReflectionPasses =
                 (cfg.object.reflectionPasses > 1) ? cfg.object.reflectionPasses : 1;
+            adv.objectReflectionTimeMultiplier =
+                reflectionTimeMultiplier(adv.objectReflectionPasses, true);
             const double omega = 2.0 * kPi * cfg.frequencyHz;
             const Complex eps(cfg.object.epsR, cfg.object.sigma / (omega * kEps0));
             const double n = std::sqrt(std::max(std::abs(eps), 1.0e-12));
@@ -253,11 +268,9 @@ SolverAdvice adviseSolver(const SolverConfig& cfg)
                 const double hCell = std::max(cfg.grid.dy, cfg.grid.dz);
                 adv.objectResolutionLow = hCell > adv.objectCellLimitM * (1.0 + 1.0e-9);
             }
-            const double physYMin =
-                (static_cast<double>(crop) - cfg.grid.ny / 2.0) * cfg.grid.dy;
-            const double physYMax = (static_cast<double>(cfg.grid.ny - crop - 1) -
-                                     cfg.grid.ny / 2.0) *
-                                    cfg.grid.dy;
+            const double physYMin = (static_cast<double>(crop) - cfg.grid.ny / 2.0) * cfg.grid.dy;
+            const double physYMax =
+                (static_cast<double>(cfg.grid.ny - crop - 1) - cfg.grid.ny / 2.0) * cfg.grid.dy;
             const double hCenter = sampleTerrain(cfg.terrain, g.centerX, g.centerY).h;
             const bool overlapsX = g.maxX > cfg.x0 && g.minX < cfg.xMax;
             const bool overlapsY = g.maxY > physYMin && g.minY < physYMax;

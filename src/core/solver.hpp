@@ -191,10 +191,10 @@ struct SolverConfig {
 // scale раз по каждой поперечной оси (физическая область и толщина PML
 // сохраняются), а при выходе возвращается на базовую. См. src/core/solver.cpp.
 struct ObjectRefinement {
-    bool active = false;       // уточнение будет применяться
-    int requiredScale = 1;     // требуемый фактор (степень двойки)
-    int scale = 1;             // фактический фактор с учётом пределов
-    bool limited = false;      // пределы не позволяют взять requiredScale
+    bool active = false;   // уточнение будет применяться
+    int requiredScale = 1; // требуемый фактор (степень двойки)
+    int scale = 1;         // фактический фактор с учётом пределов
+    bool limited = false;  // пределы не позволяют взять requiredScale
 };
 ObjectRefinement planObjectRefinement(const SolverConfig& cfg, const ObjectGeometry& g);
 
@@ -298,13 +298,21 @@ struct SolverAdvice {
     // для объёмного члена безусловно устойчива.
     bool objectResolutionLow = false; // dy или dz больше λ/(10·n)
     bool objectOutsidePhysical = false; // объект не попадает в видимую область
-    bool objectInPml = false;           // объект попадает в поглощающий слой
-    double objectCellLimitM = 0.0;      // λ/(10·n)
-    int objectAutoRefineRequired = 1;   // нужный фактор уточнения сетки
-    int objectAutoRefineFactor = 1;     // фактический фактор (1 — без уточнения)
+    bool objectInPml = false; // объект попадает в поглощающий слой
+    double objectCellLimitM = 0.0;    // λ/(10·n)
+    int objectAutoRefineRequired = 1; // нужный фактор уточнения сетки
+    int objectAutoRefineFactor = 1; // фактический фактор (1 — без уточнения)
     bool objectAutoRefineLimited = false; // пределы памяти/размеров не дают нужный
-    int objectReflectionPasses = 1;     // эффективное число проходов (1..3)
+    int objectReflectionPasses = 1; // эффективное число проходов (1..3)
+    // Множитель оценки времени расчёта из-за отражённых проходов: 1 для
+    // одного прохода, 1.5 для двух и 2 для трёх (дополнительные проходы идут
+    // укороченным участком и без уточнения сетки, поэтому дешевле прямого).
+    double objectReflectionTimeMultiplier = 1.0;
 };
+
+// Множитель оценки времени для отражённых проходов (см. выше). Нужен и
+// подсказкам, и авто-сетке, чтобы оценка и тексты совпадали.
+double reflectionTimeMultiplier(int passes, bool enabled);
 
 // См. src/core/advice.cpp.
 SolverAdvice adviseSolver(const SolverConfig& cfg);

@@ -187,8 +187,7 @@ struct GridBlock {
                 t = std::clamp(t, 0.0, 1.0);
                 return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
             };
-            const int rampSide =
-                std::clamp((ny - 2 * pmlWidth) / 4, 1, std::max(1, 2 * pmlWidth));
+            const int rampSide = std::clamp((ny - 2 * pmlWidth) / 4, 1, std::max(1, 2 * pmlWidth));
             const int rampTop = std::clamp((nz - pmlWidth) / 4, 1, std::max(1, 2 * pmlWidth));
             auto sideWeight = [&](int i, int n) {
                 if (i < pmlWidth || i >= n - pmlWidth)
@@ -208,8 +207,7 @@ struct GridBlock {
             };
             for (int j = 0; j < ny; ++j)
                 for (int m = 0; m < nz; ++m)
-                    wideMask[static_cast<size_t>(j) * nz + m] =
-                        sideWeight(j, ny) * topWeight(m);
+                    wideMask[static_cast<size_t>(j) * nz + m] = sideWeight(j, ny) * topWeight(m);
             wideOrig.resize(static_cast<size_t>(ny) * nz);
         }
     }
@@ -263,8 +261,8 @@ struct GridBlock {
                 ((jp - jm) * dy);
             hyy[static_cast<size_t>(j)] =
                 (jp > j && j > jm)
-                    ? (hSmooth[static_cast<size_t>(jp)] -
-                       2.0 * hSmooth[static_cast<size_t>(j)] + hSmooth[static_cast<size_t>(jm)]) /
+                    ? (hSmooth[static_cast<size_t>(jp)] - 2.0 * hSmooth[static_cast<size_t>(j)] +
+                       hSmooth[static_cast<size_t>(jm)]) /
                           (dy * dy)
                     : 0.0;
         }
@@ -303,9 +301,8 @@ struct GridBlock {
         const int limit = std::max(1, nz / 8);
         int maxCells = 0;
         for (int j = 0; j < ny; ++j)
-            maxCells = std::max(
-                maxCells,
-                static_cast<int>(std::ceil(std::abs(hx[static_cast<size_t>(j)]) * step / dz)));
+            maxCells = std::max(maxCells, static_cast<int>(std::ceil(
+                                              std::abs(hx[static_cast<size_t>(j)]) * step / dz)));
         const int parts = std::max(1, (maxCells + limit - 1) / limit);
         const double sub = step / static_cast<double>(parts);
         const double dkzP = 2.0 * kPi / (static_cast<double>(shearNz) * dz);
@@ -421,8 +418,8 @@ struct GridBlock {
                 const double sz = std::sin(0.5 * kz * dz);
                 const double kd2 = kd2y + 4.0 * sz * sz / (dz * dz);
                 const double s = step * kd2 / (4.0 * k0Block);
-                double phase = step * (std::sqrt(k0Block * k0Block - kp2) - k0Block) +
-                               2.0 * std::atan(s);
+                double phase =
+                    step * (std::sqrt(k0Block * k0Block - kp2) - k0Block) + 2.0 * std::atan(s);
                 if (kappa > kCut0) {
                     const double t = std::clamp((kappa - kCut0) / (kCut1 - kCut0), 0.0, 1.0);
                     phase *= 0.5 * (1.0 + std::cos(kPi * t));
@@ -504,8 +501,8 @@ std::vector<FreqBins> freqBinMap(int srcN, int dstN)
     return map;
 }
 
-void resampleGridField(const std::vector<Complex>& src, int sNy, int sNz,
-                       std::vector<Complex>& dst, int dNy, int dNz, int threads)
+void resampleGridField(const std::vector<Complex>& src, int sNy, int sNz, std::vector<Complex>& dst,
+                       int dNy, int dNz, int threads)
 {
     dst.assign(static_cast<size_t>(dNy) * static_cast<size_t>(dNz), Complex(0.0, 0.0));
     if (sNy == dNy && sNz == dNz) {
@@ -517,8 +514,7 @@ void resampleGridField(const std::vector<Complex>& src, int sNy, int sNz,
     fft.forward(spec, sNy, sNz);
     const std::vector<FreqBins> jm = freqBinMap(sNy, dNy);
     const std::vector<FreqBins> mm = freqBinMap(sNz, dNz);
-    const double scale = (static_cast<double>(dNy) * dNz) /
-                         (static_cast<double>(sNy) * sNz);
+    const double scale = (static_cast<double>(dNy) * dNz) / (static_cast<double>(sNy) * sNz);
     for (int j = 0; j < sNy; ++j) {
         const FreqBins& jb = jm[static_cast<size_t>(j)];
         if (jb.count == 0)
@@ -590,14 +586,12 @@ void downsampleSourceConservative(const std::vector<Complex>& src, int sNy, int 
                 const int jf = centerY + a;
                 if (jf < 0 || jf >= sNy)
                     continue;
-                const double wy =
-                    (evenY && (a == -halfY || a == halfY)) ? 0.5 : 1.0;
+                const double wy = (evenY && (a == -halfY || a == halfY)) ? 0.5 : 1.0;
                 for (int b = -halfZ; b <= halfZ; ++b) {
                     const int mf = centerZ + b;
                     if (mf < 0 || mf >= sNz)
                         continue;
-                    const double wz =
-                        (evenZ && (b == -halfZ || b == halfZ)) ? 0.5 : 1.0;
+                    const double wz = (evenZ && (b == -halfZ || b == halfZ)) ? 0.5 : 1.0;
                     sum += src[static_cast<size_t>(jf) * sNz + mf] * (wy * wz);
                 }
             }
@@ -618,8 +612,7 @@ void smoothSourceField(std::vector<Complex>& f, int ny, int nz)
     for (int j = 0; j < ny; ++j) {
         const size_t row = static_cast<size_t>(j) * nz;
         for (int m = 1; m < nz - 1; ++m) {
-            tmp[row + m] =
-                0.25 * f[row + m - 1] + 0.5 * f[row + m] + 0.25 * f[row + m + 1];
+            tmp[row + m] = 0.25 * f[row + m - 1] + 0.5 * f[row + m] + 0.25 * f[row + m + 1];
         }
     }
     for (int j = 1; j < ny - 1; ++j) {
@@ -627,8 +620,7 @@ void smoothSourceField(std::vector<Complex>& f, int ny, int nz)
         const size_t up = static_cast<size_t>(j - 1) * nz;
         const size_t down = static_cast<size_t>(j + 1) * nz;
         for (int m = 1; m < nz - 1; ++m) {
-            f[row + m] =
-                0.25 * tmp[up + m] + 0.5 * tmp[row + m] + 0.25 * tmp[down + m];
+            f[row + m] = 0.25 * tmp[up + m] + 0.5 * tmp[row + m] + 0.25 * tmp[down + m];
         }
     }
     for (int m = 0; m < nz; ++m) {
@@ -760,14 +752,15 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                 if (object.shape == ObjectShape::Sphere)
                     os << ", R=" << object.radius;
                 else
-                    os << ", размеры=" << (2.0 * object.halfX) << "×" << (2.0 * object.halfY)
-                       << "×" << (2.0 * object.halfZ);
+                    os << ", размеры=" << (2.0 * object.halfX) << "×" << (2.0 * object.halfY) << "×"
+                       << (2.0 * object.halfZ);
                 if (!object.opaque)
                     os << ", epsR=" << object.epsR << ", sigma=" << object.sigma;
                 if (refinePlan.active)
                     os << ", автоуточнение сетки в объекте=×" << refinePlan.scale << " (сетка "
-                       << (ny * refinePlan.scale) << "×" << (nz * refinePlan.scale) << ", dy="
-                       << (dy / refinePlan.scale) << " м, dz=" << (dz / refinePlan.scale) << " м)";
+                       << (ny * refinePlan.scale) << "×" << (nz * refinePlan.scale)
+                       << ", dy=" << (dy / refinePlan.scale) << " м, dz=" << (dz / refinePlan.scale)
+                       << " м)";
                 else if (refinePlan.limited)
                     os << ", автоуточнение сетки ограничено (нужно ×" << refinePlan.requiredScale
                        << ")";
@@ -864,6 +857,43 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
             (object.enabled && cfg.object.reflectionPasses > 1) ? cfg.object.reflectionPasses : 1;
         const bool multiPass = requestedPasses > 1;
 
+        // Веса проходов для доли прогресса и оценки остатка. Первый проход
+        // идёт по всей трассе (с уточнённой сеткой внутри объекта и под
+        // наклон), отражённые — только от первого источника до начала
+        // трассы, по базовой сетке и без уточнения. Замер на «Черновике»:
+        // проход 1/2 — 83 с, проход 2/2 — 16 с при длине ~половины трассы,
+        // поэтому стоимость метра отражённого прохода — 0.4 от первого.
+        double passWeight[4] = {0.0, 0.0, 0.0, 0.0};
+        passWeight[1] = std::max(cfg.xMax - cfg.x0, 1.0e-9);
+        if (multiPass) {
+            constexpr double kReflMeterCost = 0.4;
+            if (requestedPasses >= 2) {
+                const double reflStart = std::clamp(object.minX, cfg.x0, cfg.xMax);
+                passWeight[2] = kReflMeterCost * std::max(0.0, reflStart - cfg.x0);
+            }
+            if (requestedPasses >= 3) {
+                // Проход 3 рождается на грани с n_x > 0. У сферы и у
+                // неповёрнутого параллелепипеда впереди источника таких
+                // граней на пути обратной волны нет, и проход пропускается —
+                // вес для него не резервируем.
+                const bool pass3Possible =
+                    object.shape == ObjectShape::Box && std::abs(object.sinYaw) > 1.0e-6;
+                if (pass3Possible) {
+                    const double reflEnd = std::clamp(object.maxX, cfg.x0, cfg.xMax);
+                    passWeight[3] = kReflMeterCost * std::max(0.0, cfg.xMax - reflEnd);
+                }
+            }
+        }
+        double totalPassWeight = passWeight[1] + passWeight[2] + passWeight[3];
+        auto weightedFraction = [&](int idx, double localFrac) {
+            double done = 0.0;
+            for (int k = 1; k < idx; ++k)
+                done += passWeight[k];
+            if (passWeight[idx] > 0.0)
+                done += passWeight[idx] * std::clamp(localFrac, 0.0, 1.0);
+            return std::clamp(done / std::max(totalPassWeight, 1.0e-12), 0.0, 1.0);
+        };
+
         std::vector<Complex> u = source.field;
         std::vector<Complex> un = u;
         // Поле на базовой сетке для срезов и живой карты: после каждого
@@ -939,15 +969,16 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
         // Сколько проходов дали вклад в каждый запрошенный срез: при
         // расходимости строим срезы только по реально достигнутым дальностям.
         std::vector<int> targetContrib;
-        auto passPhysX = [&](double s) { return passBackward ? (cfg.xMax - s) : s; };
+        auto passPhysX = [&](double s) {
+            return passBackward ? (cfg.xMax - s) : s;
+        };
         // Накопленное комплексное поле на каждой запрошенной дальности
         // (базовая сетка): сумма вкладов всех проходов.
         std::vector<std::vector<Complex>> accumFields;
         if (multiPass) {
-            accumFields.assign(
-                targets.size(),
-                std::vector<Complex>(static_cast<size_t>(baseBlock.ny) * baseBlock.nz,
-                                     Complex(0.0, 0.0)));
+            accumFields.assign(targets.size(), std::vector<Complex>(
+                                                   static_cast<size_t>(baseBlock.ny) * baseBlock.nz,
+                                                   Complex(0.0, 0.0)));
             targetContrib.assign(targets.size(), 0);
         }
 
@@ -971,8 +1002,8 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                 prevObjectFrac.assign(static_cast<size_t>(fineBlock.ny) * fineBlock.nz, 0.0f);
             {
                 std::ostringstream os;
-                os << "Решатель: уточнение сетки включено на x=" << passPhysX(x) << " м: "
-                   << fineBlock.ny << "×" << fineBlock.nz << ", dy=" << fineBlock.dy
+                os << "Решатель: уточнение сетки включено на x=" << passPhysX(x)
+                   << " м: " << fineBlock.ny << "×" << fineBlock.nz << ", dy=" << fineBlock.dy
                    << " м, dz=" << fineBlock.dz << " м (фактор ×" << refinePlan.scale << ")";
                 pwe::logging::event(os.str());
             }
@@ -994,8 +1025,8 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                 prevObjectFrac.assign(static_cast<size_t>(baseBlock.ny) * baseBlock.nz, 0.0f);
             {
                 std::ostringstream os;
-                os << "Решатель: возврат на базовую сетку " << baseBlock.ny << "×"
-                   << baseBlock.nz << " на x=" << passPhysX(x) << " м (после объекта)";
+                os << "Решатель: возврат на базовую сетку " << baseBlock.ny << "×" << baseBlock.nz
+                   << " на x=" << passPhysX(x) << " м (после объекта)";
                 pwe::logging::event(os.str());
             }
             prof.setup += since(tSwitch);
@@ -1365,8 +1396,8 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                     const std::vector<Complex>& baseSrc = layer.field;
                     if (fineActive) {
                         std::vector<Complex> fineSrc;
-                        resampleGridField(baseSrc, baseBlock.ny, baseBlock.nz, fineSrc, fineBlock.ny,
-                                          fineBlock.nz, std::max(1, liveWorkers()));
+                        resampleGridField(baseSrc, baseBlock.ny, baseBlock.nz, fineSrc,
+                                          fineBlock.ny, fineBlock.nz, std::max(1, liveWorkers()));
                         zeroFieldEdges(fineSrc, fineBlock.ny, fineBlock.nz);
                         for (size_t i = 0; i < u.size(); ++i)
                             u[i] += fineSrc[i];
@@ -1445,8 +1476,7 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                 if (multiPass && object.enabled) {
                     const bool curved =
                         object.shape == ObjectShape::Sphere ||
-                        (object.shape == ObjectShape::Box &&
-                         std::abs(object.sinYaw) > 1.0e-6);
+                        (object.shape == ObjectShape::Box && std::abs(object.sinYaw) > 1.0e-6);
                     if (curved && x >= enterS - epsX && x < exitS - epsX)
                         stepMax = std::min(stepMax, res.wavelength / 6.0);
                 }
@@ -1482,9 +1512,9 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                     }
                     un = u;
                     maxAbs = 0.0;
-                    iters = sorStep(blk.cfg, k0, step, blk.hx, blk.hy, blk.hyy, blk.pml, eta, u,
-                                    un, maxAbs, converged, prof, blk.scratch, pause, cancel,
-                                    passObject, &blk.hNode, xMidPhys);
+                    iters = sorStep(blk.cfg, k0, step, blk.hx, blk.hy, blk.hyy, blk.pml, eta, u, un,
+                                    maxAbs, converged, prof, blk.scratch, pause, cancel, passObject,
+                                    &blk.hNode, xMidPhys);
                     // Отмена могла прийти во время итераций: шаг не принят,
                     // и дробить его, чтобы потом всё равно остановиться,
                     // незачем.
@@ -1607,9 +1637,8 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                                     continue;
                                 const double z = h + m * blk.dz;
                                 const Vec3 nrm = objectNormal(object, xMidPhys, y, z, h);
-                                const Complex refl =
-                                    objectReflectionCoeff(object, cfg.polarization, nrm,
-                                                          incidentDir);
+                                const Complex refl = objectReflectionCoeff(object, cfg.polarization,
+                                                                           nrm, incidentDir);
                                 const Complex val = (df * refl * u[idx]) * phaseFactor;
                                 if (std::norm(val) > 0.0) {
                                     src[idx] = val;
@@ -1783,8 +1812,7 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                         // Вес текущего шага для среза: 1 — срез ровно на узле,
                         // 0 — срез ровно на предыдущем узле.
                         const double w = std::clamp(
-                            (targets[nextTarget] - xPrev) / std::max(x - xPrev, 1.0e-12), 0.0,
-                            1.0);
+                            (targets[nextTarget] - xPrev) / std::max(x - xPrev, 1.0e-12), 0.0, 1.0);
                         capture(targets[nextTarget], w);
                         ++nextTarget;
                     }
@@ -1800,10 +1828,9 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                         const double t = targets[k];
                         if (t < lo - epsX || t > hi + epsX)
                             continue;
-                        const double w =
-                            (std::abs(denom) > 1.0e-15)
-                                ? std::clamp((t - xPrevPhys) / denom, 0.0, 1.0)
-                                : 1.0;
+                        const double w = (std::abs(denom) > 1.0e-15)
+                                             ? std::clamp((t - xPrevPhys) / denom, 0.0, 1.0)
+                                             : 1.0;
                         Complex factor(1.0, 0.0);
                         if (passIndex == 2)
                             factor = reflectionPhaseBackwardSlice(k0, cfg.xMax, t);
@@ -1851,8 +1878,7 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                             (passSEnd > passSStart)
                                 ? std::clamp((x - passSStart) / (passSEnd - passSStart), 0.0, 1.0)
                                 : 1.0;
-                        const double fraction =
-                            (static_cast<double>(passIndex - 1) + localFrac) / requestedPasses;
+                        const double fraction = weightedFraction(passIndex, localFrac);
                         const double xNote = passPhysX(x);
                         std::snprintf(note, sizeof(note), "Проход %d/%d: %d м, поле %.1f дБ",
                                       passIndex, requestedPasses,
@@ -2018,31 +2044,24 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
 
                 const double failedAtLocal = lastFailureX;
                 const double failedAt = passPhysX(failedAtLocal);
-                const double failedFraction =
-                    !multiPass
-                        ? ((cfg.xMax > cfg.x0) ? (failedAtLocal - cfg.x0) / (cfg.xMax - cfg.x0)
-                                               : 0.0)
-                        : ((passSEnd > passSStart)
-                               ? (static_cast<double>(passIndex - 1) +
-                                  std::clamp((failedAtLocal - passSStart) /
-                                                 (passSEnd - passSStart),
-                                             0.0, 1.0)) /
-                                     requestedPasses
-                               : 1.0);
+                const double failedLocalFrac =
+                    (passSEnd > passSStart)
+                        ? std::clamp((failedAtLocal - passSStart) / (passSEnd - passSStart), 0.0,
+                                     1.0)
+                        : 1.0;
+                const double failedFraction = weightedFraction(passIndex, failedLocalFrac);
                 {
                     std::ostringstream os;
                     if (lastFailure == MarchFailure::Field) {
                         os << "Поле на " << failedAt
-                           << " м: |u| = "
-                           << (20.0 * std::log10(std::max(maxFieldSeen, 1.0e-30)))
+                           << " м: |u| = " << (20.0 * std::log10(std::max(maxFieldSeen, 1.0e-30)))
                            << " дБ превысило жёсткий предел "
                            << (20.0 * std::log10(kRunawayFieldAbs)) << " дБ";
                         if (!lastPeakDesc.empty())
                             os << " (" << lastPeakDesc << ")";
                     } else {
-                        os << "Шаг по X не сошёлся на " << failedAt
-                           << " м даже после дробления (" << res.refinedSteps
-                           << " дроблений, последний шаг " << failedStep
+                        os << "Шаг по X не сошёлся на " << failedAt << " м даже после дробления ("
+                           << res.refinedSteps << " дроблений, последний шаг " << failedStep
                            << " м, minDx=" << res.minDx << " м)";
                     }
                     os << "; продолжаю с этого места с шагом " << (res.effectiveDx * 0.5)
@@ -2064,9 +2083,10 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                                       "Шаг по X уменьшен до %.3f м, продолжаю с %.1f м",
                                       res.effectiveDx, failedAt);
                     } else {
-                        std::snprintf(note, sizeof(note),
-                                      "Проход %d/%d: шаг по X уменьшен до %.3f м, продолжаю с %.1f м",
-                                      passIndex, requestedPasses, res.effectiveDx, failedAt);
+                        std::snprintf(
+                            note, sizeof(note),
+                            "Проход %d/%d: шаг по X уменьшен до %.3f м, продолжаю с %.1f м",
+                            passIndex, requestedPasses, res.effectiveDx, failedAt);
                     }
                     progress(std::clamp(failedFraction, 0.0, 1.0), note);
                 }
@@ -2120,8 +2140,7 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                     continue;
                 const auto tCap = Clock::now();
                 res.slices.push_back(buildSlice(targets[k], 0.0, true, true, &accumFields[k]));
-                res.fieldExcessDb =
-                    std::max(res.fieldExcessDb, res.slices.back().fieldExcessDb);
+                res.fieldExcessDb = std::max(res.fieldExcessDb, res.slices.back().fieldExcessDb);
                 prof.capture += since(tCap);
                 ++prof.captures;
             }

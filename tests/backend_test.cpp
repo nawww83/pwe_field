@@ -100,8 +100,7 @@ int main(int argc, char* argv[])
             runSwitchOk = after.value(QStringLiteral("preview")).toBool() &&
                           after.value(QStringLiteral("loss")).toBool() &&
                           after.value(QStringLiteral("zAbsolute")).toBool() &&
-                          backend.zAbsolute() &&
-                          backend.valueName() == QStringLiteral("Потери") &&
+                          backend.zAbsolute() && backend.valueName() == QStringLiteral("Потери") &&
                           after.value(QStringLiteral("modeTitle")).toString() ==
                               QStringLiteral("Потери, дБ") &&
                           !after.value(QStringLiteral("image")).value<QImage>().isNull() &&
@@ -127,18 +126,16 @@ int main(int argc, char* argv[])
                     bool finite = !vals.isEmpty();
                     for (const QVariant& v : vals)
                         finite = finite && std::isfinite(v.toDouble());
-                    pausedSwitchOk = switched.value(QStringLiteral("preview")).toBool() &&
-                                     switched.value(QStringLiteral("attenuation")).toBool() &&
-                                     !switched.value(QStringLiteral("zAbsolute")).toBool() &&
-                                     backend.valueName() == QStringLiteral("F") &&
-                                     !switched.value(QStringLiteral("image"))
-                                          .value<QImage>()
-                                          .isNull() &&
-                                     prof.value(QStringLiteral("preview")).toBool() &&
-                                     prof.value(QStringLiteral("attenuation")).toBool() &&
-                                     prof.value(QStringLiteral("axis")).toList().size() > 1 &&
-                                     prof.value(QStringLiteral("axis")).toList().size() == vals.size() &&
-                                     finite;
+                    pausedSwitchOk =
+                        switched.value(QStringLiteral("preview")).toBool() &&
+                        switched.value(QStringLiteral("attenuation")).toBool() &&
+                        !switched.value(QStringLiteral("zAbsolute")).toBool() &&
+                        backend.valueName() == QStringLiteral("F") &&
+                        !switched.value(QStringLiteral("image")).value<QImage>().isNull() &&
+                        prof.value(QStringLiteral("preview")).toBool() &&
+                        prof.value(QStringLiteral("attenuation")).toBool() &&
+                        prof.value(QStringLiteral("axis")).toList().size() > 1 &&
+                        prof.value(QStringLiteral("axis")).toList().size() == vals.size() && finite;
                     profileOk = pausedSwitchOk;
                 } else {
                     // Кадр ещё не дошёл — это не ошибка профиля.
@@ -164,8 +161,8 @@ int main(int argc, char* argv[])
         });
         backend.start(pp);
         app.exec();
-        const bool ok = pausedOk && finished && !backend.paused() && profileOk &&
-                        runSwitchSeen && runSwitchOk && pausedSwitchOk &&
+        const bool ok = pausedOk && finished && !backend.paused() && profileOk && runSwitchSeen &&
+                        runSwitchOk && pausedSwitchOk &&
                         std::abs(backend.progress() - 1.0) < 1.0e-9 &&
                         backend.sliceLabels().size() == 1;
         std::cout << "pause:   "
@@ -243,8 +240,7 @@ int main(int argc, char* argv[])
         params[QStringLiteral("quality")] =
             qualities.value(std::clamp(quality, 0, 2), QStringLiteral("draft"));
         const QVariantMap g = backend.suggestGrid(params);
-        std::cout << "grid: " << g.value(QStringLiteral("note")).toString().toStdString()
-                  << "\n";
+        std::cout << "grid: " << g.value(QStringLiteral("note")).toString().toStdString() << "\n";
         std::cout << "dy=" << g.value(QStringLiteral("dy")).toDouble()
                   << " dz=" << g.value(QStringLiteral("dz")).toDouble()
                   << " dx=" << g.value(QStringLiteral("dx")).toDouble()
@@ -712,11 +708,10 @@ int main(int argc, char* argv[])
         const int dnz = dg.value(QStringLiteral("nz")).toInt();
         const int dsteps = dg.value(QStringLiteral("steps")).toInt();
         const QString dnote = dg.value(QStringLiteral("note")).toString();
-        const bool draftOk = ddy > 0.0 && ddy <= lambda / 4.0 + 1.0e-9 &&
-                             ddz > 0.0 && ddz <= lambda / 4.0 + 1.0e-9 &&
-                             ddx > 1.9 * lambda && ddx <= 2.0 * lambda + 1.0e-9 &&
-                             dny <= 1024 && dnz <= 1024 && dsteps <= 320 &&
-                             !dnote.contains(QStringLiteral("уплотнён")) &&
+        const bool draftOk = ddy > 0.0 && ddy <= lambda / 4.0 + 1.0e-9 && ddz > 0.0 &&
+                             ddz <= lambda / 4.0 + 1.0e-9 && ddx > 1.9 * lambda &&
+                             ddx <= 2.0 * lambda + 1.0e-9 && dny <= 1024 && dnz <= 1024 &&
+                             dsteps <= 320 && !dnote.contains(QStringLiteral("уплотнён")) &&
                              dnote.contains(QStringLiteral("2.0λ"));
         if (!draftOk) {
             std::cout << "grid:    FAIL «Черновик» не следует целевым шагам: dy=" << ddy
@@ -742,16 +737,53 @@ int main(int argc, char* argv[])
         const QVariantMap d1g = backend.suggestGrid(draftObj1);
         const double oneDy = d1g.value(QStringLiteral("dy")).toDouble();
         const double oneDz = d1g.value(QStringLiteral("dz")).toDouble();
-        const bool reflCapOk =
-            rdy > 0.0 && rdz > 0.0 && rdy <= lambda / 4.0 + 1.0e-9 &&
-            rdz <= lambda / 4.0 + 1.0e-9 &&
-            std::abs(rdy - oneDy) < 1.0e-12 && std::abs(rdz - oneDz) < 1.0e-12 &&
-            rny == d1g.value(QStringLiteral("ny")).toInt() &&
-            rnz == d1g.value(QStringLiteral("nz")).toInt();
+        const bool reflCapOk = rdy > 0.0 && rdz > 0.0 && rdy <= lambda / 4.0 + 1.0e-9 &&
+                               rdz <= lambda / 4.0 + 1.0e-9 && std::abs(rdy - oneDy) < 1.0e-12 &&
+                               std::abs(rdz - oneDz) < 1.0e-12 &&
+                               rny == d1g.value(QStringLiteral("ny")).toInt() &&
+                               rnz == d1g.value(QStringLiteral("nz")).toInt();
         if (!reflCapOk) {
             std::cout << "grid:    FAIL «Черновик» уплотняется при отражениях: dy=" << rdy
-                      << ", dz=" << rdz << " (" << rny << "x" << rnz << "), без отражений dy="
-                      << oneDy << ", dz=" << oneDz << "\n";
+                      << ", dz=" << rdz << " (" << rny << "x" << rnz
+                      << "), без отражений dy=" << oneDy << ", dz=" << oneDz << "\n";
+            ++failures;
+        }
+
+        // Единый множитель времени для авто-сетки и подсказки: 1.5 для двух
+        // проходов и 2 для трёх (дополнительные проходы короче и без
+        // уточнения сетки), а не число проходов.
+        const double reflMult2 = drg.value(QStringLiteral("reflectionTimeMultiplier")).toDouble();
+        const double reflMult1 = d1g.value(QStringLiteral("reflectionTimeMultiplier")).toDouble();
+        QVariantMap draftRefl3 = draftRefl;
+        draftRefl3[QStringLiteral("objectReflectionPasses")] = 3;
+        const QVariantMap drg3 = backend.suggestGrid(draftRefl3);
+        const double reflMult3 = drg3.value(QStringLiteral("reflectionTimeMultiplier")).toDouble();
+        const QString reflNote = drg.value(QStringLiteral("note")).toString();
+        const QString reflNote3 = drg3.value(QStringLiteral("note")).toString();
+        const QVariantMap reflAdvice = backend.advise(draftRefl);
+        const QVariantMap reflAdvice3 = backend.advise(draftRefl3);
+        const double advMult2 =
+            reflAdvice.value(QStringLiteral("objectReflectionTimeMultiplier")).toDouble();
+        const double advMult3 =
+            reflAdvice3.value(QStringLiteral("objectReflectionTimeMultiplier")).toDouble();
+        const QString advInfo = reflAdvice.value(QStringLiteral("objectInfo")).toString();
+        const QString advInfo3 = reflAdvice3.value(QStringLiteral("objectInfo")).toString();
+        const bool reflTimeOk =
+            std::abs(reflMult1 - 1.0) < 1.0e-12 && std::abs(reflMult2 - 1.5) < 1.0e-12 &&
+            std::abs(reflMult3 - 2.0) < 1.0e-12 && std::abs(advMult2 - 1.5) < 1.0e-12 &&
+            std::abs(advMult3 - 2.0) < 1.0e-12 && reflNote.contains(QStringLiteral("время ×1.5")) &&
+            reflNote3.contains(QStringLiteral("время ×2")) &&
+            reflNote3.contains(QStringLiteral("пропускается")) &&
+            advInfo.contains(QStringLiteral("×1.5")) && advInfo3.contains(QStringLiteral("×2")) &&
+            advInfo3.contains(QStringLiteral("проход 3"));
+        if (!reflTimeOk) {
+            std::cout << "grid:    FAIL множитель времени отражений: сетка " << reflMult1 << " / "
+                      << reflMult2 << " / " << reflMult3 << ", подсказка " << advMult2 << " / "
+                      << advMult3 << '\n'
+                      << "         note2=" << reflNote.toStdString() << '\n'
+                      << "         note3=" << reflNote3.toStdString() << '\n'
+                      << "         info2=" << advInfo.toStdString() << '\n'
+                      << "         info3=" << advInfo3.toStdString() << '\n';
             ++failures;
         }
 
@@ -1267,10 +1299,8 @@ int main(int argc, char* argv[])
         };
 
         const QString ncolsFile = QDir::temp().filePath(QStringLiteral("pwe_height_ncols.asc"));
-        const bool ncolsWritten =
-            writeRaw(ncolsFile, QByteArray("ncols 0\nnrows 2\n1 2\n3 4\n"));
-        const terrainfile::Result ncolsResult =
-            terrainfile::load(ncolsFile, 10.0, 10.0, 100000);
+        const bool ncolsWritten = writeRaw(ncolsFile, QByteArray("ncols 0\nnrows 2\n1 2\n3 4\n"));
+        const terrainfile::Result ncolsResult = terrainfile::load(ncolsFile, 10.0, 10.0, 100000);
         QFile::remove(ncolsFile);
         const bool ncolsRejected =
             ncolsWritten && !ncolsResult.ok && ncolsResult.error.contains(QStringLiteral("ncols"));
@@ -1312,16 +1342,15 @@ int main(int argc, char* argv[])
         const QVariantMap esriInfo = backend.terrainFileInfo(esriFile);
         QFile::remove(esriFile);
         const QString esriNotes = esriScaled.notes.join(QStringLiteral("; "));
-        const bool esriScaleOk =
-            esriWritten && esriScaled.ok && esriExact.ok &&
-            esriNotes.contains(QStringLiteral("масштабирована")) &&
-            esriNotes.contains(QStringLiteral("15 × 10")) &&
-            !esriExact.notes.join(QStringLiteral("; "))
-                 .contains(QStringLiteral("масштабирована")) &&
-            esriInfo.value(QStringLiteral("ok")).toBool() &&
-            !esriInfo.value(QStringLiteral("notes"))
-                 .toString()
-                 .contains(QStringLiteral("масштабирована"));
+        const bool esriScaleOk = esriWritten && esriScaled.ok && esriExact.ok &&
+                                 esriNotes.contains(QStringLiteral("масштабирована")) &&
+                                 esriNotes.contains(QStringLiteral("15 × 10")) &&
+                                 !esriExact.notes.join(QStringLiteral("; "))
+                                      .contains(QStringLiteral("масштабирована")) &&
+                                 esriInfo.value(QStringLiteral("ok")).toBool() &&
+                                 !esriInfo.value(QStringLiteral("notes"))
+                                      .toString()
+                                      .contains(QStringLiteral("масштабирована"));
         if (!esriScaleOk)
             ++failures;
         std::cout << "height:  ESRI cellsize: "
@@ -1335,8 +1364,7 @@ int main(int argc, char* argv[])
             writeRaw(scaleTable, QByteArray("x,y,h\n0,0,1\n1,0,2\n2,0,3\n3,0,4\n"
                                             "0,1,5\n1,1,6\n2,1,7\n3,1,8\n"
                                             "0,2,9\n1,2,10\n2,2,11\n3,2,12\n"));
-        const terrainfile::Result tableScaled =
-            terrainfile::load(scaleTable, 10.0, 10.0, 100000);
+        const terrainfile::Result tableScaled = terrainfile::load(scaleTable, 10.0, 10.0, 100000);
         QFile::remove(scaleTable);
         const QString tableNotes = tableScaled.notes.join(QStringLiteral("; "));
         const bool tableScaleOk = scaleTableWritten && tableScaled.ok &&
@@ -1370,8 +1398,8 @@ int main(int argc, char* argv[])
             writeRaw(ruFile, QByteArray("х;у;высота\n0;0;1\n1;0;2\n0;1;3\n1;1;4\n"));
         const terrainfile::Result ruResult = terrainfile::load(ruFile, 10.0, 10.0, 100000);
         QFile::remove(ruFile);
-        const bool ruOk = ruWritten && ruResult.ok && ruResult.field &&
-                          ruResult.field->nx == 2 && ruResult.field->ny == 2 &&
+        const bool ruOk = ruWritten && ruResult.ok && ruResult.field && ruResult.field->nx == 2 &&
+                          ruResult.field->ny == 2 &&
                           ruResult.format.contains(QStringLiteral("таблица"));
         if (!ruOk)
             ++failures;

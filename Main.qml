@@ -259,6 +259,9 @@ ApplicationWindow {
     // Подсказки по крупному объекту: показываются в разделе «Объект».
     property string objectAdviceNote: ""
     property string objectAdviceInfo: ""
+    // Множитель оценки времени из-за отражённых проходов (из backend.advise):
+    // 1.5 для двух проходов и 2 для трёх, а не само число проходов.
+    property real objectReflectionTimeMultiplier: 1
     // Оценка максимальной крутизны рельефа по осям, °. Приходит из той же
     // оценки, что и подсказка: максимум |∂h/∂x| и |∂h/∂y| по области
     // расчёта. Пересчитывается вместе с adviceKey, в том числе для рельефа
@@ -545,8 +548,9 @@ ApplicationWindow {
             "targetSpanY": p.targetSpanY,
             "targetHeightZ": p.targetHeightZ,
             "quality": quality,
-            // Учёт отражений от объекта: suggestGrid умножает оценку времени
-            // на число проходов, чтобы подпись авто-сетки совпадала с advise().
+            // Учёт отражений от объекта: suggestGrid и advise() используют
+            // один и тот же множитель времени (pwe::reflectionTimeMultiplier),
+            // чтобы подпись авто-сетки совпадала с подсказкой.
             "objectEnabled": p.objectEnabled ? 1 : 0,
             "objectReflectionPasses": p.objectReflectionPasses,
             "threads": p.threads
@@ -669,6 +673,9 @@ ApplicationWindow {
         window.adviceInfo = (a && a.info !== undefined) ? a.info : ""
         window.objectAdviceNote = (a && a.objectNote !== undefined) ? a.objectNote : ""
         window.objectAdviceInfo = (a && a.objectInfo !== undefined) ? a.objectInfo : ""
+        window.objectReflectionTimeMultiplier =
+            (a && a.objectReflectionTimeMultiplier !== undefined)
+                ? a.objectReflectionTimeMultiplier : 1
         window.terrainSlopesReady = !!(a && a.ok)
         if (window.terrainSlopesReady) {
             window.terrainSlopeXDeg = a.maxSlopeDeg
@@ -2614,7 +2621,7 @@ ApplicationWindow {
                                 id: objectReflectionPassesCombo
                                 enabled: p.objectEnabled
                                 title: "Отражения (проходы):"
-                                hint: "Учёт отражений от крупного объекта.\n\n1 проход — только прямой (без отражений).\n2 прохода — прямой и обратный: отражённая волна возвращается к источнику (однократное отражение).\n3 прохода — прямой, обратный и снова прямой: часть обратной волны переотражается в сторону приёмника от граней, обращённых навстречу обратной волне (двукратное отражение). Для одиночного объекта впереди источника таких граней на пути обратной волны нет, и проход 3 пропускается.\n\nКаждый дополнительный проход — ещё один марш по X: время расчёта растёт примерно ×2 или ×3."
+                                hint: "Учёт отражений от крупного объекта.\n\n1 проход — только прямой (без отражений).\n2 прохода — прямой и обратный: отражённая волна возвращается к источнику (однократное отражение).\n3 прохода — прямой, обратный и снова прямой: часть обратной волны переотражается в сторону приёмника от граней, обращённых навстречу обратной волне (двукратное отражение). Для одиночного объекта впереди источника таких граней на пути обратной волны нет, и проход 3 пропускается.\n\nДополнительные проходы идут не по всей трассе и без уточнения сетки внутри объекта, поэтому оценка времени растёт примерно ×1.5 для двух проходов и ×2 для трёх, а не вдвое/втрое."
                                 model: [
                                     "1 проход (без отражения)",
                                     "2 прохода (однократное)",
@@ -2628,9 +2635,13 @@ ApplicationWindow {
                                 Layout.fillWidth: true
                                 Layout.preferredWidth: 0
                                 visible: p.objectEnabled && p.objectReflectionPasses > 1
-                                text: "Оценка времени расчёта: ×" + p.objectReflectionPasses
+                                text: "Оценка времени расчёта: ×"
+                                      + (Math.abs(window.objectReflectionTimeMultiplier
+                                                 - Math.round(window.objectReflectionTimeMultiplier)) < 0.001
+                                         ? Math.round(window.objectReflectionTimeMultiplier)
+                                         : window.objectReflectionTimeMultiplier.toFixed(1))
                                       + (p.objectReflectionPasses === 2 ? " (прямой + обратный)"
-                                                                        : " (прямой + обратный + прямой)")
+                                                                        : " (прямой + обратный + прямой; проход 3 для одиночного объекта часто пропускается)")
                                 color: "#ffb74d"
                                 font.pixelSize: 11
                                 wrapMode: Text.WordWrap

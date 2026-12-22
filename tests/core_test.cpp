@@ -593,9 +593,9 @@ void runFftAndSource()
             const int jDip = grid.ny / 2 + 30; // y = 3 м, сдвиг ≈ −5 м
             double upperGhost = 0.0;
             for (int m = grid.nz / 2; m < grid.nz; ++m) {
-                upperGhost = std::max(
-                    upperGhost,
-                    std::abs(narrowSource.field[static_cast<size_t>(jDip) * grid.nz + m]));
+                upperGhost =
+                    std::max(upperGhost,
+                             std::abs(narrowSource.field[static_cast<size_t>(jDip) * grid.nz + m]));
             }
             check(upperGhost < 1.0e-3,
                   "Источник: сдвиг колонки вниз не заворачивает хвост апертуры наверх",
@@ -615,8 +615,7 @@ void runFftAndSource()
             for (int j = grid.ny / 2; j < grid.ny; ++j) {
                 for (int m = 0; m < grid.nz; ++m)
                     farMax = std::max(
-                        farMax,
-                        std::abs(farSource.field[static_cast<size_t>(j) * grid.nz + m]));
+                        farMax, std::abs(farSource.field[static_cast<size_t>(j) * grid.nz + m]));
             }
             check(farMax < 1.0e-12,
                   "Источник: колонка со сдвигом больше домена обнуляется, а не заворачивается",
@@ -1897,8 +1896,7 @@ void runObject()
                   std::abs(g.minZ) < 1.0e-9 && std::abs(g.maxZ - 6.0) < 1.0e-9,
               "Объект: габариты параллелепипеда");
         check(std::abs(g.n2minus1.real() - 3.0) < 1.0e-12 &&
-                  std::abs(g.n2minus1.imag() - expectImag) <
-                      1.0e-12 * std::max(1.0, expectImag),
+                  std::abs(g.n2minus1.imag() - expectImag) < 1.0e-12 * std::max(1.0, expectImag),
               "Объект: n²−1 = (εr−1) + i·σ/(ωε₀)");
         check(objectContains(g, 90.0, 0.0, 3.0) && !objectContains(g, 90.0, 0.0, 6.5) &&
                   !objectContains(g, 80.0, 0.0, 3.0),
@@ -1930,10 +1928,9 @@ void runObject()
         sp.baseZ = 2.0;
         sp.radius = 4.0;
         const ObjectGeometry gs = prepareObject(sp, flat, freq);
-        check(gs.enabled && std::abs(gs.minZ - 2.0) < 1.0e-9 &&
-                  std::abs(gs.maxZ - 10.0) < 1.0e-9 && objectContains(gs, 50.0, 10.0, 6.0) &&
-                  objectContains(gs, 50.0, 10.0, 2.01) && !objectContains(gs, 50.0, 10.0, 1.99) &&
-                  !objectContains(gs, 54.01, 10.0, 6.0),
+        check(gs.enabled && std::abs(gs.minZ - 2.0) < 1.0e-9 && std::abs(gs.maxZ - 10.0) < 1.0e-9 &&
+                  objectContains(gs, 50.0, 10.0, 6.0) && objectContains(gs, 50.0, 10.0, 2.01) &&
+                  !objectContains(gs, 50.0, 10.0, 1.99) && !objectContains(gs, 54.01, 10.0, 6.0),
               "Объект: геометрия сферы (низ на baseZ над рельефом)");
 
         // Привязка к рельефу в точке центра.
@@ -1948,8 +1945,7 @@ void runObject()
         const double hC = sampleTerrain(bump, 90.0, 0.0).h;
         check(hC > 1.0 && std::abs(gb.minZ - hC) < 1.0e-12 &&
                   std::abs(gb.maxZ - (hC + 6.0)) < 1.0e-12,
-              "Объект: низ привязан к рельефу в точке центра",
-              "hC=" + std::to_string(hC));
+              "Объект: низ привязан к рельефу в точке центра", "hC=" + std::to_string(hC));
 
         // Фундамент по рельефу: низ следует местной земле, верх горизонтальный.
         // Наклонная плоскость h = 10 + 0.2·y: в центре 10, при y = +3 выше
@@ -1973,20 +1969,16 @@ void runObject()
         check(gf.enabled && gf.terrainFoundation &&
                   std::abs(gf.zTop - (hCenterPlane + 6.0)) < 1.0e-12 &&
                   std::abs(gf.maxZ - (hCenterPlane + 6.0)) < 1.0e-12 &&
-                  gf.minZ < hCenterPlane - 0.5 &&
-                  fRegLow == 0.0 && fFoundLow > 0.0 &&
-                  std::abs(fRegHigh - 1.0) < 1.0e-12 &&
-                  std::abs(fFoundHigh - 0.5) < 1.0e-12,
+                  gf.minZ < hCenterPlane - 0.5 && fRegLow == 0.0 && fFoundLow > 0.0 &&
+                  std::abs(fRegHigh - 1.0) < 1.0e-12 && std::abs(fFoundHigh - 0.5) < 1.0e-12,
               "Объект: фундамент следует рельефу, верх остаётся горизонтальным",
-              "minZ=" + std::to_string(gf.minZ) + ", fLow=" +
-                  std::to_string(fRegLow) + "/" + std::to_string(fFoundLow) +
-                  ", fHigh=" + std::to_string(fRegHigh) + "/" +
+              "minZ=" + std::to_string(gf.minZ) + ", fLow=" + std::to_string(fRegLow) + "/" +
+                  std::to_string(fFoundLow) + ", fHigh=" + std::to_string(fRegHigh) + "/" +
                   std::to_string(fFoundHigh));
         ObjectConfig spf = sp;
         spf.terrainFoundation = true;
         const ObjectGeometry gsf = prepareObject(spf, flat, freq);
-        check(!gsf.terrainFoundation,
-              "Объект: фундамент по рельефу не применяется к сфере");
+        check(!gsf.terrainFoundation, "Объект: фундамент по рельефу не применяется к сфере");
 
         ObjectConfig off = oc;
         off.enabled = false;
@@ -2018,8 +2010,7 @@ void runObject()
         base.maxCells = static_cast<long long>(base.grid.ny) * base.grid.nz;
 
         const SolverResult free = PweSolver().run(base);
-        check(free.ok && free.slices.size() == 2, "Объект: фоновый расчёт завершён",
-              free.error);
+        check(free.ok && free.slices.size() == 2, "Объект: фоновый расчёт завершён", free.error);
 
         // Включённый, но выключенный флагом объект не меняет результат.
         SolverConfig disabledCfg = base;
@@ -2071,8 +2062,7 @@ void runObject()
             };
             const double shadowFree = regionMeanDb(fs180, -3.0, 3.0, 2.0, 12.0);
             const double shadowOpaque = regionMeanDb(os180, -3.0, 3.0, 2.0, 12.0);
-            check(shadowOpaque < shadowFree - 6.0,
-                  "Объект: непрозрачный объект даёт тень за собой",
+            check(shadowOpaque < shadowFree - 6.0, "Объект: непрозрачный объект даёт тень за собой",
                   "поле " + std::to_string(shadowFree) + " → " + std::to_string(shadowOpaque) +
                       " дБ");
 
@@ -2107,8 +2097,8 @@ void runObject()
                     const double z = ds120.zMin + m * ds120.dz;
                     if (z < 2.0 || z > 14.0)
                         continue;
-                    insideMax = std::max(
-                        insideMax, ds120.values[static_cast<size_t>(j) * ds120.nz + m]);
+                    insideMax =
+                        std::max(insideMax, ds120.values[static_cast<size_t>(j) * ds120.nz + m]);
                 }
             }
             check(insideMax > -100.0, "Объект: диэлектрик не обнуляет поле внутри",
@@ -2169,12 +2159,10 @@ void runObject()
         withFoundation.object.terrainFoundation = true;
         const SolverResult regular = PweSolver().run(cfg);
         const SolverResult founded = PweSolver().run(withFoundation);
-        check(regular.ok && founded.ok && regular.slices.size() == 1 &&
-                  founded.slices.size() == 1,
+        check(regular.ok && founded.ok && regular.slices.size() == 1 && founded.slices.size() == 1,
               "Объект: расчёт с фундаментом на склоне завершён",
               regular.error + " / " + founded.error);
-        if (regular.ok && founded.ok && regular.slices.size() == 1 &&
-            founded.slices.size() == 1) {
+        if (regular.ok && founded.ok && regular.slices.size() == 1 && founded.slices.size() == 1) {
             auto regionMeanDb = [](const FieldSlice& s, double y0, double y1, double z0,
                                    double z1) {
                 double sum = 0.0;
@@ -2239,9 +2227,9 @@ void runObject()
         check(full.ok && full.objectRefineFactor == 4 && !full.objectRefineLimited &&
                   full.objectRefineSteps >= 5,
               "Авто-сетка: объект уточняет сетку ×4 и возвращается на базовую",
-              "ok=" + std::to_string(full.ok ? 1 : 0) + ", factor=" +
-                  std::to_string(full.objectRefineFactor) + ", steps=" +
-                  std::to_string(full.objectRefineSteps) + ", err=" + full.error);
+              "ok=" + std::to_string(full.ok ? 1 : 0) +
+                  ", factor=" + std::to_string(full.objectRefineFactor) +
+                  ", steps=" + std::to_string(full.objectRefineSteps) + ", err=" + full.error);
         if (full.ok && full.slices.size() == 2) {
             check(full.slices[0].ny == 32 - 2 * 4 && full.slices[0].nz == 32 - 4 &&
                       std::abs(full.slices[0].dy - 0.8) < 1.0e-12 &&
@@ -2261,9 +2249,9 @@ void runObject()
         check(capped.ok && capped.objectRefineFactor == 2 && capped.objectRefineLimited &&
                   capped.objectRefineSteps >= 5,
               "Авто-сетка: предел памяти ограничивает фактор до ×2",
-              "factor=" + std::to_string(capped.objectRefineFactor) + ", limited=" +
-                  std::to_string(capped.objectRefineLimited ? 1 : 0) + ", steps=" +
-                  std::to_string(capped.objectRefineSteps));
+              "factor=" + std::to_string(capped.objectRefineFactor) +
+                  ", limited=" + std::to_string(capped.objectRefineLimited ? 1 : 0) +
+                  ", steps=" + std::to_string(capped.objectRefineSteps));
 
         // Уточнение не помещается вовсе: марш идёт на базовой сетке.
         SolverConfig none = cfg;
@@ -2272,8 +2260,8 @@ void runObject()
         check(notFit.ok && notFit.objectRefineFactor == 1 && notFit.objectRefineLimited &&
                   notFit.objectRefineSteps == 0,
               "Авто-сетка: при нехватке памяти остаётся базовая сетка",
-              "factor=" + std::to_string(notFit.objectRefineFactor) + ", steps=" +
-                  std::to_string(notFit.objectRefineSteps));
+              "factor=" + std::to_string(notFit.objectRefineFactor) +
+                  ", steps=" + std::to_string(notFit.objectRefineSteps));
 
         // Геометрическое разрешение работает и для непрозрачного объекта:
         // поперечник 1.6 м на шаге 0.8 м — это 2 ячейки, нужно ×4.
@@ -2348,8 +2336,8 @@ void runObject()
         reflCfg.object.epsR = 4.0;
         reflCfg.object.sigma = 0.0;
         reflCfg.object.opaque = true;
-        const ObjectGeometry rg = prepareObject(reflCfg.object, reflCfg.terrain,
-                                                reflCfg.frequencyHz);
+        const ObjectGeometry rg =
+            prepareObject(reflCfg.object, reflCfg.terrain, reflCfg.frequencyHz);
         const Vec3 nFront = objectNormal(rg, 13.0, 0.0, 5.0, 0.0);
         const Vec3 nBack = objectNormal(rg, 17.0, 0.0, 5.0, 0.0);
         const Complex rOpaque =
@@ -2358,14 +2346,13 @@ void runObject()
             objectReflectionCoeff(rg, Polarization::Horizontal, nBack, Vec3{1.0, 0.0, 0.0});
         check(std::abs(nFront.x + 1.0) < 1.0e-12 && std::abs(nFront.y) < 1.0e-12 &&
                   std::abs(nFront.z) < 1.0e-12 &&
-                  std::abs(rOpaque - Complex(-1.0, 0.0)) < 1.0e-12 &&
-                  std::abs(rAway) < 1.0e-12,
+                  std::abs(rOpaque - Complex(-1.0, 0.0)) < 1.0e-12 && std::abs(rAway) < 1.0e-12,
               "Объект: нормаль и R = −1 непрозрачной грани");
         ObjectConfig diel = reflCfg.object;
         diel.opaque = false;
         const ObjectGeometry dg = prepareObject(diel, reflCfg.terrain, reflCfg.frequencyHz);
-        const Complex rDiel = objectReflectionCoeff(dg, Polarization::Vertical, nFront,
-                                                    Vec3{1.0, 0.0, 0.0});
+        const Complex rDiel =
+            objectReflectionCoeff(dg, Polarization::Vertical, nFront, Vec3{1.0, 0.0, 0.0});
         check(std::abs(rDiel - Complex(-1.0 / 3.0, 0.0)) < 1.0e-12,
               "Объект: R диэлектрика при нормальном падении");
         ObjectConfig sph = reflCfg.object;
@@ -2396,8 +2383,7 @@ void runObject()
         cfg.object.epsR = 4.0;
         cfg.object.sigma = 0.0;
         const SolverAdvice a = adviseSolver(cfg);
-        check(a.objectResolutionLow,
-              "Объект: подсказка замечает грубую поперечную сетку",
+        check(a.objectResolutionLow, "Объект: подсказка замечает грубую поперечную сетку",
               "ячейка " + std::to_string(a.objectCellLimitM) + " м");
 
         // Непрозрачному объекту разрешение диэлектрика не нужно.
@@ -2425,8 +2411,8 @@ void runObject()
                       (aa.objectAutoRefineRequired > aa.objectAutoRefineFactor),
               "Объект: подсказка сообщает фактор авто-уточнения",
               "нужно ×" + std::to_string(aa.objectAutoRefineRequired) + ", фактор ×" +
-                  std::to_string(aa.objectAutoRefineFactor) + ", ограничено=" +
-                  std::to_string(aa.objectAutoRefineLimited ? 1 : 0));
+                  std::to_string(aa.objectAutoRefineFactor) +
+                  ", ограничено=" + std::to_string(aa.objectAutoRefineLimited ? 1 : 0));
         SolverConfig limited = cfg;
         limited.maxCells = static_cast<long long>(limited.grid.ny) * limited.grid.nz;
         const SolverAdvice al = adviseSolver(limited);
@@ -2435,13 +2421,11 @@ void runObject()
 
         SolverConfig out = cfg;
         out.object.centerY = 100.0;
-        check(adviseSolver(out).objectOutsidePhysical,
-              "Объект: вне области по Y помечается");
+        check(adviseSolver(out).objectOutsidePhysical, "Объект: вне области по Y помечается");
 
         SolverConfig far = cfg;
         far.object.centerX = 1000.0;
-        check(adviseSolver(far).objectOutsidePhysical,
-              "Объект: за пределами xMax помечается");
+        check(adviseSolver(far).objectOutsidePhysical, "Объект: за пределами xMax помечается");
 
         SolverConfig pml = fine;
         pml.object.centerY = 10.0;
@@ -2456,10 +2440,22 @@ void runObject()
         check(ar.objectReflectionPasses == 3,
               "Объект: подсказка получает эффективное число проходов",
               "проходов=" + std::to_string(ar.objectReflectionPasses));
+        check(std::abs(ar.objectReflectionTimeMultiplier - 2.0) < 1.0e-12,
+              "Объект: множитель времени для трёх проходов ≈ ×2",
+              "множитель=" + std::to_string(ar.objectReflectionTimeMultiplier));
+        SolverConfig refl2 = refl;
+        refl2.object.reflectionPasses = 2;
+        const SolverAdvice ar2 = adviseSolver(refl2);
+        check(std::abs(ar2.objectReflectionTimeMultiplier - 1.5) < 1.0e-12,
+              "Объект: множитель времени для двух проходов ≈ ×1,5",
+              "множитель=" + std::to_string(ar2.objectReflectionTimeMultiplier));
         SolverConfig reflOff = refl;
         reflOff.object.enabled = false;
-        check(adviseSolver(reflOff).objectReflectionPasses == 1,
-              "Объект: без объекта эффективно один проход");
+        const SolverAdvice aro = adviseSolver(reflOff);
+        check(aro.objectReflectionPasses == 1 &&
+                  std::abs(aro.objectReflectionTimeMultiplier - 1.0) < 1.0e-12,
+              "Объект: без объекта эффективно один проход",
+              "множитель=" + std::to_string(aro.objectReflectionTimeMultiplier));
     }
 
     // ------------------------------------------------------------------
@@ -2513,8 +2509,30 @@ void runObject()
         for (int i = 0; i < 33; ++i)
             twoCfg.sliceRanges.push_back(11.0 + i * sampleStep);
         const SolverResult two = PweSolver().run(twoCfg);
-        check(two.ok && two.slices.size() == 33, "Отражения: два прохода завершены",
-              two.error);
+        check(two.ok && two.slices.size() == 33, "Отражения: два прохода завершены", two.error);
+
+        // Доля прогресса взвешена по стоимости проходов: второй проход
+        // короче (от первого источника до начала трассы) и идёт без
+        // уточнения сетки, поэтому стартует не с 0.5, а около 0.85.
+        {
+            SolverConfig progCfg = twoCfg;
+            progCfg.sliceRanges = {11.0};
+            double pass2Start = -1.0;
+            double prevFraction = -1.0;
+            bool monotonic = true;
+            const SolverResult progRun =
+                PweSolver().run(progCfg, nullptr, [&](double fraction, const std::string& msg) {
+                    if (prevFraction >= 0.0 && fraction + 1.0e-12 < prevFraction)
+                        monotonic = false;
+                    prevFraction = fraction;
+                    if (pass2Start < 0.0 && msg.find("Проход 2/2") != std::string::npos)
+                        pass2Start = fraction;
+                });
+            check(progRun.ok && monotonic && pass2Start > 0.75 && pass2Start < 0.95,
+                  "Отражения: прогресс многопроходного марша взвешен по стоимости проходов",
+                  "старт прохода 2/2 на " + std::to_string(pass2Start) +
+                      ", монотонно=" + (monotonic ? "да" : "нет"));
+        }
 
         if (two.ok && two.slices.size() == 33) {
             std::vector<double> vals;
@@ -2532,8 +2550,7 @@ void runObject()
             // соседние максимумы отстоят на λ/2 (8 отсчётов).
             std::vector<int> maxima;
             for (int i = 1; i + 1 < static_cast<int>(vals.size()); ++i) {
-                if (vals[i] >= vals[i - 1] && vals[i] > vals[i + 1] &&
-                    vals[i] > vmax - 3.0)
+                if (vals[i] >= vals[i - 1] && vals[i] > vals[i + 1] && vals[i] > vmax - 3.0)
                     maxima.push_back(i);
             }
             bool periodOk = maxima.size() >= 2;
@@ -2545,8 +2562,7 @@ void runObject()
             check(vmax - vmin > 1.0 && periodOk,
                   "Отражения: стоячая волна перед стенкой имеет период λ/2",
                   "размах " + std::to_string(vmax - vmin) + " дБ, максимумов " +
-                      std::to_string(maxima.size()) + ", λ/2=" +
-                      std::to_string(halfLambda));
+                      std::to_string(maxima.size()) + ", λ/2=" + std::to_string(halfLambda));
         }
 
         // Непрозрачная сфера: доля ячейки по X в каждой поперечной трубке
@@ -2569,8 +2585,7 @@ void runObject()
                     double prev = 0.0;
                     double sum = 0.0;
                     for (double x = sc.x0; x <= sc.xMax; x += 0.25) {
-                        const double f = objectFraction(g, x, y, 0.0, z, sc.grid.dy,
-                                                        sc.grid.dz);
+                        const double f = objectFraction(g, x, y, 0.0, z, sc.grid.dy, sc.grid.dz);
                         sum += std::max(0.0, f - prev);
                         prev = f;
                     }
@@ -2647,8 +2662,7 @@ void runObject()
                 for (double v : gr.slices[0].values)
                     finiteVals = finiteVals && std::isfinite(v);
             }
-            check(finiteVals,
-                  "Отражения: сфера с автоуточнением и двумя проходами завершена",
+            check(finiteVals, "Отражения: сфера с автоуточнением и двумя проходами завершена",
                   gr.error + ", фактор=" + std::to_string(gr.objectRefineFactor));
         }
 
@@ -2666,8 +2680,8 @@ void runObject()
         threeCfg.object.reflectionPasses = 3;
         threeCfg.sliceRanges = {11.0, 20.0};
         const SolverResult three = PweSolver().run(threeCfg);
-        bool finite = three.ok && three.slices.size() == 2 && twoCmp.ok &&
-                      twoCmp.slices.size() == 2;
+        bool finite =
+            three.ok && three.slices.size() == 2 && twoCmp.ok && twoCmp.slices.size() == 2;
         if (finite) {
             for (const FieldSlice& s : three.slices) {
                 for (double v : s.values)
@@ -2675,8 +2689,7 @@ void runObject()
                         finite = false;
             }
         }
-        check(finite, "Отражения: три прохода устойчивы",
-              three.error + " / " + twoCmp.error);
+        check(finite, "Отражения: три прохода устойчивы", three.error + " / " + twoCmp.error);
 
         if (finite) {
             auto sliceMaxDiff = [](const FieldSlice& a, const FieldSlice& b) {
@@ -2716,8 +2729,8 @@ void runObject()
             const Complex ph12 = reflectionPhaseForwardToBackward(k0, cfg.xMax, xInj);
             const Complex ph23 = reflectionPhaseBackwardToForward(k0, cfg.xMax, xInj);
             const Complex phSlice = reflectionPhaseBackwardSlice(k0, cfg.xMax, xSlice);
-            const Complex roundTrip = Complex(std::cos(2.0 * k0 * (xInj - xSlice)),
-                                              std::sin(2.0 * k0 * (xInj - xSlice)));
+            const Complex roundTrip =
+                Complex(std::cos(2.0 * k0 * (xInj - xSlice)), std::sin(2.0 * k0 * (xInj - xSlice)));
             check(std::abs(ph12 * ph23 - Complex(1.0, 0.0)) < 1.0e-12 &&
                       std::abs(ph12 * phSlice - roundTrip) < 1.0e-12,
                   "Отражения: фазовые множители проходов согласованы");
@@ -3177,8 +3190,7 @@ void runWideAngleAndSlope()
                 for (int m = 0; m < s.nz; ++m) {
                     const double z = s.zMin + m * s.dz;
                     if (z > 31.0)
-                        topMax = std::max(topMax,
-                                          s.values[static_cast<size_t>(j) * s.nz + m]);
+                        topMax = std::max(topMax, s.values[static_cast<size_t>(j) * s.nz + m]);
                 }
             const double relTop = topMax - s.maxDb;
             check(relTop < -110.0,
