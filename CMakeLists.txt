@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.25)
 
-project(pwe_field VERSION 1.3.1 LANGUAGES CXX)
+project(pwe_field VERSION 1.4.0 LANGUAGES CXX)
 
 # ---------------------------------------------------------------------------
 # Номер сборки
@@ -10,7 +10,7 @@ project(pwe_field VERSION 1.3.1 LANGUAGES CXX)
 # менялся CMakeLists.txt, и при явном `cmake -S ... -B ...`). Номер виден в
 # заголовке окна и в свойствах приложения: по нему легко отличить два
 # запущенных exe из одного каталога сборки. В файле хранятся версия проекта
-# и номер сборки ("1.3.1 1"): при изменении версии нумерация начинается
+# и номер сборки ("1.4.0 1"): при изменении версии нумерация начинается
 # заново с 1.
 #
 # В исходное дерево счётчик не пишется: конфигурация не должна менять файлы
@@ -170,6 +170,8 @@ qt_add_executable(apppwe_field
 
     src/backend/fieldbackend.cpp
     src/backend/fieldbackend.h
+    src/backend/fieldcodec.cpp
+    src/backend/fieldcodec.h
     src/backend/colormap.hpp
     src/terrainfile.cpp
     src/terrainfile.h
@@ -249,6 +251,8 @@ add_executable(pwe_backend_test
     tests/backend_test.cpp
     src/backend/fieldbackend.cpp
     src/backend/fieldbackend.h
+    src/backend/fieldcodec.cpp
+    src/backend/fieldcodec.h
     src/backend/colormap.hpp
     src/terrainfile.cpp
     src/terrainfile.h

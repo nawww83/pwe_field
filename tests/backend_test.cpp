@@ -7,6 +7,7 @@
 //                                 и сохранение срезов в PNG (для визуальной
 //                                 проверки).
 #include "fieldbackend.h"
+#include "fieldcodec.h"
 #include "terrainfile.h"
 #include "terrainparams.h"
 
@@ -22,8 +23,82 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <iostream>
+#include <limits>
 #include <vector>
+
+// Побитовая проверка сжатого кодека без файла и решателя: double/float
+// должны возвращаться без изменения даже для -0.0, денормальных и особых
+// значений, а геометрия срезов (2D-поле и 1D-рельеф) — сохраняться.
+static bool fieldCodecSelfCheck()
+{
+    const int ny = 5;
+    const int nz = 7;
+    std::vector<double> values(static_cast<size_t>(ny * nz));
+    for (int y = 0; y < ny; ++y) {
+        for (int z = 0; z < nz; ++z) {
+            const int i = y * nz + z;
+            values[static_cast<size_t>(i)] = std::sin(0.3 * i) * 1e3 + 0.125 * y - 0.0625 * z;
+        }
+    }
+    values[3] = -0.0;
+    values[8] = std::numeric_limits<double>::denorm_min();
+    values[11] = std::numeric_limits<double>::quiet_NaN();
+    values[17] = -std::numeric_limits<double>::infinity();
+    values[22] = std::numeric_limits<double>::max();
+
+    auto decodeDouble = [&](fieldcodec::Kind kind, const std::vector<double>& source, int rows,
+                            int cols) -> bool {
+        const QByteArray block =
+            fieldcodec::encodeDoubleArray(kind, source.data(), source.size(), rows, cols);
+        if (block.size() <= fieldcodec::kHeaderSize)
+            return false;
+        fieldcodec::BlockHeader header;
+        QString error;
+        if (!fieldcodec::parseHeader(block.left(fieldcodec::kHeaderSize), header, error))
+            return false;
+        std::vector<double> decoded;
+        if (!fieldcodec::decodeDoublePayload(header, block.mid(fieldcodec::kHeaderSize), kind, rows,
+                                             cols, decoded, error))
+            return false;
+        return decoded.size() == source.size() &&
+               std::memcmp(decoded.data(), source.data(), source.size() * sizeof(double)) == 0;
+    };
+
+    if (!decodeDouble(fieldcodec::Kind::Values, values, ny, nz))
+        return false;
+    std::vector<double> terrain(values.begin(), values.begin() + ny);
+    terrain[0] = -0.0;
+    terrain[2] = std::numeric_limits<double>::infinity();
+    if (!decodeDouble(fieldcodec::Kind::Terrain, terrain, ny, 1))
+        return false;
+
+    const int fny = 3;
+    const int fnz = 9;
+    std::vector<float> refs(static_cast<size_t>(fny * fnz));
+    for (int i = 0; i < fny * fnz; ++i)
+        refs[static_cast<size_t>(i)] = static_cast<float>(std::cos(0.2 * i) * 120.0 - 60.0);
+    refs[1] = -0.0f;
+    refs[4] = std::numeric_limits<float>::denorm_min();
+    refs[7] = std::numeric_limits<float>::quiet_NaN();
+    refs[12] = -std::numeric_limits<float>::infinity();
+    refs[19] = std::numeric_limits<float>::max();
+    const QByteArray refBlock =
+        fieldcodec::encodeFloatArray(fieldcodec::Kind::RefDb, refs.data(), refs.size(), fny, fnz);
+    if (refBlock.size() <= fieldcodec::kHeaderSize)
+        return false;
+    fieldcodec::BlockHeader refHeader;
+    QString error;
+    if (!fieldcodec::parseHeader(refBlock.left(fieldcodec::kHeaderSize), refHeader, error))
+        return false;
+    std::vector<float> decodedRefs;
+    if (!fieldcodec::decodeFloatPayload(refHeader, refBlock.mid(fieldcodec::kHeaderSize),
+                                        fieldcodec::Kind::RefDb, fny, fnz, decodedRefs, error))
+        return false;
+    return decodedRefs.size() == refs.size() &&
+           std::memcmp(decodedRefs.data(), refs.data(), refs.size() * sizeof(float)) == 0;
+}
 
 // Синхронный прогон маленькой конфигурации: нужен проверкам, которые должны
 // получить готовый результат до продолжения основного сценария.
@@ -52,6 +127,10 @@ int main(int argc, char* argv[])
 
     FieldBackend backend;
     int failures = 0;
+    if (!fieldCodecSelfCheck()) {
+        std::cout << "fieldcodec: FAIL побитовое кодирование массивов\n";
+        ++failures;
+    }
 
     // Пауза и продолжение.
     if (modeArg == QStringLiteral("pause")) {
@@ -1826,6 +1905,8 @@ int main(int argc, char* argv[])
             // приниматься за поле.
             FieldBackend empty;
             const QVariantMap emptySave = empty.saveField(fieldPath + QStringLiteral(".empty"));
+            const QVariantMap emptyCompressedSave =
+                empty.saveFieldCompressed(fieldPath + QStringLiteral(".emptyz"));
             const QString alienPath = fieldPath + QStringLiteral(".alien");
             QFile alien(alienPath);
             if (alien.open(QIODevice::WriteOnly)) {
@@ -1834,6 +1915,7 @@ int main(int argc, char* argv[])
             }
             const QVariantMap alienLoad = restored.loadField(alienPath);
             const bool rejects = !emptySave.value(QStringLiteral("ok")).toBool() &&
+                                 !emptyCompressedSave.value(QStringLiteral("ok")).toBool() &&
                                  !alienLoad.value(QStringLiteral("ok")).toBool() &&
                                  !alienLoad.value(QStringLiteral("error")).toString().isEmpty();
             if (!rejects) {
@@ -1869,9 +1951,152 @@ int main(int argc, char* argv[])
                 ++failures;
             }
 
+            // Сжатое поле (*.pwefieldz): тот же заголовок и срезы, но данные
+            // массивов упакованы блоками fieldcodec. Проверяем размер, точное
+            // совпадение профиля, восстановление без расчёта и отказ на
+            // повреждённых/обрезанных данных.
+            const QVariantMap savedCompressed = backend.saveFieldCompressed(fieldPath);
+            const QString compressedFilePath =
+                savedCompressed.value(QStringLiteral("path")).toString();
+            FieldBackend restoredCompressed;
+            const QVariantMap loadedCompressed = restoredCompressed.loadField(compressedFilePath);
+            const QVariantMap compressedBefore = backend.profile(QStringLiteral("vertical"), 0.0);
+            const QVariantMap compressedAfter =
+                restoredCompressed.profile(QStringLiteral("vertical"), 0.0);
+            const QVariantList compressedBeforeValues =
+                compressedBefore.value(QStringLiteral("values")).toList();
+            const QVariantList compressedAfterValues =
+                compressedAfter.value(QStringLiteral("values")).toList();
+            bool compressedExactValues =
+                compressedBeforeValues.size() == compressedAfterValues.size() &&
+                compressedBeforeValues.size() > 0;
+            for (int i = 0; compressedExactValues && i < compressedBeforeValues.size(); ++i) {
+                if (compressedBeforeValues[i].toDouble() != compressedAfterValues[i].toDouble())
+                    compressedExactValues = false;
+            }
+            const QImage compressedImage =
+                restoredCompressed.sliceData().value(QStringLiteral("image")).value<QImage>();
+            const bool compressedOk =
+                savedCompressed.value(QStringLiteral("ok")).toBool() &&
+                savedCompressed.value(QStringLiteral("compressed")).toBool() &&
+                compressedFilePath == fieldPath + QStringLiteral(".pwefieldz") &&
+                QFile::exists(compressedFilePath) &&
+                savedCompressed.value(QStringLiteral("bytes")).toLongLong() > 0 &&
+                savedCompressed.value(QStringLiteral("bytes")).toLongLong() <
+                    savedField.value(QStringLiteral("bytes")).toLongLong() &&
+                loadedCompressed.value(QStringLiteral("ok")).toBool() &&
+                loadedCompressed.value(QStringLiteral("compressed")).toBool() &&
+                loadedCompressed.value(QStringLiteral("slices")).toInt() == labels.size() &&
+                loadedCompressed.value(QStringLiteral("mode")).toString() ==
+                    loadedField.value(QStringLiteral("mode")).toString() &&
+                restoredCompressed.sliceLabels() == labels &&
+                restoredCompressed.sliceData().value(QStringLiteral("loss")).toBool() &&
+                restoredCompressed.sliceData().value(QStringLiteral("modeTitle")).toString() ==
+                    QStringLiteral("Потери, дБ") &&
+                restoredCompressed.zAbsolute() &&
+                restoredCompressed.sliceData().value(QStringLiteral("zAbsolute")).toBool() &&
+                compressedExactValues && !compressedImage.isNull() &&
+                compressedImage == originalImage && !restoredCompressed.runInfo().isEmpty() &&
+                restoredCompressed.errorText().isEmpty();
+            if (!compressedOk) {
+                std::cout
+                    << "field:   FAIL сжатое поле: save ok="
+                    << savedCompressed.value(QStringLiteral("ok")).toBool() << " err="
+                    << savedCompressed.value(QStringLiteral("error")).toString().toStdString()
+                    << ", bytes=" << savedCompressed.value(QStringLiteral("bytes")).toLongLong()
+                    << " raw=" << savedField.value(QStringLiteral("bytes")).toLongLong()
+                    << ", load ok=" << loadedCompressed.value(QStringLiteral("ok")).toBool()
+                    << " err="
+                    << loadedCompressed.value(QStringLiteral("error")).toString().toStdString()
+                    << ", exact=" << compressedExactValues << "\n";
+                ++failures;
+            }
+
+            // Повреждённый последний байт и обрезанный файл не должны
+            // приниматься за поле (CRC32 или поток zlib отвергают).
+            QFile compressedRead(compressedFilePath);
+            bool compressedReadOk = compressedRead.open(QIODevice::ReadOnly);
+            const QByteArray compressedBytes =
+                compressedReadOk ? compressedRead.readAll() : QByteArray();
+            compressedReadOk = compressedReadOk && !compressedBytes.isEmpty();
+            compressedRead.close();
+            const QString corruptPath = fieldPath + QStringLiteral(".corruptz");
+            const QString truncatedPath = fieldPath + QStringLiteral(".truncatedz");
+            bool corruptWritten = false;
+            bool truncatedWritten = false;
+            if (compressedReadOk) {
+                QByteArray corruptBytes = compressedBytes;
+                corruptBytes[corruptBytes.size() - 1] =
+                    static_cast<char>(corruptBytes.back() ^ 0x5A);
+                QFile corruptFile(corruptPath);
+                if (corruptFile.open(QIODevice::WriteOnly)) {
+                    corruptWritten = corruptFile.write(corruptBytes) == corruptBytes.size();
+                    corruptFile.close();
+                }
+                QFile truncatedFile(truncatedPath);
+                if (truncatedFile.open(QIODevice::WriteOnly)) {
+                    const QByteArray cut = compressedBytes.left(compressedBytes.size() / 2);
+                    truncatedWritten = truncatedFile.write(cut) == cut.size();
+                    truncatedFile.close();
+                }
+            }
+            FieldBackend corruptLoader;
+            const QVariantMap corruptLoad = corruptLoader.loadField(corruptPath);
+            FieldBackend truncatedLoader;
+            const QVariantMap truncatedLoad = truncatedLoader.loadField(truncatedPath);
+            const bool corruptionRejected =
+                corruptWritten && truncatedWritten &&
+                !corruptLoad.value(QStringLiteral("ok")).toBool() &&
+                !corruptLoad.value(QStringLiteral("error")).toString().isEmpty() &&
+                !truncatedLoad.value(QStringLiteral("ok")).toBool() &&
+                !truncatedLoad.value(QStringLiteral("error")).toString().isEmpty() &&
+                corruptLoader.sliceLabels().isEmpty() && truncatedLoader.sliceLabels().isEmpty();
+            if (!corruptionRejected) {
+                std::cout << "field:   FAIL повреждённое сжатое поле: corrupt ok="
+                          << corruptLoad.value(QStringLiteral("ok")).toBool() << " err='"
+                          << corruptLoad.value(QStringLiteral("error")).toString().toStdString()
+                          << "', truncated ok="
+                          << truncatedLoad.value(QStringLiteral("ok")).toBool() << " err='"
+                          << truncatedLoad.value(QStringLiteral("error")).toString().toStdString()
+                          << "'\n";
+                ++failures;
+            }
+
+            // Сжатое поле тоже уважает бюджет ОЗУ и проверяет его до
+            // распаковки блоков.
+            QVariantMap compressedOverBudget;
+            {
+                qputenv("PWE_MEMORY_BUDGET_MB", "0.001");
+                FieldBackend tiny;
+                qunsetenv("PWE_MEMORY_BUDGET_MB");
+                compressedOverBudget = tiny.loadField(compressedFilePath);
+            }
+            const bool compressedBudgetOk =
+                !compressedOverBudget.value(QStringLiteral("ok")).toBool() &&
+                compressedOverBudget.value(QStringLiteral("error"))
+                    .toString()
+                    .contains(QStringLiteral("бюджет"));
+            if (!compressedBudgetOk) {
+                std::cout
+                    << "field:   FAIL сжатое поле загружено сверх бюджета: err='"
+                    << compressedOverBudget.value(QStringLiteral("error")).toString().toStdString()
+                    << "'\n";
+                ++failures;
+            }
+
+            if (compressedOk && corruptionRejected && compressedBudgetOk) {
+                std::cout << "field:   сжатое поле: "
+                          << savedField.value(QStringLiteral("bytes")).toLongLong() << " Б -> "
+                          << savedCompressed.value(QStringLiteral("bytes")).toLongLong()
+                          << " Б, данные совпадают, битые/обрезанные отвергнуты\n";
+            }
+
             // Возвращаем привычную ось для дальнейших проверок и перезапуска.
             backend.setZAbsolute(false);
             QFile::remove(fieldFilePath);
+            QFile::remove(compressedFilePath);
+            QFile::remove(corruptPath);
+            QFile::remove(truncatedPath);
             QFile::remove(alienPath);
         }
 

@@ -1,6 +1,7 @@
 #include "fieldbackend.h"
 
 #include "colormap.hpp"
+#include "fieldcodec.h"
 #include "logging.hpp"
 #include "numfmt.h"
 #include "terrainfile.h"
@@ -23,7 +24,9 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <numeric>
 #include <sstream>
+#include <type_traits>
 #include <utility>
 
 #ifdef _WIN32
@@ -63,10 +66,15 @@ constexpr int kHardMaxNz = 1024;
 constexpr int kSessionVersion = 1;
 
 // Версия двоичного формата сохранённого поля (см. FieldBackend::saveField).
-// Заголовок — JSON, данные — подряд идущие массивы double в порядке срезов:
-// values, refDb, terrain. QDataStream пишет их в little-endian независимо от
+// Версия 1 — заголовок JSON и подряд идущие массивы double: values, refDb,
+// terrain. Версия 2 — тот же заголовок и магия PWEFIELD, но данные каждого
+// массива лежат отдельными блоками fieldcodec (сжатие с учётом структуры
+// поля). QDataStream и блочные заголовки пишут little-endian независимо от
 // машины, поэтому файл переносим между Windows и Linux.
-constexpr int kFieldVersion = 1;
+constexpr int kFieldVersionRaw = 1;
+constexpr int kFieldVersionCompressed = 2;
+// Максимальная понимаемая версия (сообщения «понимает до N»).
+constexpr int kFieldVersion = kFieldVersionCompressed;
 constexpr char kFieldMagic[8] = {'P', 'W', 'E', 'F', 'I', 'E', 'L', 'D'};
 // Защита от повреждённого заголовка: JSON на десятки мегабайт — уже не
 // заголовок поля, а мусор.
@@ -3157,15 +3165,29 @@ QVariantMap FieldBackend::loadSession(const QString& path) const
 // Поле: самодостаточный двоичный файл со всеми посчитанными срезами.
 //
 // Заголовок — компактный JSON (размеры, оси, единицы, частота, настройки
-// вида), за ним подряд идут массивы double: поле, опорное поле и рельеф
-// каждого среза. Такой файл открывается без решателя: карта, переключение
-// срезов и 1D-профили работают по сохранённым данным. Формат помечен
-// сигнатурой PWEFIELD и версией; чужие и повреждённые файлы отвергаются.
+// вида). В обычном файле (*.pwefield, версия 1) за ним подряд идут массивы
+// double: поле, опорное поле и рельеф каждого среза. В сжатом файле
+// (*.pwefieldz, версия 2) каждый массив лежит отдельным блоком fieldcodec:
+// упорядоченные ключи IEEE-754, пространственное предсказание, зигзаг,
+// байтовые плоскости и zlib. Оба формата открываются без решателя и дают
+// одинаковые срезы; выбор формата при сохранении — только удобство размера и
+// скорости записи/чтения.
 // ---------------------------------------------------------------------------
 QVariantMap FieldBackend::saveField(const QString& path)
 {
+    return saveFieldImpl(path, false);
+}
+
+QVariantMap FieldBackend::saveFieldCompressed(const QString& path)
+{
+    return saveFieldImpl(path, true);
+}
+
+QVariantMap FieldBackend::saveFieldImpl(const QString& path, bool compressed)
+{
     QVariantMap out;
-    const QString target = withDefaultSuffix(path, QStringLiteral("pwefield"));
+    const QString target = withDefaultSuffix(path, compressed ? QStringLiteral("pwefieldz")
+                                                              : QStringLiteral("pwefield"));
     if (target.isEmpty()) {
         out.insert(QStringLiteral("ok"), false);
         out.insert(QStringLiteral("error"), QStringLiteral("не указан файл"));
@@ -3177,6 +3199,7 @@ QVariantMap FieldBackend::saveField(const QString& path)
         return out;
     }
 
+    const int version = compressed ? kFieldVersionCompressed : kFieldVersionRaw;
     QJsonArray sliceArray;
     for (const pwe::FieldSlice& slice : m_slices) {
         const qint64 cells = static_cast<qint64>(slice.ny) * static_cast<qint64>(slice.nz);
@@ -3214,7 +3237,9 @@ QVariantMap FieldBackend::saveField(const QString& path)
 
     QJsonObject root;
     root.insert(QStringLiteral("type"), QStringLiteral("pwe-field"));
-    root.insert(QStringLiteral("version"), kFieldVersion);
+    root.insert(QStringLiteral("version"), version);
+    if (compressed)
+        root.insert(QStringLiteral("compressed"), true);
     root.insert(QStringLiteral("frequencyMHz"), m_config.frequencyHz / 1.0e6);
     root.insert(QStringLiteral("antennaHeight"), m_config.antenna.height);
     root.insert(QStringLiteral("sourceTerrainH"), m_sourceTerrainH);
@@ -3240,27 +3265,72 @@ QVariantMap FieldBackend::saveField(const QString& path)
     QDataStream stream(&file);
     stream.setVersion(QDataStream::Qt_6_0);
     stream.setByteOrder(QDataStream::LittleEndian);
-    // Все массивы пишутся как double: так чтение не зависит от разрядности
-    // float на платформе, а refDb всё равно приходит из float и округляется
-    // без потерь.
+    // В обычном формате все массивы пишутся как double: так чтение не зависит
+    // от разрядности float на платформе, а refDb всё равно приходит из float и
+    // округляется без потерь. В сжатом refDb хранится как float32 — ровно тот
+    // тип, который лежит в FieldSlice.
     stream.setFloatingPointPrecision(QDataStream::DoublePrecision);
 
     const QByteArray header = QJsonDocument(root).toJson(QJsonDocument::Compact);
-    stream.writeRawData(kFieldMagic, 8);
-    stream << static_cast<quint32>(kFieldVersion);
+    bool writeOk = stream.writeRawData(kFieldMagic, 8) == 8;
+    stream << static_cast<quint32>(version);
     stream << static_cast<quint32>(header.size());
-    stream.writeRawData(header.constData(), header.size());
+    writeOk = writeOk && stream.writeRawData(header.constData(), header.size()) == header.size();
 
-    for (const pwe::FieldSlice& slice : m_slices) {
-        for (double v : slice.values)
-            stream << v;
-        for (float v : slice.refDb)
-            stream << static_cast<double>(v);
-        for (double h : slice.terrain)
-            stream << h;
+    if (!compressed) {
+        for (const pwe::FieldSlice& slice : m_slices) {
+            for (double v : slice.values)
+                stream << v;
+            for (float v : slice.refDb)
+                stream << static_cast<double>(v);
+            for (double h : slice.terrain)
+                stream << h;
+        }
+    } else {
+        QString blockError;
+        for (const pwe::FieldSlice& slice : m_slices) {
+            auto writeBlock = [&](const QByteArray& block) -> bool {
+                if (block.isEmpty()) {
+                    blockError = QStringLiteral("не удалось сжать данные поля");
+                    return false;
+                }
+                if (stream.writeRawData(block.constData(), static_cast<int>(block.size())) !=
+                    block.size()) {
+                    blockError = QStringLiteral("не удалось записать данные поля");
+                    return false;
+                }
+                return true;
+            };
+
+            const QByteArray valuesBlock =
+                fieldcodec::encodeDoubleArray(fieldcodec::Kind::Values, slice.values.data(),
+                                              slice.values.size(), slice.ny, slice.nz);
+            if (!writeBlock(valuesBlock))
+                break;
+            if (!slice.refDb.empty()) {
+                const QByteArray refBlock =
+                    fieldcodec::encodeFloatArray(fieldcodec::Kind::RefDb, slice.refDb.data(),
+                                                 slice.refDb.size(), slice.ny, slice.nz);
+                if (!writeBlock(refBlock))
+                    break;
+            }
+            if (!slice.terrain.empty()) {
+                const QByteArray terrainBlock = fieldcodec::encodeDoubleArray(
+                    fieldcodec::Kind::Terrain, slice.terrain.data(), slice.terrain.size(),
+                    static_cast<int>(slice.terrain.size()), 1);
+                if (!writeBlock(terrainBlock))
+                    break;
+            }
+        }
+        if (!blockError.isEmpty()) {
+            file.cancelWriting();
+            out.insert(QStringLiteral("ok"), false);
+            out.insert(QStringLiteral("error"), blockError);
+            return out;
+        }
     }
 
-    if (stream.status() != QDataStream::Ok) {
+    if (!writeOk || stream.status() != QDataStream::Ok) {
         file.cancelWriting();
         out.insert(QStringLiteral("ok"), false);
         out.insert(QStringLiteral("error"), QStringLiteral("не удалось записать данные поля"));
@@ -3278,6 +3348,7 @@ QVariantMap FieldBackend::saveField(const QString& path)
     out.insert(QStringLiteral("path"), target);
     out.insert(QStringLiteral("bytes"), QFileInfo(target).size());
     out.insert(QStringLiteral("slices"), static_cast<int>(m_slices.size()));
+    out.insert(QStringLiteral("compressed"), compressed);
     return out;
 }
 
@@ -3317,6 +3388,7 @@ QVariantMap FieldBackend::loadField(const QString& path)
         return fail(QStringLiteral("версия файла %1 не поддерживается (программа понимает до %2)")
                         .arg(version)
                         .arg(kFieldVersion));
+    const bool compressed = (version == static_cast<quint32>(kFieldVersionCompressed));
 
     quint32 headerSize = 0;
     stream >> headerSize;
@@ -3416,16 +3488,12 @@ QVariantMap FieldBackend::loadField(const QString& path)
             return fail(QStringLiteral("в срезе x = %1 м нет опорного поля")
                             .arg(numfmt::number(slice.x, 1)));
 
-        // Проверяем длину файла до выделения памяти: битый заголовок не
-        // должен приводить к попытке выделить гигабайты.
-        const qint64 payload = 8 * (valueCount + refCount + terrainCount);
-        if (file.pos() + payload > fileSize)
-            return fail(QStringLiteral("файл обрывается в данных среза x = %1 м")
-                            .arg(numfmt::number(slice.x, 1)));
-
         // Бюджет проверяется по накопленному объёму: до текущего среза память
         // уже занята, и именно суммарная величина, а не размер одного среза,
-        // определяет, влезет ли поле целиком.
+        // определяет, влезет ли поле целиком. Оценка та же, что для обычного
+        // файла (все массивы как double), поэтому сжатый файл не позволяет
+        // обойти ограничение за счёт меньшего размера refDb на диске.
+        const qint64 payload = 8 * (valueCount + refCount + terrainCount);
         totalPayload += payload;
         if (m_budgetBytes > 0.0 && static_cast<double>(totalPayload) > m_budgetBytes)
             return fail(QStringLiteral("поле целиком требует ≈ %1 памяти, а бюджет — %2. "
@@ -3433,18 +3501,88 @@ QVariantMap FieldBackend::loadField(const QString& path)
                             .arg(formatBytes(static_cast<double>(totalPayload)),
                                  formatBytes(m_budgetBytes)));
 
-        slice.values.resize(static_cast<size_t>(valueCount));
-        for (double& v : slice.values)
-            stream >> v;
-        slice.refDb.resize(static_cast<size_t>(refCount));
-        for (float& v : slice.refDb) {
-            double d = 0.0;
-            stream >> d;
-            v = static_cast<float>(d);
+        if (!compressed) {
+            // Проверяем длину файла до выделения памяти: битый заголовок не
+            // должен приводить к попытке выделить гигабайты.
+            if (file.pos() + payload > fileSize)
+                return fail(QStringLiteral("файл обрывается в данных среза x = %1 м")
+                                .arg(numfmt::number(slice.x, 1)));
+
+            slice.values.resize(static_cast<size_t>(valueCount));
+            for (double& v : slice.values)
+                stream >> v;
+            slice.refDb.resize(static_cast<size_t>(refCount));
+            for (float& v : slice.refDb) {
+                double d = 0.0;
+                stream >> d;
+                v = static_cast<float>(d);
+            }
+            slice.terrain.resize(static_cast<size_t>(terrainCount));
+            for (double& h : slice.terrain)
+                stream >> h;
+        } else {
+            auto readBlock = [&](fieldcodec::Kind expectedKind, qint64 count, int ny, int nz,
+                                 auto& target) -> QString {
+                QByteArray headerBytes;
+                headerBytes.resize(fieldcodec::kHeaderSize);
+                if (stream.readRawData(headerBytes.data(), fieldcodec::kHeaderSize) !=
+                    fieldcodec::kHeaderSize) {
+                    return QStringLiteral("файл обрывается в данных среза x = %1 м")
+                        .arg(numfmt::number(slice.x, 1));
+                }
+                fieldcodec::BlockHeader blockHeader;
+                QString codecError;
+                if (!fieldcodec::parseHeader(headerBytes, blockHeader, codecError))
+                    return QStringLiteral("блок данных среза x = %1 м повреждён: %2")
+                        .arg(numfmt::number(slice.x, 1), codecError);
+                const quint64 expectedBytes =
+                    fieldcodec::expectedRawBytes(expectedKind, static_cast<std::size_t>(count));
+                if (blockHeader.kind != expectedKind || blockHeader.rawBytes != expectedBytes)
+                    return QStringLiteral(
+                               "блок данных среза x = %1 м повреждён: не совпадает размер")
+                        .arg(numfmt::number(slice.x, 1));
+                if (blockHeader.packedBytes >
+                        static_cast<quint32>(std::numeric_limits<int>::max()) ||
+                    file.pos() + static_cast<qint64>(blockHeader.packedBytes) > fileSize) {
+                    return QStringLiteral("файл обрывается в данных среза x = %1 м")
+                        .arg(numfmt::number(slice.x, 1));
+                }
+                QByteArray blockPayload;
+                blockPayload.resize(static_cast<int>(blockHeader.packedBytes));
+                if (stream.readRawData(blockPayload.data(), blockPayload.size()) !=
+                    blockPayload.size()) {
+                    return QStringLiteral("файл обрывается в данных среза x = %1 м")
+                        .arg(numfmt::number(slice.x, 1));
+                }
+                using Value = typename std::decay_t<decltype(target)>::value_type;
+                bool ok = false;
+                if constexpr (std::is_same_v<Value, float>) {
+                    ok = fieldcodec::decodeFloatPayload(blockHeader, blockPayload, expectedKind, ny,
+                                                        nz, target, codecError);
+                } else {
+                    ok = fieldcodec::decodeDoublePayload(blockHeader, blockPayload, expectedKind,
+                                                         ny, nz, target, codecError);
+                }
+                if (!ok) {
+                    return QStringLiteral("срез x = %1 м: %2")
+                        .arg(numfmt::number(slice.x, 1), codecError);
+                }
+                return {};
+            };
+
+            QString blockError =
+                readBlock(fieldcodec::Kind::Values, valueCount, slice.ny, slice.nz, slice.values);
+            if (blockError.isEmpty() && refCount > 0) {
+                blockError =
+                    readBlock(fieldcodec::Kind::RefDb, refCount, slice.ny, slice.nz, slice.refDb);
+            }
+            if (blockError.isEmpty() && terrainCount > 0) {
+                blockError = readBlock(fieldcodec::Kind::Terrain, terrainCount,
+                                       static_cast<int>(terrainCount), 1, slice.terrain);
+            }
+            if (!blockError.isEmpty())
+                return fail(blockError);
         }
-        slice.terrain.resize(static_cast<size_t>(terrainCount));
-        for (double& h : slice.terrain)
-            stream >> h;
 
         if (stream.status() != QDataStream::Ok)
             return fail(QStringLiteral("файл повреждён: не удалось прочитать срез x = %1 м")
@@ -3552,6 +3690,7 @@ QVariantMap FieldBackend::loadField(const QString& path)
     out.insert(QStringLiteral("slices"), static_cast<int>(m_slices.size()));
     out.insert(QStringLiteral("mode"), displayModeText(m_config.mode));
     out.insert(QStringLiteral("sliceIndex"), m_sliceIndex);
+    out.insert(QStringLiteral("compressed"), compressed);
     return out;
 }
 

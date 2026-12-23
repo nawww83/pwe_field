@@ -87,8 +87,8 @@ class FieldBackend : public QObject {
     // 2 — прямой + обратный, 3 — прямой + обратный + прямой. Хранится в
     // backend как значение по умолчанию для параметров запуска и для
     // подсказок; интерфейс передаёт его же ключом objectReflectionPasses.
-    Q_PROPERTY(int objectReflectionPasses READ objectReflectionPasses WRITE setObjectReflectionPasses
-                   NOTIFY objectReflectionPassesChanged)
+    Q_PROPERTY(int objectReflectionPasses READ objectReflectionPasses WRITE
+                   setObjectReflectionPasses NOTIFY objectReflectionPassesChanged)
 
 public:
     explicit FieldBackend(QObject* parent = nullptr);
@@ -216,9 +216,12 @@ public:
     // Сохраняются сетка и оси каждого среза, поле, опорное поле и рельеф,
     // а также частота и настройки вида. Такой файл открывается без расчёта:
     // карта, срезы и 1D-профили строятся прямо из него.
+    // saveField пишет обычный формат *.pwefield, saveFieldCompressed — сжатый
+    // *.pwefieldz (оба читаются loadField по версии в заголовке).
     // Возвращают {"ok": bool, "error": QString, ...}; при загрузке поле
     // заменяет текущие срезы, а не дополняет их.
     Q_INVOKABLE QVariantMap saveField(const QString& path);
+    Q_INVOKABLE QVariantMap saveFieldCompressed(const QString& path);
     Q_INVOKABLE QVariantMap loadField(const QString& path);
     // Сбросить подсказки, привязанные к последнему расчёту (предупреждение о
     // PML, оценку опций). Нужен после загрузки сеанса: входные параметры уже
@@ -251,6 +254,8 @@ signals:
     void objectReflectionPassesChanged();
 
 private:
+    // Общая реализация saveField/saveFieldCompressed: raw v1 или сжатый v2.
+    QVariantMap saveFieldImpl(const QString& path, bool compressed);
     // Преобразует параметры интерфейса в конфиг решателя. Общая часть start()
     // и advise(): ошибка (не читается файл высот) возвращается текстом, а не
     // через состояние интерфейса. terrainFileName/terrainFormat могут быть
@@ -259,8 +264,7 @@ private:
     // файле); terrainNotes, если задан, получает примечания загрузчика.
     bool configFromParams(const QVariantMap& params, pwe::SolverConfig& cfg,
                           QString* terrainFileName, QString* terrainFormat, QString* error,
-                          bool useTerrainCache = false,
-                          QStringList* terrainNotes = nullptr) const;
+                          bool useTerrainCache = false, QStringList* terrainNotes = nullptr) const;
 
     // Разбор файла высот с кэшем по (путь, размер, время изменения, геометрия).
     // Только для вызовов, которые не должны подхватывать правки на диске
@@ -268,8 +272,7 @@ private:
     // noteScaling = false отключает примечание о растяжении на область
     // расчёта — нужно предпросмотру, который грузит файл в условную область.
     terrainfile::Result loadTerrainCached(const QString& path, double xMax, double ySpan,
-                                          int maxCells, double y0,
-                                          bool noteScaling = true) const;
+                                          int maxCells, double y0, bool noteScaling = true) const;
 
     void setRunning(bool value);
     void setPaused(bool value);
@@ -313,8 +316,7 @@ private:
     std::atomic_bool m_pause{false};
     // Живое число потоков (0 — авто). Этим же объектом владеет конфиг
     // текущего прогона, поэтому изменение видно решателю без перезапуска.
-    std::shared_ptr<std::atomic<int>> m_liveThreads =
-        std::make_shared<std::atomic<int>>(0);
+    std::shared_ptr<std::atomic<int>> m_liveThreads = std::make_shared<std::atomic<int>>(0);
     QFuture<void> m_future;
     bool m_running = false;
     bool m_paused = false;
