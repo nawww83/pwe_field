@@ -744,21 +744,21 @@ double objectResolvingStepLimit(const ObjectGeometry& g, double lambda, double q
     return limit;
 }
 
-double objectAxialStepLimit(const ObjectGeometry& g, double lambda)
+double objectAxialStepLimit(const ObjectGeometry& g, double lambda, double qualityDiv)
 {
     if (!g.enabled || g.opaque)
         return std::numeric_limits<double>::infinity();
     const double dm = std::abs(g.n2minus1);
     if (!(dm > 1.0e-12) || !(lambda > 0.0))
         return std::numeric_limits<double>::infinity();
-    // Схема Кранка–Николсона второго порядка устойчива и точна при
-    // набеге фазы до ~1 рада на шаг: ошибка фазы ~Δφ³/12 (при 1 рад это
-    // ~0.08 рад ≈ 4.7°), а BiCGSTAB+MG с многосеточным предобусловливателем
-    // сходится и на вдвое более крупном dx. Прежний предел 0.5 рад давал
-    // вдвое больше шагов по X внутри тоннеля без заметного выигрыша.
-    constexpr double kMaxPhaseRad = 1.0;
-    // k0·|n²−1|/2 · dx ≤ kMaxPhaseRad, k0 = 2π/λ.
-    return kMaxPhaseRad * lambda / (kPi * dm);
+    // Схема Кранка–Николсона второго порядка допускает набег фазы до ~1 рад
+    // на шаг (ошибка ~Δφ³/12 ≈ 0.08 рад), но на более точных пресетах
+    // оставляем запас по фазе: черновик — 1.0 рад, обычная — 0.75 рад,
+    // точная — 0.5 рад. Так качество сетки управляет не только поперечным
+    // шагом, но и дроблением шага по X внутри диэлектрика.
+    const double maxPhaseRad = (qualityDiv <= 4.5) ? 1.0 : (qualityDiv <= 7.0) ? 0.75 : 0.5;
+    // k0·|n²−1|/2 · dx ≤ maxPhaseRad, k0 = 2π/λ.
+    return maxPhaseRad * lambda / (kPi * dm);
 }
 
 namespace {
@@ -766,7 +766,8 @@ constexpr double kCurvatureAnglePerStep = 0.22;
 } // namespace
 
 double objectMarchWorkFactor(const std::vector<ObjectGeometry>& objects, double xPhys,
-                             double lambda, double dx, double refineScale, bool includeCurvature)
+                             double lambda, double dx, double refineScale, bool includeCurvature,
+                             double qualityDiv)
 {
     bool insideAny = false;
     bool insideDielectric = false;
@@ -779,7 +780,7 @@ double objectMarchWorkFactor(const std::vector<ObjectGeometry>& objects, double 
         insideAny = true;
         if (!g.opaque && std::norm(g.n2minus1) > 0.0) {
             insideDielectric = true;
-            stepLimit = std::min(stepLimit, objectAxialStepLimit(g, lambda));
+            stepLimit = std::min(stepLimit, objectAxialStepLimit(g, lambda, qualityDiv));
         }
         if (includeCurvature && g.reflectionPasses > 1) {
             const double radius = objectCurvatureRadiusAlongX(g);

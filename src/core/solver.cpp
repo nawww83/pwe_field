@@ -405,7 +405,8 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                 if (b > a) {
                     const double mid = 0.5 * (a + b);
                     intervalWork = (b - a) * objectMarchWorkFactor(objects, mid, res.wavelength,
-                                                                   cfg.dx, refineScale, multiPass);
+                                                                   cfg.dx, refineScale, multiPass,
+                                                                   cfg.grid.qualityDiv);
                 }
                 pass1WorkCum[k] = pass1WorkCum[k - 1] + intervalWork;
             }
@@ -657,7 +658,7 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
         // Внутри диэлектрика объёмный член CN даёт фазовый набег
         // k0·|n²−1|/2·dx. При крупном dx (например, 2λ у «Черновика») это
         // десятки радиан на шаг, что портит фазу и усиливает жёсткость
-        // матрицы. Ограничиваем шаг до 1.0 рад на ячейку (objectAxialStepLimit).
+        // матрицы. Ограничиваем шаг по допуску пресета (objectAxialStepLimit).
         auto dielectricAxialStepLimit = [&](double xx) {
             double limit = std::numeric_limits<double>::infinity();
             for (const ObjectGeometry& o : passObjects) {
@@ -666,7 +667,8 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                 const auto [a, b] = localObjectSpan(o);
                 if (xx < a - epsX || xx >= b - epsX)
                     continue;
-                limit = std::min(limit, objectAxialStepLimit(o, res.wavelength));
+                limit =
+                    std::min(limit, objectAxialStepLimit(o, res.wavelength, cfg.grid.qualityDiv));
             }
             return limit;
         };

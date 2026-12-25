@@ -1364,11 +1364,11 @@ void FieldBackend::start(const QVariantMap& params)
                                             : (fraction >= lastLogFraction + 0.05);
                 const bool byTime = (elapsed - lastLogSeconds >= 60.0);
                 if (special || byFraction || byTime) {
-                    std::ostringstream os;
-                    os << "Прогресс " << (fraction * 100.0) << "%, прошло " << elapsed << " с";
+                    QString line = QString::asprintf("Прогресс %5.1f%%, прошло %6.1f с",
+                                                     fraction * 100.0, elapsed);
                     if (!text.isEmpty())
-                        os << ": " << text.toStdString();
-                    pwe::logging::write(special ? "WARN" : "INFO", os.str());
+                        line += QStringLiteral(": ") + text;
+                    pwe::logging::write(special ? "WARN" : "INFO", line.toStdString());
                     lastLogFraction = fraction;
                     lastLogSeconds = elapsed;
                 }
@@ -2165,8 +2165,9 @@ QVariantMap FieldBackend::suggestGrid(const QVariantMap& params) const
             const double b = cuts[k];
             if (!(b > a))
                 continue;
-            work += (b - a) * pwe::objectMarchWorkFactor(sgGeoms, 0.5 * (a + b), lambda, dx,
-                                                         refineScale, reflectionPasses > 1);
+            work +=
+                (b - a) * pwe::objectMarchWorkFactor(sgGeoms, 0.5 * (a + b), lambda, dx,
+                                                     refineScale, reflectionPasses > 1, q.gridDiv);
         }
         objectPass1Work = std::max(work, 1.0e-9);
     }

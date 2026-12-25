@@ -2055,11 +2055,17 @@ void runObject()
               "Объект: делитель λ/n согласован с качеством сетки",
               "l4=" + std::to_string(l4) + ", l6=" + std::to_string(l6) +
                   ", l10=" + std::to_string(l10));
+        const double dm = std::abs(gd.n2minus1);
         const double axial = objectAxialStepLimit(gd, lam);
-        const double expectedAxial = lam / (kPi * std::abs(gd.n2minus1));
-        check(std::abs(axial - expectedAxial) < 1.0e-12,
-              "Объект: шаг по X в диэлектрике ограничен набегом фазы 1.0 рад",
-              "axial=" + std::to_string(axial));
+        const double axialDraft = objectAxialStepLimit(gd, lam, 4.0);
+        const double axialFine = objectAxialStepLimit(gd, lam, 10.0);
+        const double expectedAxial = 0.75 * lam / (kPi * dm);
+        check(std::abs(axial - expectedAxial) < 1.0e-12 &&
+                  std::abs(axialDraft - lam / (kPi * dm)) < 1.0e-12 &&
+                  std::abs(axialFine - 0.5 * lam / (kPi * dm)) < 1.0e-12,
+              "Объект: шаг по X в диэлектрике ограничен набегом фазы по пресету",
+              "draft=" + std::to_string(axialDraft) + ", normal=" + std::to_string(axial) +
+                  ", fine=" + std::to_string(axialFine));
         const std::vector<ObjectGeometry> workObjects{gd};
         const double dxWork = 4.0 * lam;
         const double insideWork =

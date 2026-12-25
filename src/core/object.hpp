@@ -189,10 +189,12 @@ std::vector<ObjectXInterval> objectXIntervals(const ObjectGeometry& g, double y,
 double objectResolvingStepLimit(const ObjectGeometry& g, double lambda, double qualityDiv = 6.0);
 
 // Максимальный шаг марша по X внутри диэлектрического объекта, при котором
-// фазовый набег объёмного члена за шаг остаётся не больше 1.0 рад:
-//   k0·|n²−1|/2 · dx ≤ 1.0  ⇒  dx ≤ λ / (π·|n²−1|).
+// фазовый набег объёмного члена за шаг остаётся в пределах допуска,
+// согласованного с качеством сетки qualityDiv (1.0 рад для черновика,
+// 0.75 рад для обычной, 0.5 рад для точной):
+//   k0·|n²−1|/2 · dx ≤ Δφ_max  ⇒  dx ≤ Δφ_max·λ / (π·|n²−1|).
 // Для непрозрачных и «прозрачных» объектов (n²−1 = 0) ограничения нет.
-double objectAxialStepLimit(const ObjectGeometry& g, double lambda);
+double objectAxialStepLimit(const ObjectGeometry& g, double lambda, double qualityDiv = 6.0);
 
 // Относительная стоимость полного шага с BiCGSTAB+MG в диэлектрике против
 // полного шага Line-SOR на том же числе ячеек. Одна итерация MG дороже
@@ -209,7 +211,8 @@ inline constexpr double kObjectDielectricSolverCost = 3.5 * 2.0 / 20.0;
 // возвращает 1 — стоимость метра на базовой сетке с обычным SOR. Общая для
 // весов прогресса решателя и предварительной оценки времени авто-сетки.
 double objectMarchWorkFactor(const std::vector<ObjectGeometry>& objects, double xPhys,
-                             double lambda, double dx, double refineScale, bool includeCurvature);
+                             double lambda, double dx, double refineScale, bool includeCurvature,
+                             double qualityDiv = 6.0);
 
 // Эффективный радиус кривизны поверхности объекта в направлении изменения
 // физической координаты X (нужен для адаптивного шага марша при отражениях).
