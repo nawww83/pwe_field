@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.25)
 
-project(pwe_field VERSION 1.5.0 LANGUAGES CXX)
+project(pwe_field VERSION 1.5.1 LANGUAGES CXX)
 
 # ---------------------------------------------------------------------------
 # Номер сборки
