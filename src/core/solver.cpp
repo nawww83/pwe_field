@@ -374,6 +374,12 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
         // «Осталось ~15 с». Отражённые проходы идут по базовой сетке без
         // диэлектрика и уточнения, поэтому их вес — та же единица на метр.
         double passWeight[4] = {0.0, 0.0, 0.0, 0.0};
+        // Участки по X первого прохода и накопленная на них стоимость.
+        // Нужны не только для суммарного веса, но и для доли прогресса
+        // внутри прохода: шаг в тоннеле должен сдвигать полосу на его
+        // вычислительную стоимость, а не на долю длины трассы.
+        std::vector<double> pass1WorkCuts;
+        std::vector<double> pass1WorkCum;
         {
             std::vector<double> cuts;
             cuts.reserve(2 + 2 * objects.size());
@@ -389,19 +395,42 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
             cuts.erase(std::unique(cuts.begin(), cuts.end(),
                                    [](double a, double b) { return std::abs(a - b) < 1.0e-12; }),
                        cuts.end());
-            double work = 0.0;
+            pass1WorkCuts = cuts;
+            pass1WorkCum.assign(cuts.size(), 0.0);
             const double refineScale = refinePlan.active ? refinePlan.scale : 1.0;
             for (size_t k = 1; k < cuts.size(); ++k) {
                 const double a = cuts[k - 1];
                 const double b = cuts[k];
-                if (!(b > a))
-                    continue;
-                const double mid = 0.5 * (a + b);
-                work += (b - a) * objectMarchWorkFactor(objects, mid, res.wavelength, cfg.dx,
-                                                        refineScale, multiPass);
+                double intervalWork = 0.0;
+                if (b > a) {
+                    const double mid = 0.5 * (a + b);
+                    intervalWork = (b - a) * objectMarchWorkFactor(objects, mid, res.wavelength,
+                                                                   cfg.dx, refineScale, multiPass);
+                }
+                pass1WorkCum[k] = pass1WorkCum[k - 1] + intervalWork;
             }
-            passWeight[1] = std::max(work, 1.0e-9);
+            passWeight[1] = std::max(pass1WorkCum.back(), 1.0e-9);
         }
+        auto pass1WorkFraction = [&](double xPhys) {
+            if (pass1WorkCuts.size() < 2)
+                return 0.0;
+            const double total = pass1WorkCum.back();
+            if (!(total > 0.0))
+                return 0.0;
+            const double x = std::clamp(xPhys, cfg.x0, cfg.xMax);
+            const auto it = std::upper_bound(pass1WorkCuts.begin(), pass1WorkCuts.end(), x);
+            const size_t hi = static_cast<size_t>(it - pass1WorkCuts.begin());
+            if (hi == 0)
+                return 0.0;
+            if (hi >= pass1WorkCuts.size())
+                return 1.0;
+            const size_t lo = hi - 1;
+            const double a = pass1WorkCuts[lo];
+            const double b = pass1WorkCuts[hi];
+            const double inner = (b > a) ? std::clamp((x - a) / (b - a), 0.0, 1.0) : 0.0;
+            const double done = pass1WorkCum[lo] + inner * (pass1WorkCum[hi] - pass1WorkCum[lo]);
+            return std::clamp(done / total, 0.0, 1.0);
+        };
         if (multiPass) {
             if (requestedPasses >= 2) {
                 double reflStart = cfg.x0;
@@ -517,6 +546,16 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
         std::vector<int> targetContrib;
         auto passPhysX = [&](double s) {
             return passBackward ? (cfg.xMax - s) : s;
+        };
+        // Доля текущего прохода в его собственном времени: в первом проходе
+        // она взвешена по objectMarchWorkFactor (вход в тоннель и шаг в
+        // диэлектрике), в отражённых проходах идёт по длине базовой сетки.
+        auto passLocalFraction = [&](int idx, double localX) {
+            if (idx == 1)
+                return pass1WorkFraction(localX);
+            return (passSEnd > passSStart)
+                       ? std::clamp((localX - passSStart) / (passSEnd - passSStart), 0.0, 1.0)
+                       : 1.0;
         };
         // Накопленное комплексное поле на каждой запрошенной дальности
         // (базовая сетка): сумма вкладов всех проходов.
@@ -1318,16 +1357,13 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                 if (progress) {
                     char note[192];
                     if (!multiPass) {
-                        const double fraction = (x - cfg.x0) / (cfg.xMax - cfg.x0);
+                        const double fraction = pass1WorkFraction(x);
                         std::snprintf(note, sizeof(note), "Марш по X: %d м, поле %.1f дБ",
                                       static_cast<int>(std::lround(x)),
                                       20.0 * std::log10(std::max(maxAbs, 1.0e-30)));
                         progress(std::clamp(fraction, 0.0, 1.0), note);
                     } else {
-                        const double localFrac =
-                            (passSEnd > passSStart)
-                                ? std::clamp((x - passSStart) / (passSEnd - passSStart), 0.0, 1.0)
-                                : 1.0;
+                        const double localFrac = passLocalFraction(passIndex, x);
                         const double fraction = weightedFraction(passIndex, localFrac);
                         const double xNote = passPhysX(x);
                         std::snprintf(note, sizeof(note), "Проход %d/%d: %d м, поле %.1f дБ",
@@ -1496,11 +1532,7 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
 
                 const double failedAtLocal = lastFailureX;
                 const double failedAt = passPhysX(failedAtLocal);
-                const double failedLocalFrac =
-                    (passSEnd > passSStart)
-                        ? std::clamp((failedAtLocal - passSStart) / (passSEnd - passSStart), 0.0,
-                                     1.0)
-                        : 1.0;
+                const double failedLocalFrac = passLocalFraction(passIndex, failedAtLocal);
                 const double failedFraction = weightedFraction(passIndex, failedLocalFrac);
                 {
                     std::ostringstream os;
