@@ -770,16 +770,33 @@ void FieldMapItem::drawObjects(QPainter* painter, const QRectF& plot) const
         }
         if (path.isEmpty())
             continue;
-        const QColor fill = obj.opaque ? QColor(255, 176, 96, 38) : QColor(120, 214, 255, 30);
-        const QColor stroke = obj.opaque ? QColor(255, 196, 124, 220) : QColor(156, 228, 255, 225);
         if (allClosed) {
             path.setFillRule(Qt::OddEvenFill);
             painter->setPen(Qt::NoPen);
-            painter->setBrush(fill);
+            // Лёгкая тёмная тонировка и диагональная штриховка отделяют
+            // материал стен от воздуха внутри арки и снаружи, не перекрывая
+            // цвета шкалы Turbo под объектом.
+            painter->setBrush(obj.opaque ? QColor(12, 16, 22, 65) : QColor(12, 16, 22, 35));
+            painter->drawPath(path);
+            QBrush hatch(obj.opaque ? QColor(255, 220, 160, 75) : QColor(255, 255, 255, 65),
+                         Qt::BDiagPattern);
+            painter->setBrush(hatch);
             painter->drawPath(path);
         }
+        // Двухслойный контрастный контур (как у перекрестия и маркеров):
+        // тёмная подложка 3 px + яркая линия 1.5 px поверх читаются на
+        // любом участке шкалы, включая ярко-красный и жёлтый.
         painter->setBrush(Qt::NoBrush);
-        painter->setPen(QPen(stroke, 1.25));
+        QPen haloPen(QColor(10, 14, 20, 215), 3.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
+        painter->setPen(haloPen);
+        painter->drawPath(path);
+
+        const QColor stroke = obj.opaque ? QColor(255, 214, 140, 245) : QColor(245, 250, 255, 245);
+        QPen strokePen(stroke, 1.5, obj.opaque ? Qt::SolidLine : Qt::DashLine, Qt::RoundCap,
+                       Qt::RoundJoin);
+        if (!obj.opaque)
+            strokePen.setDashPattern({5.0, 3.0});
+        painter->setPen(strokePen);
         painter->drawPath(path);
     }
     painter->restore();
