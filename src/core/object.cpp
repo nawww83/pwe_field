@@ -756,6 +756,46 @@ double objectAxialStepLimit(const ObjectGeometry& g, double lambda)
     return kMaxPhaseRad * lambda / (kPi * dm);
 }
 
+namespace {
+constexpr double kCurvatureAnglePerStep = 0.22;
+} // namespace
+
+double objectMarchWorkFactor(const std::vector<ObjectGeometry>& objects, double xPhys,
+                             double lambda, double dx, double refineScale, bool includeCurvature)
+{
+    bool insideAny = false;
+    bool insideDielectric = false;
+    double stepLimit = std::numeric_limits<double>::infinity();
+    for (const ObjectGeometry& g : objects) {
+        if (!g.enabled)
+            continue;
+        if (xPhys < g.minX - 1.0e-9 || xPhys > g.maxX + 1.0e-9)
+            continue;
+        insideAny = true;
+        if (!g.opaque && std::norm(g.n2minus1) > 0.0) {
+            insideDielectric = true;
+            stepLimit = std::min(stepLimit, objectAxialStepLimit(g, lambda));
+        }
+        if (includeCurvature && g.reflectionPasses > 1) {
+            const double radius = objectCurvatureRadiusAlongX(g);
+            if (std::isfinite(radius) && radius > 0.0) {
+                const double curved =
+                    std::max(radius * (1.0 - std::cos(kCurvatureAnglePerStep)), lambda / 30.0);
+                stepLimit = std::min(stepLimit, curved);
+            }
+        }
+    }
+
+    double factor = 1.0;
+    if (insideAny && refineScale > 1.0)
+        factor *= refineScale * refineScale;
+    if (std::isfinite(stepLimit) && stepLimit > 0.0 && dx > 0.0)
+        factor *= std::max(1.0, dx / stepLimit);
+    if (insideDielectric)
+        factor *= kObjectDielectricSolverCost;
+    return factor;
+}
+
 double objectFraction(const ObjectGeometry& g, double x, double y, double h, double zPrime,
                       double dy, double dz)
 {

@@ -1301,6 +1301,7 @@ void FieldBackend::start(const QVariantMap& params)
     m_pauseStartMs = 0;
     m_etaSec = -1.0;
     m_etaBaseSec = 0.0;
+    m_etaBaseFraction = 0.0;
     m_etaLastFraction = 0.0;
     m_etaTimer.start();
     setEtaText(QString());
@@ -1384,6 +1385,7 @@ void FieldBackend::start(const QVariantMap& params)
                         // темп прохода: оценку остатка начинаем заново.
                         if (text.contains(QStringLiteral("продолжаю"))) {
                             m_etaBaseSec = elapsedSeconds();
+                            m_etaBaseFraction = fraction;
                             m_etaLastFraction = fraction;
                             m_etaSec = -1.0;
                             setEtaText(QString());
@@ -1834,11 +1836,15 @@ QVariantMap FieldBackend::suggestGrid(const QVariantMap& params) const
     // 2048×1024 и упирался в потолок отсчётов, не набирая ширину/высоту.
     double objectStepLimit = std::numeric_limits<double>::infinity();
     const double freqHz = frequencyMHz * 1.0e6;
+    std::vector<pwe::ObjectGeometry> sgGeoms;
     for (const pwe::ObjectConfig& oc : sgObjects) {
         if (!oc.enabled)
             continue;
         const pwe::ObjectGeometry gobj = pwe::prepareObject(oc, terrainCfg, freqHz);
-        if (!gobj.enabled || !(gobj.maxX > 0.0 && gobj.minX < xMax))
+        if (!gobj.enabled)
+            continue;
+        sgGeoms.push_back(gobj);
+        if (!(gobj.maxX > 0.0 && gobj.minX < xMax))
             continue;
         const double limit = pwe::objectResolvingStepLimit(gobj, lambda, q.gridDiv);
         if (std::isfinite(limit) && limit > 0.0)
@@ -2131,8 +2137,88 @@ QVariantMap FieldBackend::suggestGrid(const QVariantMap& params) const
     // отражений и выключенный объект множитель не меняют.
     const double reflectionFactor = pwe::reflectionTimeMultiplier(reflectionPasses, objectEnabled);
 
+    // Стоимость проходов с учётом объектов: первый проход внутри объекта
+    // дороже базового метра в refine²·(dx/шаг_диэлектрика)·(BiCGSTAB+MG) раз,
+    // а отражённые проходы идут по базовой сетке и стоят как обычный метр.
+    // Это заменяет старую грубую поправку reflectionFactor в оценке времени,
+    // не меняя её публичное значение для подсказок интерфейса.
+    double objectPass1Work = std::max(xMax, 1.0e-9);
+    if (!sgGeoms.empty()) {
+        std::vector<double> cuts;
+        cuts.reserve(2 + 2 * sgGeoms.size());
+        cuts.push_back(0.0);
+        cuts.push_back(xMax);
+        for (const pwe::ObjectGeometry& g : sgGeoms) {
+            if (g.maxX <= 1.0e-9 || g.minX >= xMax - 1.0e-9)
+                continue;
+            cuts.push_back(std::clamp(g.minX, 0.0, xMax));
+            cuts.push_back(std::clamp(g.maxX, 0.0, xMax));
+        }
+        std::sort(cuts.begin(), cuts.end());
+        cuts.erase(std::unique(cuts.begin(), cuts.end(),
+                               [](double a, double b) { return std::abs(a - b) < 1.0e-12; }),
+                   cuts.end());
+        double work = 0.0;
+        const double refineScale = (plannedObjectRefine > 1) ? plannedObjectRefine : 1.0;
+        for (size_t k = 1; k < cuts.size(); ++k) {
+            const double a = cuts[k - 1];
+            const double b = cuts[k];
+            if (!(b > a))
+                continue;
+            work += (b - a) * pwe::objectMarchWorkFactor(sgGeoms, 0.5 * (a + b), lambda, dx,
+                                                         refineScale, reflectionPasses > 1);
+        }
+        objectPass1Work = std::max(work, 1.0e-9);
+    }
+    double reversePassWork = 0.0;
+    if (objectEnabled && reflectionPasses >= 2) {
+        double reflStart = 0.0;
+        bool any = false;
+        for (const pwe::ObjectGeometry& g : sgGeoms) {
+            if (g.reflectionPasses < 2)
+                continue;
+            const double sx = std::clamp(g.minX, 0.0, xMax);
+            if (!any || sx > reflStart) {
+                reflStart = sx;
+                any = true;
+            }
+        }
+        if (any)
+            reversePassWork += std::max(0.0, reflStart);
+        if (reflectionPasses >= 3) {
+            bool pass3Possible = false;
+            for (size_t a = 0; a < sgGeoms.size() && !pass3Possible; ++a) {
+                const pwe::ObjectGeometry& ga = sgGeoms[a];
+                if (ga.shape == pwe::ObjectShape::Tunnel)
+                    pass3Possible = true;
+                else if (ga.shape == pwe::ObjectShape::Box && std::abs(ga.sinYaw) > 1.0e-6)
+                    pass3Possible = true;
+                for (size_t b = 0; b < sgGeoms.size() && !pass3Possible; ++b) {
+                    if (a != b && ga.maxX < sgGeoms[b].minX)
+                        pass3Possible = true;
+                }
+            }
+            if (pass3Possible) {
+                double reflEnd = xMax;
+                bool anyEnd = false;
+                for (const pwe::ObjectGeometry& g : sgGeoms) {
+                    if (g.reflectionPasses < 3)
+                        continue;
+                    const double ex = std::clamp(g.maxX, 0.0, xMax);
+                    if (!anyEnd || ex < reflEnd) {
+                        reflEnd = ex;
+                        anyEnd = true;
+                    }
+                }
+                if (anyEnd)
+                    reversePassWork += std::max(0.0, xMax - reflEnd);
+            }
+        }
+    }
+    const double objectsWorkFactor = (objectPass1Work + reversePassWork) / std::max(xMax, 1.0e-9);
+
     const double estSec = secPerCellIter * cells * steps * estIterations * wideFactor *
-                          slopeFactor * reflectionFactor;
+                          slopeFactor * objectsWorkFactor;
 
     const QString timeText = formatEstimate(estSec);
 
@@ -2239,6 +2325,7 @@ QVariantMap FieldBackend::suggestGrid(const QVariantMap& params) const
     out[QStringLiteral("steps")] = steps;
     out[QStringLiteral("estSec")] = estSec;
     out[QStringLiteral("reflectionTimeMultiplier")] = reflectionFactor;
+    out[QStringLiteral("objectWorkMultiplier")] = objectsWorkFactor;
     out[QStringLiteral("objectStepLimit")] = std::isfinite(objectStepLimit) ? objectStepLimit : 0.0;
     out[QStringLiteral("objectRefined")] = objectRefined;
     out[QStringLiteral("maxNy")] = m_maxNy;
@@ -2807,6 +2894,7 @@ void FieldBackend::updateEta(double fraction)
     // продолжении с новым шагом.
     if (fraction + 0.02 < m_etaLastFraction) {
         m_etaBaseSec = elapsedSeconds();
+        m_etaBaseFraction = fraction;
         m_etaLastFraction = fraction;
         m_etaSec = -1.0;
         setEtaText(QString());
@@ -2817,11 +2905,14 @@ void FieldBackend::updateEta(double fraction)
 
     // По первым процентам оценка слишком шумная (сказывается подготовка
     // сетки и источника), поэтому показываем её после ~2 с текущего прохода.
+    // Остаток считаем от прироста доли с момента последней смены темпа, а не
+    // от доли с начала прогона: после дробления шага она уже накоплена.
+    const double deltaFrac = fraction - m_etaBaseFraction;
     const double passSec = std::max(0.0, elapsedSeconds() - m_etaBaseSec);
-    if (fraction < 0.01 || fraction >= 1.0 || passSec < 2.0)
+    if (deltaFrac < 0.01 || fraction >= 1.0 || passSec < 2.0)
         return;
 
-    const double eta = passSec * (1.0 - fraction) / fraction;
+    const double eta = passSec * (1.0 - fraction) / deltaFrac;
     if (!std::isfinite(eta) || eta < 0.0)
         return;
 

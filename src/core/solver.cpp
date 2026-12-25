@@ -364,16 +364,45 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
         };
         const bool pass3Possible = objectPairAllowsPass3();
 
-        // Веса проходов для доли прогресса и оценки остатка. Первый проход
-        // идёт по всей трассе (с уточнённой сеткой внутри объекта и под
-        // наклон), отражённые — только от первого источника до начала
-        // трассы, по базовой сетке и без уточнения. Замер на «Черновике»:
-        // проход 1/2 — 83 с, проход 2/2 — 16 с при длине ~половины трассы,
-        // поэтому стоимость метра отражённого прохода — 0.4 от первого.
+        // Веса проходов для доли прогресса и оценки остатка. Стоимость метра
+        // на базовой сетке вне объектов принята за единицу. Внутри объекта
+        // первого прохода она умножается на уплотнение поперечной сетки
+        // (refineScale²), число шагов по X из-за фазового лимита диэлектрика
+        // и/или кривизны поверхности и стоимость шага BiCGSTAB+MG. Поэтому
+        // прогресс линеен по вычислительной стоимости, а не по длине
+        // трассы: вход в тоннель больше не обрушивает темп с обещанием
+        // «Осталось ~15 с». Отражённые проходы идут по базовой сетке без
+        // диэлектрика и уточнения, поэтому их вес — та же единица на метр.
         double passWeight[4] = {0.0, 0.0, 0.0, 0.0};
-        passWeight[1] = std::max(cfg.xMax - cfg.x0, 1.0e-9);
+        {
+            std::vector<double> cuts;
+            cuts.reserve(2 + 2 * objects.size());
+            cuts.push_back(cfg.x0);
+            cuts.push_back(cfg.xMax);
+            for (const ObjectGeometry& object : objects) {
+                if (object.maxX <= cfg.x0 + 1.0e-9 || object.minX >= cfg.xMax - 1.0e-9)
+                    continue;
+                cuts.push_back(std::clamp(object.minX, cfg.x0, cfg.xMax));
+                cuts.push_back(std::clamp(object.maxX, cfg.x0, cfg.xMax));
+            }
+            std::sort(cuts.begin(), cuts.end());
+            cuts.erase(std::unique(cuts.begin(), cuts.end(),
+                                   [](double a, double b) { return std::abs(a - b) < 1.0e-12; }),
+                       cuts.end());
+            double work = 0.0;
+            const double refineScale = refinePlan.active ? refinePlan.scale : 1.0;
+            for (size_t k = 1; k < cuts.size(); ++k) {
+                const double a = cuts[k - 1];
+                const double b = cuts[k];
+                if (!(b > a))
+                    continue;
+                const double mid = 0.5 * (a + b);
+                work += (b - a) * objectMarchWorkFactor(objects, mid, res.wavelength, cfg.dx,
+                                                        refineScale, multiPass);
+            }
+            passWeight[1] = std::max(work, 1.0e-9);
+        }
         if (multiPass) {
-            constexpr double kReflMeterCost = 0.4;
             if (requestedPasses >= 2) {
                 double reflStart = cfg.x0;
                 bool any = false;
@@ -386,7 +415,7 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                         any = true;
                     }
                 }
-                passWeight[2] = kReflMeterCost * std::max(0.0, reflStart - cfg.x0);
+                passWeight[2] = std::max(0.0, reflStart - cfg.x0);
             }
             if (requestedPasses >= 3 && pass3Possible) {
                 double reflEnd = cfg.xMax;
@@ -400,10 +429,13 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                         any = true;
                     }
                 }
-                passWeight[3] = kReflMeterCost * std::max(0.0, cfg.xMax - reflEnd);
+                passWeight[3] = std::max(0.0, cfg.xMax - reflEnd);
             }
         }
         double totalPassWeight = passWeight[1] + passWeight[2] + passWeight[3];
+        auto refreshTotalPassWeight = [&]() {
+            totalPassWeight = passWeight[1] + passWeight[2] + passWeight[3];
+        };
         auto weightedFraction = [&](int idx, double localFrac) {
             double done = 0.0;
             for (int k = 1; k < idx; ++k)
@@ -1528,6 +1560,9 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                 if (passIndex == 1 && sourcesPass1To2.empty()) {
                     pwe::logging::event(
                         "Решатель: источников отражения не возникло; отражённые проходы пропущены");
+                    passWeight[2] = 0.0;
+                    passWeight[3] = 0.0;
+                    refreshTotalPassWeight();
                     if (progress)
                         progress(1.0, "Отражения: источников не возникло");
                     break;
@@ -1535,6 +1570,8 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                 if (passIndex == 2 && requestedPasses == 3 && sourcesPass2To3.empty()) {
                     pwe::logging::event(
                         "Решатель: источников повторного отражения не возникло; проход 3 пропущен");
+                    passWeight[3] = 0.0;
+                    refreshTotalPassWeight();
                     if (progress)
                         progress(1.0, "Повторное отражение: источников не возникло");
                     break;

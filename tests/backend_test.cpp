@@ -928,6 +928,16 @@ int main(int argc, char* argv[])
                       << ", info=" << tunnelInfo.toStdString() << '\n';
             ++failures;
         }
+        const QVariantMap tunnelGrid = backend.suggestGrid(tunnelParams);
+        const double tunnelWork =
+            tunnelGrid.value(QStringLiteral("objectWorkMultiplier")).toDouble();
+        if (!(tunnelGrid.value(QStringLiteral("estSec")).toDouble() > 0.0) || !(tunnelWork > 2.0) ||
+            !std::isfinite(tunnelWork)) {
+            std::cout << "grid:    FAIL тоннель не утяжелил оценку времени: work=" << tunnelWork
+                      << ", estSec=" << tunnelGrid.value(QStringLiteral("estSec")).toDouble()
+                      << '\n';
+            ++failures;
+        }
 
         // Крутая пирамида: авто-сетка должна уплотнить шаг под наклон.
         // Без этого шаг задаётся только лучом и высотой, и крутая грань

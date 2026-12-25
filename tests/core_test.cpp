@@ -2060,6 +2060,18 @@ void runObject()
         check(std::abs(axial - expectedAxial) < 1.0e-12,
               "Объект: шаг по X в диэлектрике ограничен набегом фазы 0.5 рад",
               "axial=" + std::to_string(axial));
+        const std::vector<ObjectGeometry> workObjects{gd};
+        const double dxWork = 4.0 * lam;
+        const double insideWork =
+            objectMarchWorkFactor(workObjects, gd.centerX, lam, dxWork, 2.0, false);
+        const double expectedWork =
+            4.0 * std::max(1.0, dxWork / axial) * kObjectDielectricSolverCost;
+        const double outsideWork =
+            objectMarchWorkFactor(workObjects, gd.minX - 1.0, lam, dxWork, 2.0, false);
+        check(std::abs(insideWork - expectedWork) < 1.0e-9 && std::abs(outsideWork - 1.0) < 1.0e-12,
+              "Объект: стоимость метра внутри диэлектрика учитывает сетку, шаг и MG",
+              "inside=" + std::to_string(insideWork) + ", expected=" +
+                  std::to_string(expectedWork) + ", outside=" + std::to_string(outsideWork));
 
         // Привязка к рельефу в точке центра.
         TerrainConfig bump;
@@ -2751,8 +2763,9 @@ void runObject()
         check(two.ok && two.slices.size() == 33, "Отражения: два прохода завершены", two.error);
 
         // Доля прогресса взвешена по стоимости проходов: второй проход
-        // короче (от первого источника до начала трассы) и идёт без
-        // уточнения сетки, поэтому стартует не с 0.5, а около 0.85.
+        // короче (13 м от источника до начала трассы против 30 м первого) и
+        // стоит как обычный метр базовой сетки, поэтому после первого шага
+        // второго прохода доля около 31/43 ≈ 0.72, а не 0.5.
         {
             SolverConfig progCfg = twoCfg;
             progCfg.sliceRanges = {11.0};
@@ -2767,7 +2780,7 @@ void runObject()
                     if (pass2Start < 0.0 && msg.find("Проход 2/2") != std::string::npos)
                         pass2Start = fraction;
                 });
-            check(progRun.ok && monotonic && pass2Start > 0.75 && pass2Start < 0.95,
+            check(progRun.ok && monotonic && pass2Start > 0.60 && pass2Start < 0.80,
                   "Отражения: прогресс многопроходного марша взвешен по стоимости проходов",
                   "старт прохода 2/2 на " + std::to_string(pass2Start) +
                       ", монотонно=" + (monotonic ? "да" : "нет"));
