@@ -657,7 +657,7 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
         // Внутри диэлектрика объёмный член CN даёт фазовый набег
         // k0·|n²−1|/2·dx. При крупном dx (например, 2λ у «Черновика») это
         // десятки радиан на шаг, что портит фазу и усиливает жёсткость
-        // матрицы. Ограничиваем шаг до 0.5 рад на ячейку (objectAxialStepLimit).
+        // матрицы. Ограничиваем шаг до 1.0 рад на ячейку (objectAxialStepLimit).
         auto dielectricAxialStepLimit = [&](double xx) {
             double limit = std::numeric_limits<double>::infinity();
             for (const ObjectGeometry& o : passObjects) {

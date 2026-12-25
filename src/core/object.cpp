@@ -751,7 +751,12 @@ double objectAxialStepLimit(const ObjectGeometry& g, double lambda)
     const double dm = std::abs(g.n2minus1);
     if (!(dm > 1.0e-12) || !(lambda > 0.0))
         return std::numeric_limits<double>::infinity();
-    constexpr double kMaxPhaseRad = 0.5;
+    // Схема Кранка–Николсона второго порядка устойчива и точна при
+    // набеге фазы до ~1 рада на шаг: ошибка фазы ~Δφ³/12 (при 1 рад это
+    // ~0.08 рад ≈ 4.7°), а BiCGSTAB+MG с многосеточным предобусловливателем
+    // сходится и на вдвое более крупном dx. Прежний предел 0.5 рад давал
+    // вдвое больше шагов по X внутри тоннеля без заметного выигрыша.
+    constexpr double kMaxPhaseRad = 1.0;
     // k0·|n²−1|/2 · dx ≤ kMaxPhaseRad, k0 = 2π/λ.
     return kMaxPhaseRad * lambda / (kPi * dm);
 }

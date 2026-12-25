@@ -189,8 +189,8 @@ std::vector<ObjectXInterval> objectXIntervals(const ObjectGeometry& g, double y,
 double objectResolvingStepLimit(const ObjectGeometry& g, double lambda, double qualityDiv = 6.0);
 
 // Максимальный шаг марша по X внутри диэлектрического объекта, при котором
-// фазовый набег объёмного члена за шаг остаётся не больше 0.5 рад:
-//   k0·|n²−1|/2 · dx ≤ 0.5  ⇒  dx ≤ λ / (2π·|n²−1|).
+// фазовый набег объёмного члена за шаг остаётся не больше 1.0 рад:
+//   k0·|n²−1|/2 · dx ≤ 1.0  ⇒  dx ≤ λ / (π·|n²−1|).
 // Для непрозрачных и «прозрачных» объектов (n²−1 = 0) ограничения нет.
 double objectAxialStepLimit(const ObjectGeometry& g, double lambda);
 

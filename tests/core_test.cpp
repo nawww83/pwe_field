@@ -2056,9 +2056,9 @@ void runObject()
               "l4=" + std::to_string(l4) + ", l6=" + std::to_string(l6) +
                   ", l10=" + std::to_string(l10));
         const double axial = objectAxialStepLimit(gd, lam);
-        const double expectedAxial = lam / (2.0 * kPi * std::abs(gd.n2minus1));
+        const double expectedAxial = lam / (kPi * std::abs(gd.n2minus1));
         check(std::abs(axial - expectedAxial) < 1.0e-12,
-              "Объект: шаг по X в диэлектрике ограничен набегом фазы 0.5 рад",
+              "Объект: шаг по X в диэлектрике ограничен набегом фазы 1.0 рад",
               "axial=" + std::to_string(axial));
         const std::vector<ObjectGeometry> workObjects{gd};
         const double dxWork = 4.0 * lam;
