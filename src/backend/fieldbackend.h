@@ -414,6 +414,11 @@ private:
     mutable TerrainCache m_terrainCache;
     pwe::PweSolver m_solver;
     std::vector<pwe::FieldSlice> m_slices;
+    // Контуры объектов для каждого готового среза (в координатах Y, Z′).
+    // Лежат параллельно m_slices: пересчитываются один раз после расчёта,
+    // читаются из файла поля и используются картой/профилями без повторного
+    // обхода геометрии на каждую перерисовку.
+    std::vector<QVariantList> m_sliceObjects;
     int m_sliceIndex = 0;
 
     // Живая карта во время счёта: последний промежуточный срез. Кадры

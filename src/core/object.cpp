@@ -112,7 +112,8 @@ bool pointInsideTunnel(const ObjectGeometry& g, double x, double y, double z, do
     return tunnelInsideOutline(g, v, w, true) && !tunnelInsideOutline(g, v, w, false);
 }
 
-Vec3 tunnelNormal(const ObjectGeometry& g, double x, double y, double z, double terrainH)
+Vec3 tunnelNormal(const ObjectGeometry& g, double x, double y, double z, double terrainH,
+                  double terrainHx, double terrainHy)
 {
     double u = 0.0;
     double v = 0.0;
@@ -128,6 +129,17 @@ Vec3 tunnelNormal(const ObjectGeometry& g, double x, double y, double z, double 
     const double hO = hA + t;
     const double spring = g.tunnelHeight - g.archHeight;
 
+    // Точка на торце (в пределах машинной погрешности) всегда получает
+    // осевую нормаль: у угла торца и стенки расстояние до обеих граней
+    // равно нулю, и без явного приоритета боковая грань могла перебить
+    // торец. Допуск чуть больше 1e-12, чтобы округление xHit на границе
+    // шага не превращало торец в боковую стенку.
+    const double endTol = 1.0e-9 * std::max(1.0, g.halfX);
+    if (g.halfX > 0.0 && std::abs(u) >= g.halfX - endTol) {
+        const double su = u >= 0.0 ? 1.0 : -1.0;
+        return Vec3{g.cosYaw * su, g.sinYaw * su, 0.0};
+    }
+
     double best = 1.0e30;
     double nu = 0.0;
     double nv = 0.0;
@@ -142,7 +154,7 @@ Vec3 tunnelNormal(const ObjectGeometry& g, double x, double y, double z, double 
     };
 
     // Торцы тоннеля.
-    if (g.halfX > 0.0 && std::abs(u) <= g.halfX + 1.0e-12)
+    if (g.halfX > 0.0 && std::abs(u) <= g.halfX + endTol)
         consider(std::max(0.0, g.halfX - std::abs(u)), u >= 0.0 ? 1.0 : -1.0, 0.0, 0.0);
     // Нижняя грань стен (пол у тоннеля открыт).
     if (w >= 0.0)
@@ -183,11 +195,26 @@ Vec3 tunnelNormal(const ObjectGeometry& g, double x, double y, double z, double 
         considerArch(aI, hA, false);
     }
 
-    // При фундаменте вертикальный масштаб сечения zScale меняет наклон
-    // свода: градиент по физической z равен градиенту по w, делённому на
-    // zScale.
-    if (g.terrainFoundation)
-        nw /= zScale;
+    // При фундаменте сечение растянуто/сжато по вертикали между местным
+    // низом bottom = h(x,y) + gap и горизонтальным верхом zTop:
+    //   w = (z − bottom)·H_out / (zTop − bottom),
+    // поэтому физический градиент w имеет не только z-компоненту 1/zScale,
+    // но и горизонтальные компоненты из-за наклона рельефа:
+    //   ∂w/∂x = −(1 − w/H_out)/zScale · h_x,
+    //   ∂w/∂y = −(1 − w/H_out)/zScale · h_y.
+    // Без них на склоне нормаль свода и нижней кромки смотрела бы не по
+    // нормали к деформированной поверхности.
+    if (g.terrainFoundation && zScale > 1.0e-12) {
+        const double outerHeight = tunnelOuterHeight(g);
+        if (outerHeight > 1.0e-12) {
+            const double factor = -(1.0 - w / outerHeight) / zScale;
+            const double hu = g.cosYaw * terrainHx + g.sinYaw * terrainHy;
+            const double hv = -g.sinYaw * terrainHx + g.cosYaw * terrainHy;
+            nu += nw * factor * hu;
+            nv += nw * factor * hv;
+            nw /= zScale;
+        }
+    }
     const double nlen = std::sqrt(nu * nu + nv * nv + nw * nw);
     if (nlen > 1.0e-15) {
         nu /= nlen;
@@ -373,26 +400,10 @@ ObjectRefinement planSingleObjectRefinement(const SolverConfig& cfg, const Objec
         return out;
 
     const double lambda = kSpeedOfLight / std::max(cfg.frequencyHz, 1.0e-9);
+    const double limit = objectResolvingStepLimit(g, lambda);
     double req = 1.0;
-    if (!g.opaque) {
-        // Внутри диэлектрика длина волны λ/n: шаг должен быть не больше
-        // λ/(10·n). n берётся по модулю комплексной ε, чтобы потери тоже
-        // учитывались в оценке длины волны.
-        const Complex eps = g.n2minus1 + Complex(1.0, 0.0);
-        const double n = std::sqrt(std::max(std::abs(eps), 1.0e-12));
-        const double limit = lambda / (10.0 * n);
+    if (std::isfinite(limit) && limit > 0.0 && hmax > limit)
         req = std::max(req, hmax / limit);
-    }
-    // Геометрическое разрешение: хотя бы 8 ячеек по меньшему поперечному
-    // размеру объекта. Это нужно и непрозрачной маске, чтобы её граница не
-    // была ступенькой в одну ячейку.
-    const double extY = g.maxY - g.minY;
-    const double extZ = g.maxZ - g.minZ;
-    double minExt = std::min(extY, extZ);
-    if (g.shape == ObjectShape::Tunnel)
-        minExt = std::min(minExt, g.wallThickness);
-    if (minExt > 1.0e-9)
-        req = std::max(req, hmax * 8.0 / minExt);
 
     int need = 1;
     while (static_cast<double>(need) < req * (1.0 - 1.0e-9) && need < 64)
@@ -699,6 +710,33 @@ double objectCurvatureRadiusAlongX(const ObjectGeometry& g)
     return std::numeric_limits<double>::infinity();
 }
 
+double objectResolvingStepLimit(const ObjectGeometry& g, double lambda)
+{
+    if (!g.enabled)
+        return std::numeric_limits<double>::infinity();
+    double limit = std::numeric_limits<double>::infinity();
+    if (!g.opaque) {
+        // Внутри диэлектрика длина волны λ/n: шаг должен быть не больше
+        // λ/(10·n). n берётся по модулю комплексной ε, чтобы потери тоже
+        // учитывались в оценке длины волны.
+        const Complex eps = g.n2minus1 + Complex(1.0, 0.0);
+        const double n = std::sqrt(std::max(std::abs(eps), 1.0e-12));
+        limit = std::min(limit, lambda / (10.0 * n));
+    }
+    // Геометрическое разрешение: хотя бы 8 ячеек по меньшему поперечному
+    // размеру объекта. Это нужно и непрозрачной маске, чтобы её граница не
+    // была ступенькой в одну ячейку; у тоннеля дополнительно учитывается
+    // толщина стен и свода.
+    const double extY = g.maxY - g.minY;
+    const double extZ = g.maxZ - g.minZ;
+    double minExt = std::min(extY, extZ);
+    if (g.shape == ObjectShape::Tunnel)
+        minExt = std::min(minExt, g.wallThickness);
+    if (minExt > 1.0e-9)
+        limit = std::min(limit, minExt / 8.0);
+    return limit;
+}
+
 double objectFraction(const ObjectGeometry& g, double x, double y, double h, double zPrime,
                       double dy, double dz)
 {
@@ -748,6 +786,12 @@ Vec3 vecNormalize(const Vec3& a)
 
 Vec3 objectNormal(const ObjectGeometry& g, double x, double y, double z, double terrainH)
 {
+    return objectNormal(g, x, y, z, terrainH, 0.0, 0.0);
+}
+
+Vec3 objectNormal(const ObjectGeometry& g, double x, double y, double z, double terrainH,
+                  double terrainHx, double terrainHy)
+{
     if (!g.enabled)
         return Vec3{0.0, 0.0, 1.0};
 
@@ -761,7 +805,7 @@ Vec3 objectNormal(const ObjectGeometry& g, double x, double y, double z, double 
         return Vec3{dx / r, dy / r, dz / r};
     }
     if (g.shape == ObjectShape::Tunnel)
-        return tunnelNormal(g, x, y, z, terrainH);
+        return tunnelNormal(g, x, y, z, terrainH, terrainHx, terrainHy);
 
     const double du = x - g.centerX;
     const double dv = y - g.centerY;
@@ -777,12 +821,20 @@ Vec3 objectNormal(const ObjectGeometry& g, double x, double y, double z, double 
     const double dY = g.halfY - std::abs(v);
     const double dZ = hz - std::abs(w);
     Vec3 local{0.0, 0.0, 1.0};
+    bool bottomFace = false;
     if (dX <= dY && dX <= dZ)
         local = Vec3{(u >= 0.0) ? 1.0 : -1.0, 0.0, 0.0};
     else if (dY <= dX && dY <= dZ)
         local = Vec3{0.0, (v >= 0.0) ? 1.0 : -1.0, 0.0};
-    else
+    else {
+        bottomFace = (w < 0.0);
         local = Vec3{0.0, 0.0, (w >= 0.0) ? 1.0 : -1.0};
+    }
+
+    // Нижняя грань с фундаментом по рельефу повторяет h(x,y) + gap,
+    // поэтому её нормаль наклонена: (h_x, h_y, −1)/√(1 + h_x² + h_y²).
+    if (bottomFace && g.terrainFoundation)
+        return vecNormalize(Vec3{terrainHx, terrainHy, -1.0});
 
     // Поворот из собственных осей (u, v, z) обратно в физические (x, y, z).
     return Vec3{g.cosYaw * local.x - g.sinYaw * local.y, g.sinYaw * local.x + g.cosYaw * local.y,

@@ -2,8 +2,10 @@
 
 #include <QFont>
 #include <QImage>
+#include <QPointF>
 #include <QQuickPaintedItem>
 #include <QRectF>
+#include <QString>
 #include <QVariantMap>
 #include <QVector>
 
@@ -74,6 +76,9 @@ private:
     bool updateCursorFromPos(const QPointF& pos);
     void drawAxes(QPainter* painter, const QRectF& plot) const;
     void drawTerrain(QPainter* painter, const QRectF& plot) const;
+    // Контуры объектов (тоннель — наружная и внутренняя арки, стены;
+    // параллелепипед и сфера — сечение плоскостью среза).
+    void drawObjects(QPainter* painter, const QRectF& plot) const;
     void drawColorbar(QPainter* painter, const QRectF& plot) const;
     // Пояснение к величине под легендой: рисуется последним, на подложке,
     // чтобы линия источника и её подписи не накладывались на текст.
@@ -97,7 +102,19 @@ private:
     // Абсолютная высота точки, заданной координатами (Y, Z′).
     double axisZFor(double y, double zPrime) const;
 
+    struct ObjectContour {
+        QVector<QPointF> points; // (Y, Z′), как в данных среза
+        bool closed = true;
+    };
+    struct SliceObject {
+        QString shape;
+        QString title;
+        bool opaque = false;
+        QVector<ObjectContour> contours;
+    };
+
     QVariantMap m_slice;
+    QVector<SliceObject> m_objects;
     QImage m_image;
     // Тот же растр, но в координатах Z. Строится только в режиме Z.
     QImage m_imageZ;

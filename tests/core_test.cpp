@@ -2111,6 +2111,70 @@ void runObject()
         check(nTunnelSlope.y < -0.99 && std::abs(nTunnelSlope.z) < 1.0e-9,
               "Объект: нормаль боковой стенки тоннеля с фундаментом");
 
+        // Наклон рельефа должен поворачивать нормаль нижней грани
+        // параллелепипеда и нижней кромки/свода тоннеля с фундаментом.
+        // Нижняя грань повторяет z = h(x,y) + gap, её нормаль —
+        // (h_x, h_y, −1)/√(1 + h_x² + h_y²).
+        const double invSlopeNorm = 1.0 / std::sqrt(1.0 + 0.2 * 0.2);
+        const Vec3 nBoxSlope = objectNormal(gf, 90.0, -3.0, hLow, hLow, 0.0, 0.2);
+        check(std::abs(nBoxSlope.x) < 1.0e-12 &&
+                  std::abs(nBoxSlope.y - 0.2 * invSlopeNorm) < 1.0e-9 &&
+                  std::abs(nBoxSlope.z + invSlopeNorm) < 1.0e-9,
+              "Объект: нормаль нижней грани параллелепипеда на склоне",
+              "n=(" + std::to_string(nBoxSlope.x) + ", " + std::to_string(nBoxSlope.y) + ", " +
+                  std::to_string(nBoxSlope.z) + ")");
+
+        const ObjectGeometry gtfY = prepareObject(tcf, plane, freq);
+        const double tunnelLowY = sampleTerrain(plane, tc.centerX, -3.25).h;
+        const double tunnelBottomY = tunnelLowY + tc.baseZ;
+        const Vec3 nTunnelBottom =
+            objectNormal(gtfY, tc.centerX, -3.25, tunnelBottomY, tunnelLowY, 0.0, 0.2);
+        check(std::abs(nTunnelBottom.x) < 1.0e-12 &&
+                  std::abs(nTunnelBottom.y - 0.2 * invSlopeNorm) < 1.0e-9 &&
+                  std::abs(nTunnelBottom.z + invSlopeNorm) < 1.0e-9,
+              "Объект: нормаль нижней кромки тоннеля на склоне",
+              "n=(" + std::to_string(nTunnelBottom.x) + ", " + std::to_string(nTunnelBottom.y) +
+                  ", " + std::to_string(nTunnelBottom.z) + ")");
+
+        // Свод: точка на наружном эллипсе при y = 2; градиент рельефа по Y
+        // наклоняет нормаль к своду. Проверяем против независимой формулы
+        // градиента неявной функции эллипса.
+        {
+            const double vArch = 2.0;
+            const double aO = 0.5 * tc.archWidth + tc.wallThickness;
+            const double hO = tc.archHeight + tc.wallThickness;
+            const double spring = tc.tunnelHeight - tc.archHeight;
+            const double dzArch = hO * std::sqrt(std::max(0.0, 1.0 - (vArch / aO) * (vArch / aO)));
+            const double wArch = spring + dzArch;
+            const TerrainSample tArch = sampleTerrain(plane, tc.centerX, vArch);
+            const double bottomArch = tArch.h + tc.baseZ;
+            const double zScaleArch =
+                (gtfY.zTop - bottomArch) / (tc.tunnelHeight + tc.wallThickness);
+            const double zArch = bottomArch + wArch * zScaleArch;
+            const Vec3 nArchSlope =
+                objectNormal(gtfY, tc.centerX, vArch, zArch, tArch.h, tArch.hx, tArch.hy);
+            const double qv = 2.0 * vArch / (aO * aO);
+            const double qw = 2.0 * dzArch / (hO * hO);
+            const double wy =
+                -tArch.hy / zScaleArch * (1.0 - wArch / (tc.tunnelHeight + tc.wallThickness));
+            const double ey = qv + qw * wy;
+            const double ez = qw / zScaleArch;
+            const double elen = std::sqrt(ey * ey + ez * ez);
+            check(std::abs(nArchSlope.x) < 1.0e-12 && std::abs(nArchSlope.y - ey / elen) < 1.0e-9 &&
+                      std::abs(nArchSlope.z - ez / elen) < 1.0e-9,
+                  "Объект: наклон рельефа учитывается в нормали свода тоннеля",
+                  "n=(" + std::to_string(nArchSlope.x) + ", " + std::to_string(nArchSlope.y) +
+                      ", " + std::to_string(nArchSlope.z) + ")");
+        }
+
+        // Торец тоннеля с допуском на округление xHit: точка чуть за
+        // торцом должна давать осевую нормаль, а не нормаль боковой стенки.
+        const Vec3 nEndTol = objectNormal(gt, 40.0 - 1.0e-10, 3.25, 2.0, 0.0);
+        check(nEndTol.x < -0.99 && std::abs(nEndTol.y) < 1.0e-12 && std::abs(nEndTol.z) < 1.0e-12,
+              "Объект: нормаль торца тоннеля не подменяется стенкой у кромки",
+              "n=(" + std::to_string(nEndTol.x) + ", " + std::to_string(nEndTol.y) + ", " +
+                  std::to_string(nEndTol.z) + ")");
+
         ObjectConfig off = oc;
         off.enabled = false;
         const ObjectGeometry go = prepareObject(off, flat, freq);
@@ -2986,6 +3050,49 @@ void runObject()
               "Объекты: расчёт с тоннелем учитывает оболочку и уточняет сетку",
               "разница=" + std::to_string(tunDiff) +
                   ", factor=" + std::to_string(tunRes.objectRefineFactor) + " / " + tunRes.error);
+
+        // Отражения от тоннеля с фундаментом на наклонном рельефе:
+        // проверяем уточнение точки входа xHit и нормали с наклоном земли
+        // в многопроходном расчёте (прямой + обратный + прямой проходы).
+        SolverConfig tunRefl = baseConfig();
+        tunRefl.grid.ny = 64;
+        tunRefl.grid.nz = 64;
+        tunRefl.grid.dy = 0.25;
+        tunRefl.grid.dz = 0.25;
+        tunRefl.xMax = 35.0;
+        tunRefl.dx = 1.0;
+        tunRefl.pmlWidth = 8;
+        tunRefl.antenna.height = 8.0;
+        tunRefl.antenna.elevationDeg = 0.0;
+        tunRefl.antenna.beamWidthYDeg = 15.0;
+        tunRefl.antenna.beamWidthZDeg = 15.0;
+        tunRefl.terrain.kind = TerrainKind::Plane;
+        tunRefl.terrain.amplitude = 2.0;
+        tunRefl.terrain.slopeX = 0.15;
+        tunRefl.terrain.slopeY = 0.1;
+        tunRefl.sliceRanges = {8.0, 20.0};
+        tunRefl.sorMaxIter = 80;
+
+        ObjectConfig tf = tunnel;
+        tf.centerX = 18.0;
+        tf.tunnelLength = 10.0;
+        tf.yawDeg = 25.0;
+        tf.terrainFoundation = true;
+        tf.opaque = false;
+        tf.epsR = 5.0;
+        tf.sigma = 0.01;
+        tf.reflectionPasses = 3;
+        tunRefl.objects = {tf};
+
+        const SolverResult r3 = PweSolver().run(tunRefl);
+        bool valsFinite = r3.ok && r3.slices.size() == 2;
+        if (valsFinite) {
+            for (const FieldSlice& s : r3.slices)
+                for (double v : s.values)
+                    valsFinite = valsFinite && std::isfinite(v);
+        }
+        check(valsFinite, "Объекты: многопроходные отражения от тоннеля с фундаментом на склоне",
+              r3.error);
     }
 }
 

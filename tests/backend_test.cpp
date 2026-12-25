@@ -2300,6 +2300,197 @@ int main(int argc, char* argv[])
         }
     }
 
+    // Авто-сетка учитывает разрешение объекта: тонкую стенку тоннеля
+    // (≥ 8 ячеек) и длину волны λ/n внутри диэлектрика.
+    {
+        QVariantMap gp;
+        gp[QStringLiteral("frequencyMHz")] = 500.0; // λ = 0.6 м
+        gp[QStringLiteral("xMax")] = 40.0;
+        gp[QStringLiteral("beamWidthYDeg")] = 6.0;
+        gp[QStringLiteral("beamWidthZDeg")] = 4.0;
+        gp[QStringLiteral("antennaHeight")] = 10.0;
+        gp[QStringLiteral("terrainKind")] = QStringLiteral("flat");
+        gp[QStringLiteral("quality")] = QStringLiteral("normal");
+        gp[QStringLiteral("targetSpanY")] = 32.0;
+        gp[QStringLiteral("targetHeightZ")] = 24.0;
+        gp[QStringLiteral("pmlWidth")] = 8;
+        gp[QStringLiteral("autoPml")] = 0;
+
+        QVariantMap tunnel;
+        tunnel[QStringLiteral("enabled")] = true;
+        tunnel[QStringLiteral("shape")] = QStringLiteral("tunnel");
+        tunnel[QStringLiteral("centerX")] = 20.0;
+        tunnel[QStringLiteral("centerY")] = 0.0;
+        tunnel[QStringLiteral("tunnelLength")] = 12.0;
+        tunnel[QStringLiteral("tunnelHeight")] = 6.0;
+        tunnel[QStringLiteral("archWidth")] = 4.0;
+        tunnel[QStringLiteral("archHeight")] = 2.0;
+        tunnel[QStringLiteral("wallThickness")] = 0.5;
+        tunnel[QStringLiteral("opaque")] = true;
+        tunnel[QStringLiteral("reflectionPasses")] = 1;
+
+        QVariantMap thinWall = gp;
+        thinWall[QStringLiteral("objects")] = QVariantList{tunnel};
+        const QVariantMap thinGrid = backend.suggestGrid(thinWall);
+        const double wallLimit = 0.5 / 8.0;
+        const bool wallOk = thinGrid.value(QStringLiteral("objectRefined")).toBool() &&
+                            std::abs(thinGrid.value(QStringLiteral("objectStepLimit")).toDouble() -
+                                     wallLimit) < 1.0e-9 &&
+                            thinGrid.value(QStringLiteral("dy")).toDouble() <= wallLimit + 1.0e-9 &&
+                            thinGrid.value(QStringLiteral("dz")).toDouble() <= wallLimit + 1.0e-9 &&
+                            thinGrid.value(QStringLiteral("note"))
+                                .toString()
+                                .contains(QStringLiteral("разрешением объекта"));
+        if (!wallOk) {
+            std::cout << "grid:    FAIL тонкая стенка не ограничила авто-сетку: dy="
+                      << thinGrid.value(QStringLiteral("dy")).toDouble()
+                      << ", dz=" << thinGrid.value(QStringLiteral("dz")).toDouble()
+                      << ", limit=" << thinGrid.value(QStringLiteral("objectStepLimit")).toDouble()
+                      << ", note="
+                      << thinGrid.value(QStringLiteral("note")).toString().toStdString() << '\n';
+            ++failures;
+        }
+
+        QVariantMap diel = tunnel;
+        diel[QStringLiteral("shape")] = QStringLiteral("box");
+        diel[QStringLiteral("sizeX")] = 8.0;
+        diel[QStringLiteral("sizeY")] = 8.0;
+        diel[QStringLiteral("sizeZ")] = 8.0;
+        diel[QStringLiteral("opaque")] = false;
+        diel[QStringLiteral("epsR")] = 80.0;
+        diel[QStringLiteral("sigma")] = 0.0;
+        QVariantMap dielParams = gp;
+        dielParams[QStringLiteral("objects")] = QVariantList{diel};
+        const QVariantMap dielGrid = backend.suggestGrid(dielParams);
+        const double lambda = 300.0 / 500.0;
+        const double dielLimit = lambda / (10.0 * std::sqrt(80.0));
+        const bool dielOk = dielGrid.value(QStringLiteral("objectRefined")).toBool() &&
+                            std::abs(dielGrid.value(QStringLiteral("objectStepLimit")).toDouble() -
+                                     dielLimit) < 1.0e-9 &&
+                            dielGrid.value(QStringLiteral("note"))
+                                .toString()
+                                .contains(QStringLiteral("разрешением объекта"));
+        if (!dielOk) {
+            std::cout << "grid:    FAIL диэлектрик не ограничил авто-сетку: limit="
+                      << dielGrid.value(QStringLiteral("objectStepLimit")).toDouble()
+                      << ", ожидалось " << dielLimit << ", note="
+                      << dielGrid.value(QStringLiteral("note")).toString().toStdString() << '\n';
+            ++failures;
+        }
+    }
+
+    // Контуры объектов в срезе: тоннель даёт замкнутый контур оболочки
+    // (наружная и внутренняя арки, стенки), он попадает в profile (полосы)
+    // и сохраняется/читается файлом поля.
+    {
+        QVariantMap tp;
+        tp[QStringLiteral("ny")] = 64;
+        tp[QStringLiteral("nz")] = 64;
+        tp[QStringLiteral("dy")] = 0.5;
+        tp[QStringLiteral("dz")] = 0.5;
+        tp[QStringLiteral("frequencyMHz")] = 1000.0;
+        tp[QStringLiteral("xMax")] = 20.0;
+        tp[QStringLiteral("dx")] = 2.0;
+        tp[QStringLiteral("antennaHeight")] = 8.0;
+        tp[QStringLiteral("beamWidthYDeg")] = 10.0;
+        tp[QStringLiteral("beamWidthZDeg")] = 10.0;
+        tp[QStringLiteral("terrainKind")] = QStringLiteral("flat");
+        tp[QStringLiteral("pmlWidth")] = 8;
+        tp[QStringLiteral("slices")] = QStringLiteral("10");
+        tp[QStringLiteral("mode")] = QStringLiteral("attenuation");
+        tp[QStringLiteral("liveMap")] = 0;
+        tp[QStringLiteral("sorMaxIter")] = 40;
+        tp[QStringLiteral("sorTol")] = 1.0e-4;
+
+        QVariantMap tunnel;
+        tunnel[QStringLiteral("enabled")] = true;
+        tunnel[QStringLiteral("shape")] = QStringLiteral("tunnel");
+        tunnel[QStringLiteral("centerX")] = 10.0;
+        tunnel[QStringLiteral("centerY")] = 0.0;
+        tunnel[QStringLiteral("baseZ")] = 0.0;
+        tunnel[QStringLiteral("tunnelLength")] = 8.0;
+        tunnel[QStringLiteral("tunnelHeight")] = 6.0;
+        tunnel[QStringLiteral("archWidth")] = 6.0;
+        tunnel[QStringLiteral("archHeight")] = 3.0;
+        tunnel[QStringLiteral("wallThickness")] = 0.75;
+        tunnel[QStringLiteral("opaque")] = true;
+        tunnel[QStringLiteral("reflectionPasses")] = 1;
+        tp[QStringLiteral("objects")] = QVariantList{tunnel};
+
+        FieldBackend contourBackend;
+        const bool ran = runBackend(contourBackend, tp);
+        const QVariantMap sd = contourBackend.sliceData();
+        const QVariantList objs = sd.value(QStringLiteral("objects")).toList();
+        bool contoursOk = false;
+        if (!objs.isEmpty()) {
+            const QVariantMap om = objs.first().toMap();
+            const QVariantList cs = om.value(QStringLiteral("contours")).toList();
+            contoursOk = om.value(QStringLiteral("shape")).toString() == QStringLiteral("tunnel") &&
+                         cs.size() >= 1;
+            for (const QVariant& cVar : cs) {
+                const QVariantMap cm = cVar.toMap();
+                if (cm.value(QStringLiteral("points")).toList().size() < 8 ||
+                    !cm.value(QStringLiteral("closed")).toBool())
+                    contoursOk = false;
+            }
+        }
+        const QVariantMap vprof = contourBackend.profile(QStringLiteral("vertical"), 0.0);
+        const QVariantMap hprof = contourBackend.profile(QStringLiteral("horizontal"), 2.0);
+        const bool profileOk = !vprof.value(QStringLiteral("objectBands")).toList().isEmpty() &&
+                               !hprof.value(QStringLiteral("objectBands")).toList().isEmpty();
+
+        const QString fieldPath =
+            QDir::temp().filePath(QStringLiteral("pwe_field_objects.pwefield"));
+        const QVariantMap saved = contourBackend.saveField(fieldPath);
+        FieldBackend restored;
+        const QVariantMap loaded = restored.loadField(fieldPath);
+        const QVariantList loadedObjs =
+            restored.sliceData().value(QStringLiteral("objects")).toList();
+        bool roundtripOk = saved.value(QStringLiteral("ok")).toBool() &&
+                           loaded.value(QStringLiteral("ok")).toBool() &&
+                           loadedObjs.size() == objs.size();
+        if (roundtripOk && !loadedObjs.isEmpty()) {
+            const QVariantList cs1 =
+                objs.first().toMap().value(QStringLiteral("contours")).toList();
+            const QVariantList cs2 =
+                loadedObjs.first().toMap().value(QStringLiteral("contours")).toList();
+            roundtripOk = cs1.size() == cs2.size();
+            if (roundtripOk && !cs1.isEmpty()) {
+                const QVariantList p1 =
+                    cs1.first().toMap().value(QStringLiteral("points")).toList();
+                const QVariantList p2 =
+                    cs2.first().toMap().value(QStringLiteral("points")).toList();
+                roundtripOk = p1.size() == p2.size() && p1.size() >= 8;
+            }
+        }
+        QFile::remove(fieldPath);
+
+        if (!ran || !contoursOk || !profileOk || !roundtripOk) {
+            std::cout << "objects: FAIL контуры объектов: ran=" << ran << ", slice=" << contoursOk
+                      << ", profile=" << profileOk << ", file=" << roundtripOk
+                      << ", sliceObjects=" << objs.size()
+                      << ", vbands=" << vprof.value(QStringLiteral("objectBands")).toList().size()
+                      << ", hbands=" << hprof.value(QStringLiteral("objectBands")).toList().size()
+                      << '\n';
+            for (const QVariant& ov : objs) {
+                const QVariantMap om = ov.toMap();
+                const QVariantList cs = om.value(QStringLiteral("contours")).toList();
+                std::cout << "  object shape="
+                          << om.value(QStringLiteral("shape")).toString().toStdString()
+                          << " contours=" << cs.size() << '\n';
+                for (const QVariant& cv : cs) {
+                    const QVariantMap cm = cv.toMap();
+                    std::cout << "    closed=" << cm.value(QStringLiteral("closed")).toBool()
+                              << " pts=" << cm.value(QStringLiteral("points")).toList().size()
+                              << '\n';
+                }
+            }
+            ++failures;
+        } else {
+            std::cout << "objects: контуры тоннеля есть на срезе, в профиле и в файле поля\n";
+        }
+    }
+
     // Файл высот использовался основным прогоном (рельеф из файла): не
     // оставляем его в %TEMP%.
     if (!heightFile.isEmpty())

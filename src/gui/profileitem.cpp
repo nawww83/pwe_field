@@ -31,6 +31,7 @@ struct Curve {
     QVariantMap meta;
     QVector<double> axis;
     QVector<double> values;
+    QVector<QPair<double, double>> objectBands;
 };
 
 // Цвета кривых: различимы на тёмном фоне и не спорят с акцентом интерфейса.
@@ -182,6 +183,14 @@ void ProfileItem::paint(QPainter* painter)
         for (int i = 0; i < axisList.size(); ++i) {
             c.axis.append(axisList[i].toDouble());
             c.values.append(valueList[i].toDouble());
+        }
+        const QVariantList bands = meta.value(QStringLiteral("objectBands")).toList();
+        for (const QVariant& bandVar : bands) {
+            const QVariantMap band = bandVar.toMap();
+            const double from = band.value(QStringLiteral("from")).toDouble();
+            const double to = band.value(QStringLiteral("to")).toDouble();
+            if (std::isfinite(from) && std::isfinite(to) && to > from)
+                c.objectBands.append(qMakePair(from, to));
         }
         curves.append(c);
     }
@@ -355,6 +364,43 @@ void ProfileItem::paint(QPainter* painter)
 
     painter->setPen(QPen(kBorder, 1.0));
     painter->drawRect(plot);
+
+    // Полосы пересечения линии профиля с объектами: показывают стенки
+    // тоннеля/границы объекта, через которые проходит профиль.
+    painter->save();
+    painter->setClipRect(plot.adjusted(1.0, 1.0, -1.0, -1.0));
+    for (int ci = 0; ci < static_cast<int>(curves.size()); ++ci) {
+        const Curve& c = curves[ci];
+        if (c.objectBands.isEmpty())
+            continue;
+        const QColor base = curveColor(ci);
+        QColor fill = base;
+        fill.setAlpha(36);
+        QColor stroke = base;
+        stroke.setAlpha(125);
+        for (const auto& band : c.objectBands) {
+            const double p0 = mapC(band.first);
+            const double p1 = mapC(band.second);
+            if (swapped) {
+                const double y0 = std::min(p0, p1);
+                const double y1 = std::max(p0, p1);
+                const QRectF r(plot.left(), y0, plot.width(), y1 - y0);
+                painter->fillRect(r, fill);
+                painter->setPen(QPen(stroke, 1.0));
+                painter->drawLine(QPointF(r.left(), y0), QPointF(r.right(), y0));
+                painter->drawLine(QPointF(r.left(), y1), QPointF(r.right(), y1));
+            } else {
+                const double x0 = std::min(p0, p1);
+                const double x1 = std::max(p0, p1);
+                const QRectF r(x0, plot.top(), x1 - x0, plot.height());
+                painter->fillRect(r, fill);
+                painter->setPen(QPen(stroke, 1.0));
+                painter->drawLine(QPointF(x0, r.top()), QPointF(x0, r.bottom()));
+                painter->drawLine(QPointF(x1, r.top()), QPointF(x1, r.bottom()));
+            }
+        }
+    }
+    painter->restore();
 
     // Кривые профилей. Разрывы в точках, где множитель не определён.
     painter->save();

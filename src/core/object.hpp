@@ -179,6 +179,13 @@ struct ObjectXInterval {
 std::vector<ObjectXInterval> objectXIntervals(const ObjectGeometry& g, double y, double z,
                                               double terrainH);
 
+// Максимальный поперечный шаг сетки, при котором объект разрешён без
+// внутреннего автоуточнения: min(λ/(10·n) для диэлектрика, minExt/8 для
+// геометрии; у тоннеля в minExt входит толщина стен). Возвращает
+// бесконечность, если ограничений нет (непрозрачный объект без поперечного
+// размера).
+double objectResolvingStepLimit(const ObjectGeometry& g, double lambda);
+
 // Эффективный радиус кривизны поверхности объекта в направлении изменения
 // физической координаты X (нужен для адаптивного шага марша при отражениях).
 // Для плоских граней (параллелепипед, не повёрнутый тоннель) возвращает
@@ -191,8 +198,13 @@ double objectCurvatureRadiusAlongX(const ObjectGeometry& g);
 // Для сферы — радиус-вектор от центра; для параллелепипеда — нормаль
 // ближайшей из шести граней в собственных осях (u, v, z), повёрнутая назад
 // на yaw. terrainH нужна для объекта с фундаментом по рельефу (низ в этой
-// точке равен terrainH + terrainGapM).
+// точке равен terrainH + terrainGapM). Вариант с terrainHx/terrainHy
+// учитывает наклон рельефа: у нижней грани параллелепипеда и у свода/низа
+// тоннеля нормаль поворачивается вместе с деформированной поверхностью
+// (без градиента считается плоский рельеф).
 Vec3 objectNormal(const ObjectGeometry& g, double x, double y, double z, double terrainH);
+Vec3 objectNormal(const ObjectGeometry& g, double x, double y, double z, double terrainH,
+                  double terrainHx, double terrainHy);
 
 // Коэффициент отражения от поверхности объекта для падающей волны с
 // направлением incidentDir (единичный вектор распространения). Конвенция

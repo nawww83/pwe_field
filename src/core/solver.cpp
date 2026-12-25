@@ -959,6 +959,16 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                         for (int j = jMin; j <= jMax; ++j) {
                             const double y = (j - bNy / 2) * dy;
                             const double h = blk.hNode[static_cast<size_t>(j)];
+                            const double ysSub[2] = {y - oy, y + oy};
+                            // Для фундамента по рельефу высота земли в
+                            // подвыборке (xMid, ys) может отличаться от
+                            // h в центре ячейки по Y; берём локальную.
+                            double hGeomSub[2] = {h, h};
+                            if (obj.terrainFoundation) {
+                                for (int iy = 0; iy < 2; ++iy)
+                                    hGeomSub[iy] =
+                                        sampleTerrain(cfg.terrain, xMidPhys, ysSub[iy]).h;
+                            }
                             const double zBottom =
                                 obj.terrainFoundation ? (h + obj.terrainGapM) : obj.minZ;
                             const double zTop = obj.terrainFoundation ? obj.zTop : obj.maxZ;
@@ -977,11 +987,12 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                                     continue;
                                 const double z = h + m * dz;
                                 for (int iy = 0; iy < 2; ++iy) {
-                                    const double ys = y + (iy == 0 ? -oy : oy);
+                                    const double ys = ysSub[iy];
+                                    const double hGeom = hGeomSub[iy];
                                     for (int iz = 0; iz < 2; ++iz) {
                                         const double zs = z + (iz == 0 ? -oz : oz);
                                         const std::vector<ObjectXInterval> intervals =
-                                            objectXIntervals(obj, ys, zs, h);
+                                            objectXIntervals(obj, ys, zs, hGeom);
                                         for (const ObjectXInterval& iv : intervals) {
                                             double xHit = 0.0;
                                             if (!passBackward) {
@@ -999,7 +1010,53 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                                                     continue;
                                                 xHit = std::clamp(iv.x1, stepLo, stepHi);
                                             }
-                                            const Vec3 nrm = objectNormal(obj, xHit, ys, zs, h);
+                                            TerrainSample tsHit{};
+                                            if (obj.terrainFoundation) {
+                                                // Точка пересечения ищется с
+                                                // высотой рельефа в самой точке
+                                                // входа, а не в середине шага:
+                                                // пара итераций неподвижной точки
+                                                // уточняют границу на склоне.
+                                                double xRef = xHit;
+                                                for (int it = 0; it < 2; ++it) {
+                                                    const double hRef =
+                                                        sampleTerrain(cfg.terrain, xRef, ys).h;
+                                                    const std::vector<ObjectXInterval> refined =
+                                                        objectXIntervals(obj, ys, zs, hRef);
+                                                    double bestBound = xRef;
+                                                    double bestDist = 1.0e30;
+                                                    for (const ObjectXInterval& riv : refined) {
+                                                        const double bound =
+                                                            passBackward ? riv.x1 : riv.x0;
+                                                        const double d = std::abs(bound - xRef);
+                                                        if (d < bestDist) {
+                                                            bestDist = d;
+                                                            bestBound = bound;
+                                                        }
+                                                    }
+                                                    if (!std::isfinite(bestBound) ||
+                                                        bestDist > stepWidth)
+                                                        break;
+                                                    if (std::abs(bestBound - xRef) <= 1.0e-12) {
+                                                        xRef = bestBound;
+                                                        break;
+                                                    }
+                                                    xRef = bestBound;
+                                                }
+                                                const bool refinedInStep =
+                                                    passBackward ? (xRef > stepLo - epsX &&
+                                                                    xRef <= stepHi + epsX)
+                                                                 : (xRef >= stepLo - epsX &&
+                                                                    xRef < stepHi - epsX);
+                                                if (refinedInStep)
+                                                    xHit = std::clamp(xRef, stepLo, stepHi);
+                                                tsHit = sampleTerrain(cfg.terrain, xHit, ys);
+                                            }
+                                            const Vec3 nrm =
+                                                obj.terrainFoundation
+                                                    ? objectNormal(obj, xHit, ys, zs, tsHit.h,
+                                                                   tsHit.hx, tsHit.hy)
+                                                    : objectNormal(obj, xHit, ys, zs, h);
                                             const Complex refl = objectReflectionCoeff(
                                                 obj, cfg.polarization, nrm, incidentDir);
                                             if (std::norm(refl) == 0.0)

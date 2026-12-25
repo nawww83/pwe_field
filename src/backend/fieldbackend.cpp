@@ -128,6 +128,405 @@ QString objectShapeTitle(pwe::ObjectShape shape)
     return QStringLiteral("параллелепипед");
 }
 
+// Сечение объекта плоскостью X = slice.x в координатах среза (Y, Z′):
+// замкнутые/открытые контуры, найденные методом marching squares по
+// objectContains. В (Y,Z′) храним потому, что именно в этих координатах
+// строится карта без абсолютной оси; FieldMapItem при режиме Z сам сдвигает
+// точки на рельеф. У тоннеля без пола получается один контур оболочки,
+// который обходит наружную арку, стенки, низ стен и внутренний просвет;
+// правило even-odd заливает только материал стен и свода.
+QVariantList buildSliceObjectContours(const pwe::FieldSlice& slice, const pwe::SolverConfig& cfg)
+{
+    QVariantList result;
+    if (slice.ny <= 0 || slice.nz <= 0 || !(slice.yMax > slice.yMin) ||
+        !(slice.zMax >= slice.zMin) || cfg.objects.empty())
+        return result;
+
+    auto terrainAtY = [&](double y) {
+        if (slice.terrain.empty())
+            return 0.0;
+        if (slice.terrain.size() == 1 || !(slice.dy > 0.0))
+            return slice.terrain.front();
+        double pos = (y - slice.yMin) / slice.dy;
+        pos = std::clamp(pos, 0.0, static_cast<double>(slice.terrain.size() - 1));
+        const int lo = static_cast<int>(std::floor(pos));
+        const int hi = std::min(lo + 1, static_cast<int>(slice.terrain.size()) - 1);
+        const double frac = pos - static_cast<double>(lo);
+        return slice.terrain[static_cast<size_t>(lo)] +
+               (slice.terrain[static_cast<size_t>(hi)] - slice.terrain[static_cast<size_t>(lo)]) *
+                   frac;
+    };
+
+    auto round6 = [](double v) {
+        return std::round(v * 1.0e6) / 1.0e6;
+    };
+
+    for (const pwe::ObjectConfig& oc : cfg.objects) {
+        if (!oc.enabled)
+            continue;
+        const pwe::ObjectGeometry g = pwe::prepareObject(oc, cfg.terrain, cfg.frequencyHz);
+        if (!g.enabled)
+            continue;
+        if (slice.x < g.minX - 1.0e-9 || slice.x > g.maxX + 1.0e-9)
+            continue;
+
+        // Сэмплируем весь габарит объекта, а не только видимую область
+        // среза: тоннель без пола касается z′ = 0, и обрезка по zMin
+        // оставляла бы его контур незамкнутым. Карта сама обрежет контур
+        // рамкой графика.
+        double yLo = g.minY;
+        double yHi = g.maxY;
+        if (!(yHi > yLo + 1.0e-9))
+            continue;
+
+        double hMin = terrainAtY(yLo);
+        double hMax = hMin;
+        for (int k = 1; k <= 8; ++k) {
+            const double h = terrainAtY(yLo + (yHi - yLo) * static_cast<double>(k) / 8.0);
+            hMin = std::min(hMin, h);
+            hMax = std::max(hMax, h);
+        }
+        double zLo = g.minZ - hMax;
+        double zHi = g.maxZ - hMin;
+        if (!(zHi > zLo + 1.0e-9))
+            continue;
+
+        double step = std::max(yHi - yLo, zHi - zLo) / 120.0;
+        if (g.shape == pwe::ObjectShape::Tunnel && g.wallThickness > 1.0e-6)
+            step = std::min(step, g.wallThickness / 4.0);
+        if (!(step > 1.0e-9))
+            step = std::max(yHi - yLo, zHi - zLo) / 80.0;
+        // Запас снаружи, чтобы граница не совпадала с краем выборки.
+        yLo -= step;
+        yHi += step;
+        zLo -= step;
+        zHi += step;
+
+        const int nY = std::clamp(static_cast<int>(std::ceil((yHi - yLo) / step)), 8, 240);
+        const int nZ = std::clamp(static_cast<int>(std::ceil((zHi - zLo) / step)), 8, 240);
+        if (nY <= 1 || nZ <= 1)
+            continue;
+
+        auto insideAt = [&](double y, double zp) {
+            const double h = terrainAtY(y);
+            return pwe::objectContains(g, slice.x, y, h + zp, h);
+        };
+
+        const int stride = nZ + 1;
+        auto maskAt = [&](int iy, int iz) {
+            return ((iy * stride) + iz);
+        };
+        std::vector<quint8> mask(static_cast<size_t>(nY + 1) * static_cast<size_t>(nZ + 1), 0);
+        bool anyInside = false;
+        for (int iy = 0; iy <= nY; ++iy) {
+            const double y = yLo + (yHi - yLo) * static_cast<double>(iy) / nY;
+            for (int iz = 0; iz <= nZ; ++iz) {
+                const double zp = zLo + (zHi - zLo) * static_cast<double>(iz) / nZ;
+                const bool in = insideAt(y, zp);
+                mask[static_cast<size_t>(maskAt(iy, iz))] = in ? 1 : 0;
+                anyInside = anyInside || in;
+            }
+        }
+        if (!anyInside)
+            continue;
+
+        struct Point {
+            double y = 0.0;
+            double zp = 0.0;
+        };
+        std::vector<Point> pts;
+        const size_t edgeSlots = 2u * static_cast<size_t>(nY + 1) * static_cast<size_t>(nZ + 1);
+        std::vector<int> edgePoint(edgeSlots, -1);
+        auto edgeKeyH = [&](int iy, int iz) {
+            return 2u * (static_cast<size_t>(iz) * static_cast<size_t>(nY + 1) +
+                         static_cast<size_t>(iy));
+        };
+        auto edgeKeyV = [&](int iy, int iz) {
+            return 2u * (static_cast<size_t>(iz) * static_cast<size_t>(nY + 1) +
+                         static_cast<size_t>(iy)) +
+                   1u;
+        };
+        auto crossingPoint = [&](size_t key, double y0, double z0, double y1, double z1, bool in0) {
+            if (edgePoint[key] >= 0)
+                return edgePoint[key];
+            double lo = 0.0;
+            double hi = 1.0;
+            for (int it = 0; it < 14; ++it) {
+                const double mid = 0.5 * (lo + hi);
+                const bool inMid = insideAt(y0 + mid * (y1 - y0), z0 + mid * (z1 - z0));
+                if (inMid == in0)
+                    lo = mid;
+                else
+                    hi = mid;
+            }
+            const double t = 0.5 * (lo + hi);
+            const int idx = static_cast<int>(pts.size());
+            pts.push_back(Point{y0 + t * (y1 - y0), z0 + t * (z1 - z0)});
+            edgePoint[key] = idx;
+            return idx;
+        };
+
+        std::vector<std::pair<int, int>> segments;
+        for (int iy = 0; iy < nY; ++iy) {
+            const double y0 = yLo + (yHi - yLo) * static_cast<double>(iy) / nY;
+            const double y1 = yLo + (yHi - yLo) * static_cast<double>(iy + 1) / nY;
+            for (int iz = 0; iz < nZ; ++iz) {
+                const double z0 = zLo + (zHi - zLo) * static_cast<double>(iz) / nZ;
+                const double z1 = zLo + (zHi - zLo) * static_cast<double>(iz + 1) / nZ;
+                const bool c0 = mask[static_cast<size_t>(maskAt(iy, iz))] != 0;
+                const bool c1 = mask[static_cast<size_t>(maskAt(iy + 1, iz))] != 0;
+                const bool c2 = mask[static_cast<size_t>(maskAt(iy + 1, iz + 1))] != 0;
+                const bool c3 = mask[static_cast<size_t>(maskAt(iy, iz + 1))] != 0;
+                int e[4] = {-1, -1, -1, -1}; // bottom, right, top, left
+                if (c0 != c1)
+                    e[0] = crossingPoint(edgeKeyH(iy, iz), y0, z0, y1, z0, c0);
+                if (c1 != c2)
+                    e[1] = crossingPoint(edgeKeyV(iy + 1, iz), y1, z0, y1, z1, c1);
+                if (c2 != c3)
+                    e[2] = crossingPoint(edgeKeyH(iy, iz + 1), y1, z1, y0, z1, c2);
+                if (c3 != c0)
+                    e[3] = crossingPoint(edgeKeyV(iy, iz), y0, z1, y0, z0, c3);
+
+                int active = 0;
+                for (int s = 0; s < 4; ++s)
+                    active += (e[s] >= 0) ? 1 : 0;
+                if (active == 2) {
+                    int a = -1;
+                    int b = -1;
+                    for (int s = 0; s < 4; ++s) {
+                        if (e[s] < 0)
+                            continue;
+                        if (a < 0)
+                            a = e[s];
+                        else
+                            b = e[s];
+                    }
+                    if (a >= 0 && b >= 0)
+                        segments.push_back({a, b});
+                } else if (active == 4) {
+                    const bool centerInside = insideAt(0.5 * (y0 + y1), 0.5 * (z0 + z1));
+                    auto addPair = [&](int sa, int sb) {
+                        if (e[sa] >= 0 && e[sb] >= 0)
+                            segments.push_back({e[sa], e[sb]});
+                    };
+                    if (centerInside) {
+                        // Внутри центра изолированы внешние углы.
+                        if (!c0)
+                            addPair(0, 3);
+                        if (!c1)
+                            addPair(0, 1);
+                        if (!c2)
+                            addPair(1, 2);
+                        if (!c3)
+                            addPair(2, 3);
+                    } else {
+                        // Снаружи центра изолированы внутренние углы.
+                        if (c0)
+                            addPair(0, 3);
+                        if (c1)
+                            addPair(0, 1);
+                        if (c2)
+                            addPair(1, 2);
+                        if (c3)
+                            addPair(2, 3);
+                    }
+                }
+            }
+        }
+        if (segments.empty())
+            continue;
+
+        std::vector<std::vector<int>> incident(pts.size());
+        for (int si = 0; si < static_cast<int>(segments.size()); ++si) {
+            const auto [a, b] = segments[static_cast<size_t>(si)];
+            if (a == b)
+                continue;
+            incident[static_cast<size_t>(a)].push_back(si);
+            incident[static_cast<size_t>(b)].push_back(si);
+        }
+        std::vector<quint8> usedSeg(segments.size(), 0);
+        auto otherEnd = [&](int si, int p) {
+            const auto [a, b] = segments[static_cast<size_t>(si)];
+            return a == p ? b : a;
+        };
+        QVariantList contours;
+        auto emitContour = [&](const std::vector<int>& chain, bool closed) {
+            if (chain.size() < 2)
+                return;
+            QVariantList ptsList;
+            ptsList.reserve(static_cast<int>(chain.size()));
+            for (int id : chain) {
+                const Point& p = pts[static_cast<size_t>(id)];
+                QVariantList pair;
+                pair << round6(p.y) << round6(p.zp);
+                ptsList.append(QVariant(pair));
+            }
+            QVariantMap contour;
+            contour.insert(QStringLiteral("closed"), closed);
+            contour.insert(QStringLiteral("points"), ptsList);
+            contours << contour;
+        };
+
+        // Открытые цепочки (контур обрезан краем среза).
+        for (int p = 0; p < static_cast<int>(incident.size()); ++p) {
+            if (incident[static_cast<size_t>(p)].size() != 1)
+                continue;
+            int si = incident[static_cast<size_t>(p)].front();
+            if (usedSeg[static_cast<size_t>(si)])
+                continue;
+            std::vector<int> chain;
+            int cur = p;
+            chain.push_back(cur);
+            for (;;) {
+                int nextSeg = -1;
+                for (int candidate : incident[static_cast<size_t>(cur)]) {
+                    if (!usedSeg[static_cast<size_t>(candidate)]) {
+                        nextSeg = candidate;
+                        break;
+                    }
+                }
+                if (nextSeg < 0)
+                    break;
+                usedSeg[static_cast<size_t>(nextSeg)] = 1;
+                cur = otherEnd(nextSeg, cur);
+                chain.push_back(cur);
+            }
+            emitContour(chain, false);
+        }
+        // Замкнутые контуры.
+        for (int si = 0; si < static_cast<int>(segments.size()); ++si) {
+            if (usedSeg[static_cast<size_t>(si)])
+                continue;
+            const int start = segments[static_cast<size_t>(si)].first;
+            std::vector<int> chain;
+            chain.push_back(start);
+            int cur = start;
+            int seg = si;
+            for (;;) {
+                if (usedSeg[static_cast<size_t>(seg)])
+                    break;
+                usedSeg[static_cast<size_t>(seg)] = 1;
+                const int next = otherEnd(seg, cur);
+                if (next == start) {
+                    emitContour(chain, true);
+                    break;
+                }
+                chain.push_back(next);
+                cur = next;
+                int nextSeg = -1;
+                for (int candidate : incident[static_cast<size_t>(cur)]) {
+                    if (!usedSeg[static_cast<size_t>(candidate)]) {
+                        nextSeg = candidate;
+                        break;
+                    }
+                }
+                if (nextSeg < 0) {
+                    emitContour(chain, false);
+                    break;
+                }
+                seg = nextSeg;
+            }
+        }
+        if (contours.isEmpty())
+            continue;
+
+        QVariantMap objMap;
+        const char* shapeKey = "box";
+        if (g.shape == pwe::ObjectShape::Sphere)
+            shapeKey = "sphere";
+        else if (g.shape == pwe::ObjectShape::Tunnel)
+            shapeKey = "tunnel";
+        objMap.insert(QStringLiteral("shape"), QString::fromLatin1(shapeKey));
+        objMap.insert(QStringLiteral("title"), objectShapeTitle(g.shape));
+        objMap.insert(QStringLiteral("opaque"), g.opaque);
+        objMap.insert(QStringLiteral("contours"), contours);
+        result << objMap;
+    }
+    return result;
+}
+
+QJsonArray sliceObjectsToJson(const QVariantList& objects)
+{
+    QJsonArray out;
+    for (const QVariant& objVar : objects) {
+        const QVariantMap obj = objVar.toMap();
+        QJsonObject o;
+        o.insert(QStringLiteral("shape"), obj.value(QStringLiteral("shape")).toString());
+        o.insert(QStringLiteral("title"), obj.value(QStringLiteral("title")).toString());
+        o.insert(QStringLiteral("opaque"), obj.value(QStringLiteral("opaque")).toBool());
+        QJsonArray contours;
+        const QVariantList contourList = obj.value(QStringLiteral("contours")).toList();
+        for (const QVariant& cVar : contourList) {
+            const QVariantMap cm = cVar.toMap();
+            QJsonArray pts;
+            const QVariantList ptList = cm.value(QStringLiteral("points")).toList();
+            for (const QVariant& pVar : ptList) {
+                const QVariantList p = pVar.toList();
+                if (p.size() < 2)
+                    continue;
+                QJsonArray arr;
+                arr.append(p[0].toDouble());
+                arr.append(p[1].toDouble());
+                pts.append(arr);
+            }
+            QJsonObject c;
+            c.insert(QStringLiteral("closed"), !cm.contains(QStringLiteral("closed")) ||
+                                                   cm.value(QStringLiteral("closed")).toBool());
+            c.insert(QStringLiteral("points"), pts);
+            contours.append(c);
+        }
+        o.insert(QStringLiteral("contours"), contours);
+        out.append(o);
+    }
+    return out;
+}
+
+QVariantList sliceObjectsFromJson(const QJsonArray& array)
+{
+    QVariantList out;
+    for (const QJsonValue& objVal : array) {
+        if (!objVal.isObject())
+            continue;
+        const QJsonObject o = objVal.toObject();
+        QVariantList contours;
+        const QJsonArray contourArr = o.value(QStringLiteral("contours")).toArray();
+        for (const QJsonValue& cVal : contourArr) {
+            if (!cVal.isObject())
+                continue;
+            const QJsonObject c = cVal.toObject();
+            const QJsonArray ptsArr = c.value(QStringLiteral("points")).toArray();
+            QVariantList pts;
+            for (const QJsonValue& pVal : ptsArr) {
+                const QJsonArray p = pVal.toArray();
+                if (p.size() < 2)
+                    continue;
+                const double y = p.at(0).toDouble();
+                const double zp = p.at(1).toDouble();
+                if (!std::isfinite(y) || !std::isfinite(zp))
+                    continue;
+                QVariantList pair;
+                pair << y << zp;
+                pts.append(QVariant(pair));
+            }
+            if (pts.size() < 2)
+                continue;
+            QVariantMap cm;
+            cm.insert(QStringLiteral("closed"), c.value(QStringLiteral("closed")).toBool(true));
+            cm.insert(QStringLiteral("points"), pts);
+            contours << cm;
+        }
+        if (contours.isEmpty())
+            continue;
+        QVariantMap obj;
+        obj.insert(QStringLiteral("shape"), o.value(QStringLiteral("shape")).toString());
+        obj.insert(QStringLiteral("title"), o.value(QStringLiteral("title")).toString());
+        obj.insert(QStringLiteral("opaque"), o.value(QStringLiteral("opaque")).toBool(false));
+        obj.insert(QStringLiteral("contours"), contours);
+        out << obj;
+    }
+    return out;
+}
+
 struct MemoryInfo {
     double totalBytes = 0.0;
     double availBytes = 0.0;
@@ -859,6 +1258,7 @@ void FieldBackend::start(const QVariantMap& params)
     m_sliceData.clear();
     m_sliceExact.clear();
     m_sliceTerrain.clear();
+    m_sliceObjects.clear();
     ++m_sliceRevision;
     m_summary.clear();
     m_summaryDetail.clear();
@@ -1172,6 +1572,98 @@ QVariantMap FieldBackend::profile(const QString& orientation, double coordinate)
             out.value(QStringLiteral("title")).toString() + QStringLiteral(" · предварительный");
     out[QStringLiteral("axis")] = axis;
     out[QStringLiteral("values")] = values;
+
+    // Пересечения линии профиля с контурами объектов (в координатах оси
+    // профиля). ProfileItem рисует их полупрозрачными полосами, чтобы в 1D
+    // было видно, где кривая проходит через стенку тоннеля или другой объект.
+    {
+        QVariantList bands;
+        const QVariantList objects = m_sliceData.value(QStringLiteral("objects")).toList();
+        if (!objects.isEmpty()) {
+            auto terrainAtY = [&](double y) {
+                if (s.terrain.empty())
+                    return 0.0;
+                if (s.terrain.size() == 1 || !(s.dy > 0.0))
+                    return s.terrain.front();
+                double pos = (y - s.yMin) / s.dy;
+                pos = std::clamp(pos, 0.0, static_cast<double>(s.terrain.size() - 1));
+                const int lo = static_cast<int>(std::floor(pos));
+                const int hi = std::min(lo + 1, static_cast<int>(s.terrain.size()) - 1);
+                const double frac = pos - static_cast<double>(lo);
+                return s.terrain[static_cast<size_t>(lo)] +
+                       (s.terrain[static_cast<size_t>(hi)] - s.terrain[static_cast<size_t>(lo)]) *
+                           frac;
+            };
+            const double fixedCoord = out.value(QStringLiteral("fixed")).toDouble();
+            for (const QVariant& objVar : objects) {
+                const QVariantMap obj = objVar.toMap();
+                const QVariantList contourList = obj.value(QStringLiteral("contours")).toList();
+                std::vector<double> crossings;
+                for (const QVariant& cVar : contourList) {
+                    const QVariantMap cm = cVar.toMap();
+                    if (cm.contains(QStringLiteral("closed")) &&
+                        !cm.value(QStringLiteral("closed")).toBool())
+                        continue;
+                    const QVariantList ptList = cm.value(QStringLiteral("points")).toList();
+                    const int n = static_cast<int>(ptList.size());
+                    if (n < 3)
+                        continue;
+                    std::vector<std::pair<double, double>> pts;
+                    pts.reserve(static_cast<size_t>(n));
+                    for (const QVariant& pVar : ptList) {
+                        const QVariantList p = pVar.toList();
+                        if (p.size() < 2)
+                            continue;
+                        const double y = p[0].toDouble();
+                        const double zp = p[1].toDouble();
+                        double axisCoord = zp;
+                        if (m_zAbsolute)
+                            axisCoord += terrainAtY(y) - m_terrainGlobalMin;
+                        pts.emplace_back(y, axisCoord);
+                    }
+                    if (pts.size() < 3)
+                        continue;
+                    const size_t m = pts.size();
+                    for (size_t i = 0; i < m; ++i) {
+                        const auto& a = pts[i];
+                        const auto& b = pts[(i + 1) % m];
+                        if (vertical) {
+                            const double y1 = a.first;
+                            const double y2 = b.first;
+                            if ((y1 > fixedCoord) == (y2 > fixedCoord))
+                                continue;
+                            const double t = (fixedCoord - y1) / (y2 - y1);
+                            crossings.push_back(a.second + t * (b.second - a.second));
+                        } else {
+                            const double a1 = a.second;
+                            const double a2 = b.second;
+                            if ((a1 > fixedCoord) == (a2 > fixedCoord))
+                                continue;
+                            const double t = (fixedCoord - a1) / (a2 - a1);
+                            crossings.push_back(a.first + t * (b.first - a.first));
+                        }
+                    }
+                }
+                if (crossings.size() < 2)
+                    continue;
+                std::sort(crossings.begin(), crossings.end());
+                for (size_t k = 0; k + 1 < crossings.size(); k += 2) {
+                    if (crossings[k + 1] - crossings[k] <= 1.0e-9)
+                        continue;
+                    QVariantMap band;
+                    band.insert(QStringLiteral("from"), crossings[k]);
+                    band.insert(QStringLiteral("to"), crossings[k + 1]);
+                    band.insert(QStringLiteral("title"),
+                                obj.value(QStringLiteral("title")).toString());
+                    band.insert(QStringLiteral("opaque"),
+                                obj.value(QStringLiteral("opaque")).toBool());
+                    bands << band;
+                }
+            }
+        }
+        out[QStringLiteral("objectBands")] = bands;
+    }
+
     out[QStringLiteral("attenuation")] = (m_config.mode == pwe::DisplayMode::AttenuationDb);
     out[QStringLiteral("loss")] = (m_config.mode == pwe::DisplayMode::LossDb);
     out[QStringLiteral("unit")] = QStringLiteral("дБ");
@@ -1314,6 +1806,33 @@ QVariantMap FieldBackend::suggestGrid(const QVariantMap& params) const
         dyTarget = std::min(dyTarget, lambda / 5.0);
         dzTarget = std::min(dzTarget, lambda / 5.0);
     }
+
+    // Разрешение самого объекта: тонкая стенка тоннеля и длина волны λ/n
+    // внутри диэлектрика должны попадать на сетку. Иначе вся нагрузка
+    // ложится на внутреннее автоуточнение решателя (ограниченное ×4), и при
+    // слишком грубом базовом шаге точность падает. Ограничиваем целевые шаги
+    // той же величиной, что использует planSingleObjectRefinement.
+    double objectStepLimit = std::numeric_limits<double>::infinity();
+    const double freqHz = frequencyMHz * 1.0e6;
+    for (const pwe::ObjectConfig& oc : sgObjects) {
+        if (!oc.enabled)
+            continue;
+        const pwe::ObjectGeometry gobj = pwe::prepareObject(oc, terrainCfg, freqHz);
+        if (!gobj.enabled || !(gobj.maxX > 0.0 && gobj.minX < xMax))
+            continue;
+        const double limit = pwe::objectResolvingStepLimit(gobj, lambda);
+        if (std::isfinite(limit) && limit > 0.0)
+            objectStepLimit = std::min(objectStepLimit, limit);
+    }
+    const double objectDyBefore = dyTarget;
+    const double objectDzBefore = dzTarget;
+    if (std::isfinite(objectStepLimit)) {
+        dyTarget = std::min(dyTarget, objectStepLimit);
+        dzTarget = std::min(dzTarget, objectStepLimit);
+    }
+    const bool objectRefined =
+        std::isfinite(objectStepLimit) &&
+        (dyTarget < objectDyBefore - 1.0e-12 || dzTarget < objectDzBefore - 1.0e-12);
 
     constexpr double kPi = 3.14159265358979323846;
     constexpr double kDeg = kPi / 180.0;
@@ -1609,6 +2128,9 @@ QVariantMap FieldBackend::suggestGrid(const QVariantMap& params) const
     if (slopeRefined)
         note += QStringLiteral(" · шаг уплотнён под наклон рельефа (|h_x| ≤ %1, |h_y| ≤ %2)")
                     .arg(numfmt::number(slopes.maxSlopeX, 2), numfmt::number(slopes.maxSlopeY, 2));
+    if (objectRefined)
+        note += QStringLiteral(" · шаг ограничен разрешением объекта (≤ %1 м: толщина стен / λ/n)")
+                    .arg(numfmt::number(objectStepLimit, 3));
     if (reflectionFactor > 1.0) {
         note += QStringLiteral(" · отражения от объекта: %1 проход(а/ов), время ×%2")
                     .arg(reflectionPasses)
@@ -1652,6 +2174,8 @@ QVariantMap FieldBackend::suggestGrid(const QVariantMap& params) const
     out[QStringLiteral("steps")] = steps;
     out[QStringLiteral("estSec")] = estSec;
     out[QStringLiteral("reflectionTimeMultiplier")] = reflectionFactor;
+    out[QStringLiteral("objectStepLimit")] = std::isfinite(objectStepLimit) ? objectStepLimit : 0.0;
+    out[QStringLiteral("objectRefined")] = objectRefined;
     out[QStringLiteral("maxNy")] = m_maxNy;
     out[QStringLiteral("maxNz")] = m_maxNz;
     out[QStringLiteral("memoryNote")] = m_memoryNote;
@@ -1814,6 +2338,40 @@ QVariantMap FieldBackend::advise(const QVariantMap& params) const
                                        .arg(a.objectAutoRefineRequired)
                                        .arg(a.objectAutoRefineFactor);
             }
+        }
+        // Достаточно ли базовой сетки для геометрии объекта и λ/n внутри
+        // диэлектрика. Тот же предел использует внутреннее автоуточнение и
+        // авто-сетка; здесь он нужен, чтобы предупредить пользователя, даже
+        // если раздел «Объекты» свёрнут.
+        double objectStepLimit = std::numeric_limits<double>::infinity();
+        const double lambda = pwe::kSpeedOfLight / std::max(cfg.frequencyHz, 1.0e-9);
+        for (const pwe::ObjectConfig& oc : advObjects) {
+            const pwe::ObjectGeometry gobj = pwe::prepareObject(oc, cfg.terrain, cfg.frequencyHz);
+            if (!gobj.enabled)
+                continue;
+            const double limit = pwe::objectResolvingStepLimit(gobj, lambda);
+            if (std::isfinite(limit) && limit > 0.0)
+                objectStepLimit = std::min(objectStepLimit, limit);
+        }
+        if (std::isfinite(objectStepLimit) &&
+            std::max(cfg.grid.dy, cfg.grid.dz) > objectStepLimit * (1.0 + 1.0e-9)) {
+            QString text =
+                QStringLiteral("Сетка не разрешает объект: dy = %1 м, dz = %2 м крупнее "
+                               "допустимого %3 м (толщина стен тоннеля / длина волны λ/n "
+                               "внутри диэлектрика).")
+                    .arg(numfmt::number(cfg.grid.dy, 3), numfmt::number(cfg.grid.dz, 3),
+                         numfmt::number(objectStepLimit, 3));
+            if (a.objectAutoRefineLimited) {
+                text += QStringLiteral(" Автоуточнение ограничено пределом памяти — включите "
+                                       "авто-сетку или уменьшите шаги dy и dz.");
+            } else if (a.objectAutoRefineFactor > 1) {
+                text += QStringLiteral(" Внутри объекта сетка уточняется автоматически ×%1, но "
+                                       "авто-сетка или меньшие шаги точнее.")
+                            .arg(a.objectAutoRefineFactor);
+            } else {
+                text += QStringLiteral(" Включите авто-сетку или уменьшите шаги dy и dz.");
+            }
+            objectLines << text;
         }
         if (a.objectOutsidePhysical) {
             objectLines << QStringLiteral("Объект не попадает в видимую область расчёта: "
@@ -2291,6 +2849,7 @@ void FieldBackend::onFinished(pwe::SolverResult&& result)
             m_sliceData.clear();
             m_sliceExact.clear();
             m_sliceTerrain.clear();
+            m_sliceObjects.clear();
             ++m_sliceRevision;
             m_summary.clear();
             m_summaryDetail.clear();
@@ -2326,6 +2885,10 @@ void FieldBackend::onFinished(pwe::SolverResult&& result)
     }
 
     m_slices = std::move(result.slices);
+    m_sliceObjects.clear();
+    m_sliceObjects.reserve(m_slices.size());
+    for (const pwe::FieldSlice& slice : m_slices)
+        m_sliceObjects.push_back(buildSliceObjectContours(slice, m_config));
     m_sliceIndex = 0;
     // Готовые срезы заменили живой кадр: профили должны строиться по ним, а
     // не по последнему предварительному кадру (он остаётся только при
@@ -2505,6 +3068,7 @@ void FieldBackend::rebuildSlice()
         m_sliceData.clear();
         m_sliceExact.clear();
         m_sliceTerrain.clear();
+        m_sliceObjects.clear();
         ++m_sliceRevision;
         m_summary.clear();
         m_summaryDetail.clear();
@@ -2746,6 +3310,16 @@ void FieldBackend::rebuildSliceData(const pwe::FieldSlice& slice, bool preview)
     // Шкала полосы рельефа — по всей 2D-поверхности, а не по срезу.
     map.insert(QStringLiteral("terrainGlobalMin"), m_terrainGlobalMin);
     map.insert(QStringLiteral("terrainGlobalMax"), m_terrainGlobalMax);
+    // Контуры объектов в плоскости этого среза (Y, Z′). Для живого кадра
+    // считаем на месте; для готового среза берём заранее посчитанный список,
+    // чтобы переключение срезов и оси Z не обходило геометрию заново.
+    QVariantList sliceObjects;
+    if (!preview && m_sliceObjects.size() == m_slices.size())
+        sliceObjects = m_sliceObjects[static_cast<size_t>(
+            std::clamp(m_sliceIndex, 0, static_cast<int>(m_sliceObjects.size()) - 1))];
+    else
+        sliceObjects = buildSliceObjectContours(slice, m_config);
+    map.insert(QStringLiteral("objects"), sliceObjects);
     map.insert(QStringLiteral("antennaHeight"), m_config.antenna.height);
     // Физическая высота источника (h под антенной + h_a). Карта переводит
     // её в Z′ текущего среза: z′ = sourceZ − h(x, 0). Без этого линия
@@ -3199,9 +3773,16 @@ QVariantMap FieldBackend::saveFieldImpl(const QString& path, bool compressed)
         return out;
     }
 
+    if (m_sliceObjects.size() != m_slices.size()) {
+        m_sliceObjects.clear();
+        m_sliceObjects.reserve(m_slices.size());
+        for (const pwe::FieldSlice& slice : m_slices)
+            m_sliceObjects.push_back(buildSliceObjectContours(slice, m_config));
+    }
     const int version = compressed ? kFieldVersionCompressed : kFieldVersionRaw;
     QJsonArray sliceArray;
-    for (const pwe::FieldSlice& slice : m_slices) {
+    for (size_t sliceIdx = 0; sliceIdx < m_slices.size(); ++sliceIdx) {
+        const pwe::FieldSlice& slice = m_slices[sliceIdx];
         const qint64 cells = static_cast<qint64>(slice.ny) * static_cast<qint64>(slice.nz);
         if (slice.ny <= 0 || slice.nz <= 0 || !(slice.dy > 0.0) || !(slice.dz > 0.0) ||
             static_cast<qint64>(slice.values.size()) != cells ||
@@ -3232,6 +3813,9 @@ QVariantMap FieldBackend::saveFieldImpl(const QString& path, bool compressed)
         s.insert(QStringLiteral("values"), static_cast<int>(slice.values.size()));
         s.insert(QStringLiteral("refDb"), static_cast<int>(slice.refDb.size()));
         s.insert(QStringLiteral("terrain"), static_cast<int>(slice.terrain.size()));
+        const QJsonArray objectsJson = sliceObjectsToJson(m_sliceObjects[sliceIdx]);
+        if (!objectsJson.isEmpty())
+            s.insert(QStringLiteral("objects"), objectsJson);
         sliceArray.append(s);
     }
 
@@ -3422,6 +4006,8 @@ QVariantMap FieldBackend::loadField(const QString& path)
 
     std::vector<pwe::FieldSlice> slices;
     slices.reserve(static_cast<size_t>(sliceArray.size()));
+    std::vector<QVariantList> sliceObjects;
+    sliceObjects.reserve(static_cast<size_t>(sliceArray.size()));
 
     // Суммарный объём массивов всех срезов. Считается до выделения памяти:
     // бюджет тот же, что у расчёта (см. FieldBackend::start), иначе файл
@@ -3434,6 +4020,13 @@ QVariantMap FieldBackend::loadField(const QString& path)
         const QJsonObject s = value.toObject();
 
         pwe::FieldSlice slice;
+        QVariantList loadedObjects;
+        if (s.contains(QStringLiteral("objects"))) {
+            const QJsonValue objectsVal = s.value(QStringLiteral("objects"));
+            if (!objectsVal.isArray())
+                return fail(QStringLiteral("описание объектов среза повреждено"));
+            loadedObjects = sliceObjectsFromJson(objectsVal.toArray());
+        }
         slice.x = s.value(QStringLiteral("x")).toDouble(0.0);
         slice.ny = s.value(QStringLiteral("ny")).toInt(0);
         slice.nz = s.value(QStringLiteral("nz")).toInt(0);
@@ -3605,6 +4198,7 @@ QVariantMap FieldBackend::loadField(const QString& path)
 
         slice.hasReference = slice.hasReference && !slice.refDb.empty();
         slices.push_back(std::move(slice));
+        sliceObjects.push_back(std::move(loadedObjects));
     }
 
     // Шкала рельефа по всей поверхности: если её нет в заголовке (файл от
@@ -3651,6 +4245,7 @@ QVariantMap FieldBackend::loadField(const QString& path)
 
     m_previewSlice.reset();
     m_slices = std::move(slices);
+    m_sliceObjects = std::move(sliceObjects);
     m_sliceIndex = std::clamp(root.value(QStringLiteral("sliceIndex")).toInt(0), 0,
                               static_cast<int>(m_slices.size()) - 1);
     m_sliceLabels.clear();

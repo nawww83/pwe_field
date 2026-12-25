@@ -292,7 +292,16 @@ ApplicationWindow {
         p.objectArchHeight, p.objectWallThickness, p.objectEpsR, p.objectSigma, p.objectOpaque,
         p.objectReflectionPasses
     ].join("|")
-    onObjectFieldsKeyChanged: if (!window.loadingObject) window.storeActiveObject()
+    onObjectFieldsKeyChanged: {
+        if (window.loadingObject)
+            return
+        window.storeActiveObject()
+        // Любое поле активного объекта (включая толщину стен и εr) меняет
+        // ограничение шагов dy/dz в suggestGrid — при включённой авто-сетке
+        // пересчитываем её сразу, не дожидаясь смены других параметров.
+        if (autoGrid.checked)
+            window.applyAutoGrid()
+    }
     // Всё, от чего зависит подсказка. Изменение строки перезапускает
     // отложенный пересчёт: при вводе чисел не нужно читать файл высот на
     // каждое нажатие.
@@ -1924,6 +1933,10 @@ ApplicationWindow {
         function onPmlTargetDbChanged() { window.applyAutoGrid() }
         function onAntennaPatternChanged() { window.applyAutoGrid() }
         function onCosinePowerChanged() { window.applyAutoGrid() }
+        // Поля активного объекта пересчитывают авто-сетку через
+        // onObjectFieldsKeyChanged (см. корень окна), а смена/добавление
+        // объекта в списке меняет objectsRevision.
+        function onObjectsRevisionChanged() { window.applyAutoGrid() }
         // Во время расчёта число потоков меняется на ходу; пересчитывать
         // сетку и оценку времени под уже идущий прогон нельзя.
         function onThreadsChanged() { if (!backend.running) window.applyAutoGrid() }
@@ -2470,7 +2483,7 @@ ApplicationWindow {
 
                                 ToolTip.visible: autoGridHover.hovered
                                 ToolTip.delay: 400
-                                ToolTip.text: "Шаги dy, dz, dx подбираются по длине волны, геометрии луча, высоте антенны и рельефу. Если целевая ширина или высота меньше нужной лучу, область увеличивается — об этом сообщает пояснение под разделом."
+                                ToolTip.text: "Шаги dy, dz, dx подбираются по длине волны, геометрии луча, высоте антенны, рельефу и разрешению крупных объектов (толщина стен тоннеля, длина волны λ/n внутри диэлектрика). Если целевая ширина или высота меньше нужной лучу, область увеличивается — об этом сообщает пояснение под разделом."
 
                                 CheckBox {
                                     id: autoGrid
@@ -3444,6 +3457,19 @@ ApplicationWindow {
                     Layout.preferredWidth: 0
                     visible: backend.warningText.length > 0
                     text: backend.warningText
+                    color: "#ffb74d"
+                    font.pixelSize: 11
+                    wrapMode: Text.WordWrap
+                }
+
+                // Предупреждение по объекту видно и при свёрнутом разделе
+                // «Объекты»: иначе о неразрешённой стенке тоннеля или λ/n
+                // можно узнать только раскрыв раздел.
+                Label {
+                    Layout.fillWidth: true
+                    Layout.preferredWidth: 0
+                    visible: window.objectAdviceNote.length > 0
+                    text: window.objectAdviceNote
                     color: "#ffb74d"
                     font.pixelSize: 11
                     wrapMode: Text.WordWrap

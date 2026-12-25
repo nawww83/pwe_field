@@ -10,6 +10,7 @@
 #include <QHoverEvent>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QPainterPath>
 #include <QPolygonF>
 #include <QStringList>
 
@@ -128,6 +129,35 @@ void FieldMapItem::setSlice(const QVariantMap& slice)
     m_terrain.reserve(terrain.size());
     for (const QVariant& v : terrain)
         m_terrain.append(v.toDouble());
+
+    m_objects.clear();
+    const QVariantList objectList = slice.value(QStringLiteral("objects")).toList();
+    for (const QVariant& objVar : objectList) {
+        const QVariantMap obj = objVar.toMap();
+        SliceObject so;
+        so.shape = obj.value(QStringLiteral("shape")).toString();
+        so.title = obj.value(QStringLiteral("title")).toString();
+        so.opaque = obj.value(QStringLiteral("opaque")).toBool();
+        const QVariantList contourList = obj.value(QStringLiteral("contours")).toList();
+        for (const QVariant& cVar : contourList) {
+            const QVariantMap cm = cVar.toMap();
+            ObjectContour oc;
+            oc.closed = !cm.contains(QStringLiteral("closed")) ||
+                        cm.value(QStringLiteral("closed")).toBool();
+            const QVariantList ptList = cm.value(QStringLiteral("points")).toList();
+            oc.points.reserve(ptList.size());
+            for (const QVariant& pVar : ptList) {
+                const QVariantList p = pVar.toList();
+                if (p.size() < 2)
+                    continue;
+                oc.points.append(QPointF(p[0].toDouble(), p[1].toDouble()));
+            }
+            if (oc.points.size() >= 2)
+                so.contours.append(oc);
+        }
+        if (!so.contours.isEmpty())
+            m_objects.append(so);
+    }
 
     // Растр в абсолютных высотах зависит от нового рельефа и осей среза.
     if (m_zAbsolute)
@@ -494,6 +524,7 @@ void FieldMapItem::paint(QPainter* painter)
         painter->restore();
     }
     drawTerrain(painter, plot);
+    drawObjects(painter, plot);
     // Курсор над картой — показываем только «живое» перекрестие. Маркер
     // профиля (белый штрих) в этот момент оставался бы на старом месте и
     // читался как второе, застывшее перекрестие.
@@ -703,6 +734,54 @@ void FieldMapItem::drawTerrain(QPainter* painter, const QRectF& plot) const
         Qt::AlignRight | Qt::AlignTop,
         QStringLiteral("%1 … %2 м").arg(numfmt::number(tMin, 1)).arg(numfmt::number(tMax, 1)));
 
+    painter->restore();
+}
+
+void FieldMapItem::drawObjects(QPainter* painter, const QRectF& plot) const
+{
+    if (m_objects.isEmpty() || !(m_yMax > m_yMin) || !(m_zMax > m_zMin))
+        return;
+    if (plot.width() < 2.0 || plot.height() < 2.0)
+        return;
+
+    auto mapPoint = [&](const QPointF& p) {
+        const double y = p.x();
+        const double zp = p.y();
+        const double z = m_zAbsolute ? axisZFor(y, zp) : zp;
+        const double px = plot.left() + (y - m_yMin) / (m_yMax - m_yMin) * plot.width();
+        const double py = plot.bottom() - (z - m_zMin) / (m_zMax - m_zMin) * plot.height();
+        return QPointF(px, py);
+    };
+
+    painter->save();
+    painter->setClipRect(plot.adjusted(0.0, 0.0, 1.0, 1.0));
+    for (const SliceObject& obj : m_objects) {
+        QPainterPath path;
+        bool allClosed = true;
+        for (const ObjectContour& c : obj.contours) {
+            if (c.points.size() < 2)
+                continue;
+            allClosed = allClosed && c.closed;
+            path.moveTo(mapPoint(c.points.first()));
+            for (int i = 1; i < c.points.size(); ++i)
+                path.lineTo(mapPoint(c.points[i]));
+            if (c.closed)
+                path.closeSubpath();
+        }
+        if (path.isEmpty())
+            continue;
+        const QColor fill = obj.opaque ? QColor(255, 176, 96, 38) : QColor(120, 214, 255, 30);
+        const QColor stroke = obj.opaque ? QColor(255, 196, 124, 220) : QColor(156, 228, 255, 225);
+        if (allClosed) {
+            path.setFillRule(Qt::OddEvenFill);
+            painter->setPen(Qt::NoPen);
+            painter->setBrush(fill);
+            painter->drawPath(path);
+        }
+        painter->setBrush(Qt::NoBrush);
+        painter->setPen(QPen(stroke, 1.25));
+        painter->drawPath(path);
+    }
     painter->restore();
 }
 
