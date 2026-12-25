@@ -75,7 +75,7 @@ Headless smoke-тест QML (`pwe_qml`) запускается через CTest 
     *   **Диэлектрические объекты (`!opaque`):** не возвращать шаг с положительным Re(n² − 1) в чистый стационарный `Line-SOR` — использовать `MgWorkspace::solveDielectricStep` (`BiCGSTAB + V-цикл Multigrid`).
     *   **Ограничение шага по X в диэлектрике:** шаг марша внутри диэлектрика ограничен `objectAxialStepLimit(g, lambda, qualityDiv)` по набегу фазы (`1.0 / 0.75 / 0.5 рад` для `draft / normal / fine`).
     *   **Согласованность `qualityDiv`:** `suggestGrid`, `configFromParams`, `adviseSolver` и `planObjectRefinement` должны использовать один и тот же `qualityDiv` (при отсутствии ключа `"quality"` в `params` он восстанавливается из λ / max(dy, dz)).
-    *   **Фундамент по рельефу (`terrainFoundation = true`):** геометрия сечения (в `object.cpp` и `terrainviewitem.cpp`) и нормали (`objectNormal` с градиентами hx, hy) должны оставаться согласованными.
+    *   **Фундамент по рельефу (`terrainFoundation = true`):** геометрия сечения (в `object.cpp` и `terrainviewitem.cpp`) и нормали (`objectNormal` с градиентами hx, hy) должны оставаться согласованными. У тоннеля до рельефа наращиваются или укорачиваются только вертикальные стены, а форма и толщина арочного свода сохраняются; нормаль свода от склона не зависит, нормаль нижней кромки стены повторяет `(hx, hy, −1)`.
 
 2.  **Многопоточность, прогресс и отзывчивость UI:**
     *   Все тяжёлые циклы по сетке в `solver_step.cpp` и `solver_mg.cpp` (включая скалярные произведения и нормы в `BiCGSTAB`) должны распараллеливаться через OpenMP с учётом `liveWorkerCount`.

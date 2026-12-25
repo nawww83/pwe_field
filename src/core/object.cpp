@@ -43,57 +43,12 @@ void tunnelLocal(const ObjectGeometry& g, double x, double y, double& u, double&
     v = -g.sinYaw * du + g.cosYaw * dv;
 }
 
-// Контуры поперечного сечения тоннеля в собственных координатах (v, w),
-// где w = z − zBase. Внутренний просвет и наружный контур — прямые стенки
-// до пят арки и полуэллипс выше. Возвращает полуширину контура на высоте w
-// или отрицательное число, если высота вне контура.
-double tunnelHalfWidthAt(const ObjectGeometry& g, double w, bool outer)
+// Абсолютная отметка пяты арки: она фиксирована относительно центра
+// тоннеля и не зависит от местного рельефа. Ниже пяты идут вертикальные
+// стены, выше — арочный свод с полуосями (aI, hA) и (aO, hO).
+double tunnelSpringZ(const ObjectGeometry& g)
 {
-    const double t = g.wallThickness;
-    const double a = 0.5 * g.archWidth + (outer ? t : 0.0);
-    const double hA = std::max(g.archHeight + (outer ? t : 0.0), 1.0e-9);
-    const double total = g.tunnelHeight - g.archHeight + hA;
-    if (w < -1.0e-12 || w > total + 1.0e-12)
-        return -1.0;
-    const double spring = g.tunnelHeight - g.archHeight;
-    if (w <= spring + 1.0e-12)
-        return a;
-    const double q = (w - spring) / hA;
-    if (q >= 1.0)
-        return q <= 1.0 + 1.0e-12 ? 0.0 : -1.0;
-    return a * std::sqrt(std::max(0.0, 1.0 - q * q));
-}
-
-bool tunnelInsideOutline(const ObjectGeometry& g, double v, double w, bool outer)
-{
-    const double half = tunnelHalfWidthAt(g, w, outer);
-    return half >= 0.0 && std::abs(v) <= half + 1.0e-12;
-}
-
-double tunnelOuterHeight(const ObjectGeometry& g)
-{
-    return g.tunnelHeight + g.wallThickness;
-}
-
-// Высота w в системе координат сечения тоннеля. Без фундамента сечение
-// жёсткое (w = z − zBase). С фундаментом низ в точке (x,y) равен
-// terrainH + terrainGapM, а наружный свод остаётся на горизонтальной
-// отметке zTop, поэтому по высоте сечение линейно сжимается/растягивается.
-bool tunnelLocalW(const ObjectGeometry& g, double z, double terrainH, double& w, double& zScale)
-{
-    if (g.terrainFoundation) {
-        const double outerHeight = tunnelOuterHeight(g);
-        const double bottom = terrainH + g.terrainGapM;
-        const double span = g.zTop - bottom;
-        if (!(outerHeight > 1.0e-12) || !(span > 1.0e-12))
-            return false;
-        zScale = span / outerHeight;
-        w = (z - bottom) / zScale;
-    } else {
-        zScale = 1.0;
-        w = z - g.zBase;
-    }
-    return true;
+    return g.zBase + (g.tunnelHeight - g.archHeight);
 }
 
 bool pointInsideTunnel(const ObjectGeometry& g, double x, double y, double z, double terrainH)
@@ -103,13 +58,40 @@ bool pointInsideTunnel(const ObjectGeometry& g, double x, double y, double z, do
     tunnelLocal(g, x, y, u, v);
     if (std::abs(u) > g.halfX + 1.0e-12)
         return false;
-    double w = 0.0;
-    double zScale = 1.0;
-    if (!tunnelLocalW(g, z, terrainH, w, zScale))
+
+    const double t = g.wallThickness;
+    const double aI = 0.5 * g.archWidth;
+    const double aO = aI + t;
+    if (std::abs(v) > aO + 1.0e-12)
         return false;
-    if (w < -1.0e-12)
+
+    const double zAbs = z;
+    const double zSpring = tunnelSpringZ(g);
+    const double bottom = g.terrainFoundation ? (terrainH + g.terrainGapM) : g.zBase;
+    if (zAbs < bottom - 1.0e-12 || zAbs > g.zTop + 1.0e-12)
         return false;
-    return tunnelInsideOutline(g, v, w, true) && !tunnelInsideOutline(g, v, w, false);
+
+    const double w = zAbs - zSpring;
+    const double bI = g.archHeight;
+    const double bO = bI + t;
+
+    // Стены существуют между местной землёй и пятой арки; просвет внутри
+    // них открыт. С фундаментом низ стен следует рельефу, а их верхняя
+    // граница (пята) остаётся на месте.
+    if (w <= 0.0)
+        return std::abs(v) >= aI;
+
+    if (!(aO > 0.0) || !(bO > 0.0))
+        return false;
+    const double qO = (v / aO) * (v / aO) + (w / bO) * (w / bO);
+    if (qO > 1.0)
+        return false;
+    if (bI > 0.0 && aI > 0.0) {
+        const double qI = (v / aI) * (v / aI) + (w / bI) * (w / bI);
+        if (qI < 1.0)
+            return false;
+    }
+    return true;
 }
 
 Vec3 tunnelNormal(const ObjectGeometry& g, double x, double y, double z, double terrainH,
@@ -118,16 +100,21 @@ Vec3 tunnelNormal(const ObjectGeometry& g, double x, double y, double z, double 
     double u = 0.0;
     double v = 0.0;
     tunnelLocal(g, x, y, u, v);
-    double w = 0.0;
-    double zScale = 1.0;
-    if (!tunnelLocalW(g, z, terrainH, w, zScale))
-        return Vec3{0.0, 0.0, 1.0};
+
     const double t = g.wallThickness;
     const double aI = 0.5 * g.archWidth;
     const double aO = aI + t;
-    const double hA = std::max(g.archHeight, 1.0e-9);
-    const double hO = hA + t;
-    const double spring = g.tunnelHeight - g.archHeight;
+    const double bI = g.archHeight;
+    const double bO = bI + t;
+
+    const double zSpring = tunnelSpringZ(g);
+    const double zTop = zSpring + bO;
+    const double bottom = g.terrainFoundation ? (terrainH + g.terrainGapM) : g.zBase;
+    if (bottom >= zTop - 1.0e-6)
+        return Vec3{0.0, 0.0, 1.0};
+
+    const double w = z - zSpring;
+    const double wBottom = bottom - zSpring;
 
     // Точка на торце (в пределах машинной погрешности) всегда получает
     // осевую нормаль: у угла торца и стенки расстояние до обеих граней
@@ -144,44 +131,42 @@ Vec3 tunnelNormal(const ObjectGeometry& g, double x, double y, double z, double 
     double nu = 0.0;
     double nv = 0.0;
     double nw = 1.0;
-    auto consider = [&](double dist, double cu, double cv, double cw) {
+    bool bottomHit = false;
+    auto consider = [&](double dist, double cu, double cv, double cw, bool isBottom = false) {
         if (dist < best) {
             best = dist;
             nu = cu;
             nv = cv;
             nw = cw;
+            bottomHit = isBottom;
         }
     };
 
     // Торцы тоннеля.
     if (g.halfX > 0.0 && std::abs(u) <= g.halfX + endTol)
         consider(std::max(0.0, g.halfX - std::abs(u)), u >= 0.0 ? 1.0 : -1.0, 0.0, 0.0);
-    // Нижняя грань стен (пол у тоннеля открыт).
-    if (w >= 0.0)
-        consider(w, 0.0, 0.0, -1.0);
 
-    // Вертикальные стенки существуют до пяты арки. Точка внутри материала
-    // может лежать между внутренней и наружной стенкой (aI <= |v| <= aO),
-    // поэтому расстояние до обеих плоскостей берётся по модулю.
-    const double signV = v >= 0.0 ? 1.0 : -1.0;
-    if (w <= spring + 1.0e-12) {
+    if (w <= 0.0) {
+        // Вертикальные стенки между местным низом и пятой арки. Точка
+        // внутри материала может лежать между aI и aO, поэтому расстояние
+        // до обеих плоскостей берётся по модулю. Нижняя кромка стены при
+        // фундаменте следует грунту и получает его нормаль.
+        const double signV = v >= 0.0 ? 1.0 : -1.0;
         consider(std::abs(aO - std::abs(v)), 0.0, signV, 0.0);
         consider(std::abs(std::abs(v) - aI), 0.0, -signV, 0.0);
-    }
-
-    // Арочный свод: наружный и внутренний эллипсы с полуосями (aO, hO) и
-    // (aI, hA). Для точек ниже пяты свод не рассматриваем: там контур
-    // вертикальной стенки уже задан выше, а совпадающее продолжение эллипса
-    // давало бы ту же плоскость с машинной погрешностью и могло перебить
-    // нормаль стенки. Нормаль наружного свода — +grad q (наружу от оси),
-    // внутреннего — −grad q (из материала в просвет).
-    if (w > spring + 1.0e-12) {
-        const double dzArch = w - spring;
+        consider(std::abs(w - wBottom), 0.0, 0.0, -1.0, true);
+    } else {
+        // Арочный свод: наружный и внутренний эллипсы с полуосями (aO, bO)
+        // и (aI, bI). Форма свода фиксирована и от рельефа не зависит.
+        // Нормаль наружного свода — +grad q (наружу от оси), внутреннего —
+        // −grad q (из материала в просвет).
         auto considerArch = [&](double A, double B, bool outer) {
-            const double q = std::sqrt((v / A) * (v / A) + (dzArch / B) * (dzArch / B));
+            if (!(A > 1.0e-12) || !(B > 1.0e-12))
+                return;
+            const double q = std::sqrt((v / A) * (v / A) + (w / B) * (w / B));
             const double denom = std::max(q, 1.0e-12);
             double gv = (v / (A * A)) / denom;
-            double gw = (dzArch / (B * B)) / denom;
+            double gw = (w / (B * B)) / denom;
             const double gn = std::sqrt(gv * gv + gw * gw);
             if (!(gn > 1.0e-15))
                 return;
@@ -191,39 +176,26 @@ Vec3 tunnelNormal(const ObjectGeometry& g, double x, double y, double z, double 
             const double sign = outer ? 1.0 : -1.0;
             consider(dist, 0.0, sign * gv, sign * gw);
         };
-        considerArch(aO, hO, true);
-        considerArch(aI, hA, false);
+        considerArch(aO, bO, true);
+        if (aI > 0.0 && bI > 0.0)
+            considerArch(aI, bI, false);
+        // Если рельеф поднялся выше пяты арки (wBottom > 0), снизу свод
+        // обрезается грунтом; эта кромка тоже получает нормаль склона.
+        if (wBottom > 0.0)
+            consider(std::abs(w - wBottom), 0.0, 0.0, -1.0, true);
     }
 
-    // При фундаменте сечение растянуто/сжато по вертикали между местным
-    // низом bottom = h(x,y) + gap и горизонтальным верхом zTop:
-    //   w = (z − bottom)·H_out / (zTop − bottom),
-    // поэтому физический градиент w имеет не только z-компоненту 1/zScale,
-    // но и горизонтальные компоненты из-за наклона рельефа:
-    //   ∂w/∂x = −(1 − w/H_out)/zScale · h_x,
-    //   ∂w/∂y = −(1 − w/H_out)/zScale · h_y.
-    // Без них на склоне нормаль свода и нижней кромки смотрела бы не по
-    // нормали к деформированной поверхности.
-    if (g.terrainFoundation && zScale > 1.0e-12) {
-        const double outerHeight = tunnelOuterHeight(g);
-        if (outerHeight > 1.0e-12) {
-            const double factor = -(1.0 - w / outerHeight) / zScale;
-            const double hu = g.cosYaw * terrainHx + g.sinYaw * terrainHy;
-            const double hv = -g.sinYaw * terrainHx + g.cosYaw * terrainHy;
-            nu += nw * factor * hu;
-            nv += nw * factor * hv;
-            nw /= zScale;
-        }
-    }
-    const double nlen = std::sqrt(nu * nu + nv * nv + nw * nw);
-    if (nlen > 1.0e-15) {
-        nu /= nlen;
-        nv /= nlen;
-        nw /= nlen;
+    if (bottomHit && g.terrainFoundation) {
+        const double inv = 1.0 / std::sqrt(terrainHx * terrainHx + terrainHy * terrainHy + 1.0);
+        return Vec3{terrainHx * inv, terrainHy * inv, -inv};
     }
 
-    // Неиспользованные локальные компоненты (1, 0) и (0, 1) — оси u и v.
-    return Vec3{g.cosYaw * nu - g.sinYaw * nv, g.sinYaw * nu + g.cosYaw * nv, nw};
+    const double nx = g.cosYaw * nu - g.sinYaw * nv;
+    const double ny = g.sinYaw * nu + g.cosYaw * nv;
+    const double nlen = std::sqrt(nx * nx + ny * ny + nw * nw);
+    if (!(nlen > 1.0e-15))
+        return Vec3{0.0, 0.0, 1.0};
+    return Vec3{nx / nlen, ny / nlen, nw / nlen};
 }
 } // namespace
 
@@ -556,27 +528,50 @@ std::vector<ObjectXInterval> objectXIntervals(const ObjectGeometry& g, double y,
     }
 
     if (g.shape == ObjectShape::Tunnel) {
-        double w = 0.0;
-        double zScale = 1.0;
-        if (!tunnelLocalW(g, z, terrainH, w, zScale) || w < -eps)
+        const double zSpring = tunnelSpringZ(g);
+        const double bottom = g.terrainFoundation ? (terrainH + g.terrainGapM) : g.zBase;
+        if (z < bottom - eps || z > g.zTop + eps)
             return out;
-        const double aO = tunnelHalfWidthAt(g, w, true);
-        if (aO < -eps)
-            return out;
-        const double outer = std::max(0.0, aO);
-        const double aI = tunnelHalfWidthAt(g, w, false);
 
-        // Сечение оболочки при фиксированном w: либо всё наружное сечение
-        // (выше внутреннего свода), либо две боковые стенки без просвета.
-        std::vector<std::pair<double, double>> vSpans;
-        if (aI <= eps) {
-            vSpans.push_back({-outer, outer});
+        const double w = z - zSpring;
+        const double t = g.wallThickness;
+        const double aI = 0.5 * g.archWidth;
+        const double aO = aI + t;
+        const double bI = g.archHeight;
+        const double bO = bI + t;
+
+        // Сечение оболочки при фиксированной высоте w относительно пяты:
+        // ниже пяты — две боковые стенки, выше — наружный эллипс без
+        // внутреннего просвета. С фундаментом нижняя граница стен задаётся
+        // не центром, а местным рельефом (проверка z >= bottom выше).
+        double vMin = 0.0;
+        double vMax = 0.0;
+        if (w <= 0.0) {
+            vMin = aI;
+            vMax = aO;
         } else {
-            const double inner = std::min(aI, outer);
-            if (outer > inner + eps) {
-                vSpans.push_back({-outer, -inner});
-                vSpans.push_back({inner, outer});
+            if (!(aO > 0.0) || !(bO > 0.0))
+                return out;
+            const double tO = 1.0 - (w / bO) * (w / bO);
+            if (tO < -eps)
+                return out;
+            vMax = aO * std::sqrt(std::max(0.0, tO));
+            if (bI > 0.0 && w < bI) {
+                const double tI = 1.0 - (w / bI) * (w / bI);
+                vMin = (tI > 0.0) ? aI * std::sqrt(tI) : 0.0;
+            } else {
+                vMin = 0.0;
             }
+        }
+        if (vMax < vMin - eps)
+            return out;
+
+        std::vector<std::pair<double, double>> vSpans;
+        if (vMin <= eps) {
+            vSpans.push_back({-vMax, vMax});
+        } else if (vMax > vMin + eps) {
+            vSpans.push_back({-vMax, -vMin});
+            vSpans.push_back({vMin, vMax});
         }
         if (vSpans.empty())
             return out;

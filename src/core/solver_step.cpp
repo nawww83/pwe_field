@@ -316,7 +316,8 @@ int sorStep(const SolverConfig& cfg, double k0, double dx, const std::vector<dou
                 const double h = hNode ? (*hNode)[static_cast<size_t>(j)] : 0.0;
                 // Фундамент по рельефу: низ в этой строке идёт по местной
                 // земле (h + baseZ), а верх остаётся горизонтальным на zTop
-                // (у тоннеля сечение по высоте пересчитывается между ними).
+                // (у тоннеля до земли наращиваются или укорачиваются только
+                // вертикальные стены, свод не деформируется).
                 const double zBottom = obj.terrainFoundation ? (h + obj.terrainGapM) : obj.minZ;
                 const double zTop = obj.terrainFoundation ? obj.zTop : obj.maxZ;
                 const int mMin =

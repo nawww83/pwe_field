@@ -489,23 +489,26 @@ void TerrainViewItem::paint(QPainter* painter)
             const double aO = aI + object.wallThickness;
             const double hA = object.archHeight;
             const double hO = hA + object.wallThickness;
-            const double spring = object.tunnelHeight - hA;
-            const double outerHeight = object.tunnelHeight + object.wallThickness;
+            const double wallHeight = object.tunnelHeight - hA;
+            const double zSpring = object.zBase + wallHeight;
+
+            // Координата w отсчитывается от пяты арки: свод (w >= 0) имеет
+            // постоянную форму, а стены с фундаментом тянутся от местной
+            // земли до неподвижной пяты.
             auto tunnelPoint = [&](double u, double v, double w) {
                 const double x = object.centerX + object.cosYaw * u - object.sinYaw * v;
                 const double y = object.centerY + object.sinYaw * u + object.cosYaw * v;
-                double z = object.zBase + w;
+                return std::array<double, 3>{x, y, zSpring + w};
+            };
+            auto wallPoint = [&](double u, double v, double t) {
+                const double x = object.centerX + object.cosYaw * u - object.sinYaw * v;
+                const double y = object.centerY + object.sinYaw * u + object.cosYaw * v;
+                double zBottom = object.zBase;
                 if (object.terrainFoundation) {
-                    const double terrainH = pwe::sampleTerrain(cfg, x, y).h;
-                    const double bottom =
-                        std::min(terrainH + object.terrainGapM, object.zTop);
-                    const double scale =
-                        outerHeight > 1.0e-12
-                            ? std::max(0.0, (object.zTop - bottom) / outerHeight)
-                            : 1.0;
-                    z = bottom + w * scale;
+                    zBottom =
+                        std::min(pwe::sampleTerrain(cfg, x, y).h + object.terrainGapM, zSpring);
                 }
-                return std::array<double, 3>{x, y, z};
+                return std::array<double, 3>{x, y, zBottom + (zSpring - zBottom) * t};
             };
 
             constexpr int kLen = 8;
@@ -513,17 +516,18 @@ void TerrainViewItem::paint(QPainter* painter)
             constexpr int kWall = 4;
 
             // Клетка, целиком ушедшая под поднявшийся выше свода рельеф,
-            // вырождается в лежащий на zTop плоский четырёхугольник; её не
-            // рисуем, как и верхние клетки параллелепипеда с фундаментом.
+            // не рисуется. Частично пересечённые землёй клетки остаются:
+            // иначе контур над склоном выглядел бы рваным.
             auto addTunnelQuad = [&](const std::array<double, 3>& p0,
                                      const std::array<double, 3>& p1,
                                      const std::array<double, 3>& p2,
                                      const std::array<double, 3>& p3) {
                 if (object.terrainFoundation) {
-                    const auto atTop = [&](const std::array<double, 3>& p) {
-                        return p[2] >= object.zTop - 1.0e-9;
+                    const auto belowGround = [&](const std::array<double, 3>& p) {
+                        return p[2] <
+                               pwe::sampleTerrain(cfg, p[0], p[1]).h + object.terrainGapM - 1.0e-5;
                     };
-                    if (atTop(p0) && atTop(p1) && atTop(p2) && atTop(p3))
+                    if (belowGround(p0) && belowGround(p1) && belowGround(p2) && belowGround(p3))
                         return;
                 }
                 addObjectQuad(p0, p1, p2, p3);
@@ -541,8 +545,8 @@ void TerrainViewItem::paint(QPainter* painter)
                         const double th1 = pwe::kPi * static_cast<double>(it + 1) / kArch;
                         const double v0 = A * std::cos(th0);
                         const double v1 = A * std::cos(th1);
-                        const double w0 = spring + B * std::sin(th0);
-                        const double w1 = spring + B * std::sin(th1);
+                        const double w0 = B * std::sin(th0);
+                        const double w1 = B * std::sin(th1);
                         addTunnelQuad(tunnelPoint(u0, v0, w0), tunnelPoint(u1, v0, w0),
                                       tunnelPoint(u1, v1, w1), tunnelPoint(u0, v1, w1));
                     }
@@ -558,10 +562,10 @@ void TerrainViewItem::paint(QPainter* painter)
                         const double u0 = -halfL + 2.0 * halfL * static_cast<double>(il) / kLen;
                         const double u1 = -halfL + 2.0 * halfL * static_cast<double>(il + 1) / kLen;
                         for (int iw = 0; iw < kWall; ++iw) {
-                            const double w0 = spring * static_cast<double>(iw) / kWall;
-                            const double w1 = spring * static_cast<double>(iw + 1) / kWall;
-                            addTunnelQuad(tunnelPoint(u0, v, w0), tunnelPoint(u1, v, w0),
-                                          tunnelPoint(u1, v, w1), tunnelPoint(u0, v, w1));
+                            const double t0 = static_cast<double>(iw) / kWall;
+                            const double t1 = static_cast<double>(iw + 1) / kWall;
+                            addTunnelQuad(wallPoint(u0, v, t0), wallPoint(u1, v, t0),
+                                          wallPoint(u1, v, t1), wallPoint(u0, v, t1));
                         }
                     }
                 }
@@ -575,21 +579,21 @@ void TerrainViewItem::paint(QPainter* painter)
                     const double th1 = pwe::kPi * static_cast<double>(it + 1) / kArch;
                     const double vI0 = aI * std::cos(th0);
                     const double vI1 = aI * std::cos(th1);
-                    const double wI0 = spring + hA * std::sin(th0);
-                    const double wI1 = spring + hA * std::sin(th1);
+                    const double wI0 = hA * std::sin(th0);
+                    const double wI1 = hA * std::sin(th1);
                     const double vO0 = aO * std::cos(th0);
                     const double vO1 = aO * std::cos(th1);
-                    const double wO0 = spring + hO * std::sin(th0);
-                    const double wO1 = spring + hO * std::sin(th1);
+                    const double wO0 = hO * std::sin(th0);
+                    const double wO1 = hO * std::sin(th1);
                     addTunnelQuad(tunnelPoint(u, vI0, wI0), tunnelPoint(u, vO0, wO0),
                                   tunnelPoint(u, vO1, wO1), tunnelPoint(u, vI1, wI1));
                 }
                 for (int side = -1; side <= 1; side += 2) {
                     for (int iw = 0; iw < kWall; ++iw) {
-                        const double w0 = spring * static_cast<double>(iw) / kWall;
-                        const double w1 = spring * static_cast<double>(iw + 1) / kWall;
-                        addTunnelQuad(tunnelPoint(u, side * aI, w0), tunnelPoint(u, side * aO, w0),
-                                      tunnelPoint(u, side * aO, w1), tunnelPoint(u, side * aI, w1));
+                        const double t0 = static_cast<double>(iw) / kWall;
+                        const double t1 = static_cast<double>(iw + 1) / kWall;
+                        addTunnelQuad(wallPoint(u, side * aI, t0), wallPoint(u, side * aO, t0),
+                                      wallPoint(u, side * aO, t1), wallPoint(u, side * aI, t1));
                     }
                 }
             }
@@ -724,8 +728,7 @@ void TerrainViewItem::paint(QPainter* painter)
                                                           QString::number(object.sigma, 'g', 4));
         const QString foundation =
             (object.terrainFoundation &&
-             (object.shape == pwe::ObjectShape::Box ||
-              object.shape == pwe::ObjectShape::Tunnel))
+             (object.shape == pwe::ObjectShape::Box || object.shape == pwe::ObjectShape::Tunnel))
                 ? QStringLiteral(", фундамент по рельефу")
                 : QString();
         QString info;

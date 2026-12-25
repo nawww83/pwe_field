@@ -2142,8 +2142,9 @@ void runObject()
         check(!gsf.terrainFoundation, "Объект: фундамент по рельефу не применяется к сфере");
 
         // Фундамент тоннеля: нижние кромки стен следуют рельефу, наружный
-        // свод остаётся на горизонтальной отметке центра, сечение по высоте
-        // пересчитывается между ними.
+        // свод остаётся на горизонтальной отметке центра, а форма и толщина
+        // арочного свода не меняются — удлиняются или укорачиваются только
+        // вертикальные стены.
         ObjectConfig tcf = tc;
         tcf.terrainFoundation = true;
         TerrainConfig planeX = plane;
@@ -2195,35 +2196,80 @@ void runObject()
               "n=(" + std::to_string(nTunnelBottom.x) + ", " + std::to_string(nTunnelBottom.y) +
                   ", " + std::to_string(nTunnelBottom.z) + ")");
 
-        // Свод: точка на наружном эллипсе при y = 2; градиент рельефа по Y
-        // наклоняет нормаль к своду. Проверяем против независимой формулы
-        // градиента неявной функции эллипса.
+        // Фундамент по рельефу для тоннеля: удлиняются или укорачиваются
+        // только вертикальные стены до местной земли, арочный свод сохраняет
+        // постоянную форму и толщину wallThickness. Нормаль свода не зависит
+        // от склона, а нормаль нижней кромки стены повторяет наклон грунта.
         {
+            TerrainConfig slopeCfg;
+            slopeCfg.kind = TerrainKind::Plane;
+            slopeCfg.amplitude = 4.0;
+            slopeCfg.slopeX = 0.12;
+            slopeCfg.slopeY = -0.18;
+
+            ObjectConfig tfCfg = tc;
+            tfCfg.terrainFoundation = true;
+            tfCfg.baseZ = 0.0;
+            const ObjectGeometry tf = prepareObject(tfCfg, slopeCfg, freq);
+            const double zSpring = tf.zBase + (tf.tunnelHeight - tf.archHeight);
+            const double zTop = zSpring + tf.archHeight + tf.wallThickness;
+
+            // Точка на склоне, где земля ниже центра: x = 48, y = 3.25,
+            // h = 4 + 0.12·48 − 0.18·3.25 = 9.175 м < h(50, 0) = 10 м.
+            const double px = 48.0;
+            const double py = 3.25;
+            const TerrainSample ts = sampleTerrain(slopeCfg, px, py);
+            check(objectContains(tf, px, py, ts.h + 0.05, ts.h) &&
+                      !objectContains(tf, px, py, ts.h - 0.05, ts.h),
+                  "Фундамент тоннеля: стена продлена вниз до склона и не уходит ниже земли");
+
+            // На высокой стороне склона стена укорачивается до местной земли.
+            const double pxHigh = 52.0;
+            const double pyHigh = -3.25;
+            const TerrainSample tsHigh = sampleTerrain(slopeCfg, pxHigh, pyHigh);
+            check(objectContains(tf, pxHigh, pyHigh, tsHigh.h + 0.05, tsHigh.h) &&
+                      !objectContains(tf, pxHigh, pyHigh, tsHigh.h - 0.05, tsHigh.h),
+                  "Фундамент тоннеля: стена укорочена до поднятого склона");
+
+            // Толщина свода в замке (y = 0) на склоне строго равна wallThickness:
+            // чуть ниже внутреннего свода — пустота, внутри толщины свода —
+            // материал. Внутренний свод остаётся на прежней абсолютной высоте.
+            const TerrainSample tsCenter = sampleTerrain(slopeCfg, px, 0.0);
+            check(!objectContains(tf, px, 0.0, zTop - tf.wallThickness - 0.02, tsCenter.h) &&
+                      objectContains(tf, px, 0.0, zTop - 0.5 * tf.wallThickness, tsCenter.h),
+                  "Фундамент тоннеля: просвет арки и толщина свода сохраняются на склоне");
+
+            // Нормаль на своде не искажается наклоном рельефа: в замке она
+            // смотрит строго вверх, а на боковой части эллипса совпадает с
+            // нормалью недеформированного эллипса.
+            const Vec3 nCrown =
+                objectNormal(tf, px, 0.0, zTop, tsCenter.h, tsCenter.hx, tsCenter.hy);
             const double vArch = 2.0;
-            const double aO = 0.5 * tc.archWidth + tc.wallThickness;
-            const double hO = tc.archHeight + tc.wallThickness;
-            const double spring = tc.tunnelHeight - tc.archHeight;
-            const double dzArch = hO * std::sqrt(std::max(0.0, 1.0 - (vArch / aO) * (vArch / aO)));
-            const double wArch = spring + dzArch;
-            const TerrainSample tArch = sampleTerrain(plane, tc.centerX, vArch);
-            const double bottomArch = tArch.h + tc.baseZ;
-            const double zScaleArch =
-                (gtfY.zTop - bottomArch) / (tc.tunnelHeight + tc.wallThickness);
-            const double zArch = bottomArch + wArch * zScaleArch;
-            const Vec3 nArchSlope =
-                objectNormal(gtfY, tc.centerX, vArch, zArch, tArch.h, tArch.hx, tArch.hy);
-            const double qv = 2.0 * vArch / (aO * aO);
-            const double qw = 2.0 * dzArch / (hO * hO);
-            const double wy =
-                -tArch.hy / zScaleArch * (1.0 - wArch / (tc.tunnelHeight + tc.wallThickness));
-            const double ey = qv + qw * wy;
-            const double ez = qw / zScaleArch;
+            const double aO = 0.5 * tf.archWidth + tf.wallThickness;
+            const double bO = tf.archHeight + tf.wallThickness;
+            const double dzArch = bO * std::sqrt(std::max(0.0, 1.0 - (vArch / aO) * (vArch / aO)));
+            const TerrainSample tArch = sampleTerrain(slopeCfg, px, vArch);
+            const Vec3 nArch =
+                objectNormal(tf, px, vArch, zSpring + dzArch, tArch.h, tArch.hx, tArch.hy);
+            const double ey = vArch / (aO * aO);
+            const double ez = dzArch / (bO * bO);
             const double elen = std::sqrt(ey * ey + ez * ez);
-            check(std::abs(nArchSlope.x) < 1.0e-12 && std::abs(nArchSlope.y - ey / elen) < 1.0e-9 &&
-                      std::abs(nArchSlope.z - ez / elen) < 1.0e-9,
-                  "Объект: наклон рельефа учитывается в нормали свода тоннеля",
-                  "n=(" + std::to_string(nArchSlope.x) + ", " + std::to_string(nArchSlope.y) +
-                      ", " + std::to_string(nArchSlope.z) + ")");
+            check(std::abs(nCrown.x) < 1.0e-6 && std::abs(nCrown.y) < 1.0e-6 &&
+                      std::abs(nCrown.z - 1.0) < 1.0e-6 && std::abs(nArch.x) < 1.0e-9 &&
+                      std::abs(nArch.y - ey / elen) < 1.0e-9 &&
+                      std::abs(nArch.z - ez / elen) < 1.0e-9,
+                  "Фундамент тоннеля: свод не деформируется и его нормаль не зависит от склона",
+                  "nCrown=(" + std::to_string(nCrown.x) + ", " + std::to_string(nCrown.y) + ", " +
+                      std::to_string(nCrown.z) + ")");
+
+            // Нормаль на нижней кромке фундамента стены совпадает с нормалью
+            // склона (hx, hy, −1)/√(hx² + hy² + 1).
+            const Vec3 nFoot = objectNormal(tf, px, py, ts.h + 1.0e-4, ts.h, ts.hx, ts.hy);
+            const double invLen = 1.0 / std::sqrt(ts.hx * ts.hx + ts.hy * ts.hy + 1.0);
+            check(std::abs(nFoot.x - ts.hx * invLen) < 1.0e-4 &&
+                      std::abs(nFoot.y - ts.hy * invLen) < 1.0e-4 &&
+                      std::abs(nFoot.z + invLen) < 1.0e-4,
+                  "Фундамент тоннеля: нормаль нижней кромки стены повторяет наклон рельефа");
         }
 
         // Торец тоннеля с допуском на округление xHit: точка чуть за
