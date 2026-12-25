@@ -367,7 +367,7 @@ set_tests_properties(${_pwe_core_tests} pwe_backend pwe_backend.pause pwe_backen
 # 4 ядрах / 8 потоках одна группа доходила до 900 с и упиралась в общий лимит
 # (замеры: 792 с при спокойном прогоне и таймаут под возросшей нагрузкой).
 # Поэтому у них отдельный запас — 30 минут: этого хватает даже на вдвое более
-# медленной машине, но зависание по-прежнему ловится.
+# медленной машине (включая PWE_FULL_TESTS=1), но зависание по-прежнему ловится.
 set_tests_properties(pwe_core.terrain_and_marching pwe_core.wide_angle_and_slope
     PROPERTIES TIMEOUT 1800)
 # Замер относительной стоимости типового прогона и переключение потоков на ходу
@@ -376,22 +376,17 @@ set_tests_properties(pwe_core.terrain_and_marching pwe_core.wide_angle_and_slope
 set_tests_properties(pwe_core.threading_and_perf PROPERTIES RUN_SERIAL TRUE)
 # CTest с -j запускает группы ядра и backend одновременно. Без ограничения
 # каждый процесс создаёт спин-ожидающие потоки OpenMP на все быстрые ядра, и
-# лёгкие тесты конкурируют на барьерах (thread oversubscription) — на них
-# ограничение реально ускоряет прогон (pwe_backend 23 → 2 с, pml_and_advice
-# 150 → 63 с). Двух потоков им достаточно: проверки меряют сходимость, а не
-# скорость.
+# тесты конкурируют на барьерах (thread oversubscription) — на них ограничение
+# реально ускоряет прогон (pwe_backend 23 → 2 с, pml_and_advice 150 → 63 с).
+# Двух потоков достаточно и тяжёлым группам: после облегчения сеток по
+# умолчанию они укладываются в десятки секунд, а полный профиль
+# PWE_FULL_TESTS=1 с запасом входит в таймаут 1800 с; проверки меряют
+# сходимость, а не скорость.
 #
-# Две тяжёлые группы не ограничиваем: terrain_and_marching и
-# wide_angle_and_slope сами насыщают машину, и на 4 ядрах / 8 потоках лимит
-# оставляет половину ядер простаивающей (с 2 потоками terrain_and_marching
-# выходит за таймаут 900 с). Группа threading_and_perf идёт отдельно
-# (RUN_SERIAL) и тоже без ограничения: она сама переключает потоки и меряет
-# относительную производительность.
+# Группа threading_and_perf идёт отдельно (RUN_SERIAL) и без ограничения: она
+# сама переключает потоки и меряет относительную производительность.
 set(_pwe_parallel_tests ${_pwe_core_tests} pwe_backend pwe_backend.pause pwe_backend.nolive)
-list(REMOVE_ITEM _pwe_parallel_tests
-    pwe_core.threading_and_perf
-    pwe_core.terrain_and_marching
-    pwe_core.wide_angle_and_slope)
+list(REMOVE_ITEM _pwe_parallel_tests pwe_core.threading_and_perf)
 set_tests_properties(${_pwe_parallel_tests} PROPERTIES
     ENVIRONMENT "OMP_NUM_THREADS=2;OMP_WAIT_POLICY=PASSIVE")
 

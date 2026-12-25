@@ -36,6 +36,15 @@ void check(bool condition, const std::string& name, const std::string& detail = 
         ++g_failures;
 }
 
+// Тяжёлые прогоны по умолчанию идут на облегчённых сетках, чтобы обычная
+// проверка не занимала десятки секунд. PWE_FULL_TESTS=1 возвращает полные
+// конфигурации для CI/релизного прогона.
+bool fullTestsEnabled()
+{
+    const char* v = std::getenv("PWE_FULL_TESTS");
+    return v != nullptr && *v != '\0' && std::string(v) != "0";
+}
+
 struct Peak {
     int j = 0;
     int m = 0;
@@ -162,7 +171,7 @@ FlatReflection measureFlatReflection(const SolverConfig& cfg, double thetaDeg)
         }
 
     detail::Profile prof;
-    const int steps = 100;
+    const int steps = fullTestsEnabled() ? 100 : 90;
     const double dx = 0.04;
     for (int s = 0; s < steps; ++s) {
         double maxAbs = 0.0;
@@ -1477,17 +1486,19 @@ void runTerrainAndMarching()
     // 3. Наклон луча: максимум поля должен подниматься по X
     // ------------------------------------------------------------------
     {
+        const bool full = fullTestsEnabled();
         SolverConfig cfg = baseConfig();
-        cfg.grid.nz = 512; // до 51 м по высоте
-        cfg.grid.dz = 0.10;
+        cfg.grid.ny = full ? 256 : 64;
+        cfg.grid.nz = full ? 512 : 256; // до 51 м по высоте
+        cfg.grid.dz = full ? 0.10 : 0.20;
         cfg.antenna.height = 20.0;
         cfg.antenna.elevationDeg = 10.0;
         cfg.antenna.beamWidthYDeg = 2.0;
         cfg.antenna.beamWidthZDeg = 2.0;
         cfg.terrain.kind = TerrainKind::Flat;
-        cfg.xMax = 100.0;
+        cfg.xMax = full ? 100.0 : 80.0;
         cfg.dx = 1.0;
-        cfg.sliceRanges = {100.0};
+        cfg.sliceRanges = {cfg.xMax};
         cfg.mode = DisplayMode::FieldDb;
         cfg.sorMaxIter = 60;
 
@@ -1742,8 +1753,12 @@ void runTerrainAndMarching()
     // 5. Тень за холмом (гребень вдоль трассы, смещённый по Y)
     // ------------------------------------------------------------------
     {
+        const bool full = fullTestsEnabled();
         SolverConfig cfg = baseConfig();
-        cfg.grid.nz = 256;
+        cfg.grid.ny = full ? 256 : 128;
+        cfg.grid.nz = full ? 256 : 128;
+        cfg.grid.dy = full ? 0.1 : 0.2;
+        cfg.grid.dz = full ? 0.1 : 0.2;
         cfg.antenna.height = 10.0;
         cfg.antenna.elevationDeg = 0.0;
         cfg.antenna.beamWidthYDeg = 6.0;
@@ -1752,8 +1767,8 @@ void runTerrainAndMarching()
         cfg.terrain.amplitude = 15.0;
         cfg.terrain.hillCenterY = 6.0; // гребень сбоку от антенны (y = 0)
         cfg.terrain.hillWidth = 2.5;
-        cfg.xMax = 180.0;
-        cfg.sliceRanges = {180.0};
+        cfg.xMax = full ? 180.0 : 120.0;
+        cfg.sliceRanges = {cfg.xMax};
         cfg.mode = DisplayMode::AttenuationDb;
         cfg.sorMaxIter = 60;
 
@@ -1769,14 +1784,14 @@ void runTerrainAndMarching()
             const FieldSlice& hs = hill.slices.back();
             const FieldSlice& fs = flat.slices.back();
 
-            // Точка на земле за гребнем (y = 10 м), среднее по высоте 0.1..1.5 м.
+            // Точка на земле за гребнем (y = 10 м), среднее по высоте до 1.5 м.
             const double targetY = 10.0;
             auto columnMean = [&](const FieldSlice& s) {
                 int cj = static_cast<int>(std::lround((targetY - s.yMin) / s.dy));
                 cj = std::clamp(cj, 0, s.ny - 1);
                 double sum = 0.0;
                 int count = 0;
-                for (int m = 1; m <= 15 && m < s.nz; ++m) {
+                for (int m = 1; m < s.nz && m * s.dz <= 1.5 + 1.0e-9; ++m) {
                     sum += s.values[static_cast<size_t>(cj) * s.nz + m];
                     ++count;
                 }
@@ -3151,15 +3166,19 @@ void runWideAngleAndSlope()
     // С коррекцией луч должен прийти ровно в z = h + x·tan 30°, а F в пике
     // (относительно точного свободного поля) — остаться около нуля. Ошибка
     // расщепления копится вдоль трассы и падает квадратично с шагом по X: при
-    // dx = 1 м к 30 м набегает +0.55 дБ, при dx = 0.25 м — +0.37 дБ. Шаг по X
-    // мельче шага сетки по Z, поэтому пик луча шириной 2° попадает в узел, а
-    // не между узлами.
+    // dx = 1 м к 30 м набегает +0.55 дБ, при dx = 0.25 м — +0.37 дБ.
+    // По умолчанию число узлов по Z вдвое меньше (128×512, 51.2 м: луч 30°
+    // приходит на 47.3 м и не задевает верхнюю PML); полная 128×1024 — при
+    // PWE_FULL_TESTS=1. Дальнейшее огрубление сетки по Y, Z или dx уводит
+    // F в пике к 0.5–0.6 дБ и не проходит порог.
     // ------------------------------------------------------------------
     {
-        auto runAt30 = [](bool wide) {
+        const bool full = fullTestsEnabled();
+        auto runAt30 = [full](bool wide) {
             SolverConfig cfg = baseConfig();
             cfg.grid.ny = 128;
-            cfg.grid.nz = 1024; // 102.4 м: луч 30° не задевает верхнюю PML
+            cfg.grid.dy = 0.1;
+            cfg.grid.nz = full ? 1024 : 512; // 51.2 м: луч 30° не задевает верхнюю PML
             cfg.grid.dz = 0.1;
             cfg.antenna.height = 30.0;
             cfg.antenna.elevationDeg = 30.0;
@@ -3233,17 +3252,19 @@ void runWideAngleAndSlope()
     // 4а2. Спектральный учёт наклона рельефа
     //
     // Луч, параллельный плоскости, должен идти на постоянной высоте z' = 15 м.
-    // Обычная разность против потока гасит его (на 20° — на десятки дБ уже
-    // через 45 м), спектральный сдвиг — нет.
+    // Обычная разность против потока гасит его (на 20° — больше чем на 20 дБ
+    // уже через 30 м), спектральный сдвиг — нет.
     // ------------------------------------------------------------------
     {
-        auto runParallel = [](bool spectral) {
+        const bool full = fullTestsEnabled();
+        auto runParallel = [full](bool spectral) {
             SolverConfig cfg = baseConfig();
-            cfg.grid.ny = 64;
-            cfg.grid.dy = 0.3;
-            cfg.grid.nz = 512;
-            cfg.grid.dz = 0.1;
-            cfg.xMax = 45.0;
+            cfg.grid.ny = full ? 64 : 32;
+            cfg.grid.dy = full ? 0.3 : 0.6;
+            cfg.pmlWidth = full ? 16 : 8;
+            cfg.grid.nz = full ? 512 : 256;
+            cfg.grid.dz = full ? 0.1 : 0.15;
+            cfg.xMax = full ? 45.0 : 30.0;
             cfg.dx = 0.5;
             cfg.antenna.height = 15.0;
             cfg.antenna.elevationDeg = 20.0;
@@ -3253,7 +3274,7 @@ void runWideAngleAndSlope()
             cfg.terrain.amplitude = 0.0;
             cfg.terrain.slopeX = std::tan(20.0 * kPi / 180.0);
             cfg.terrain.slopeY = 0.0;
-            cfg.sliceRanges = {45.0};
+            cfg.sliceRanges = {cfg.xMax};
             cfg.exactReference = true;
             cfg.wideAngle = true;
             cfg.spectralSlope = spectral;
@@ -3376,12 +3397,15 @@ void runWideAngleAndSlope()
     // остаются «полосы»; у верхнего края карты они выглядят как отражение от
     // границы. Гашение сеточных мод в спектре сдвига должно убрать их, не
     // меняя основной лепесток: до него «зубчатость» была ~71 %, после — <1 %.
+    // По умолчанию по Y вдвое меньше узлов при том же физическом диапазоне
+    // (dy×2); dx и dz сохраняются: их огрубление поднимает «зубчатость» выше 5 %.
     // ------------------------------------------------------------------
     {
+        const bool full = fullTestsEnabled();
         SolverConfig cfg = baseConfig();
-        cfg.grid.ny = 256;
+        cfg.grid.ny = full ? 256 : 128;
         cfg.grid.nz = 512;
-        cfg.grid.dy = 0.09450389438279896;
+        cfg.grid.dy = full ? 0.09450389438279896 : 2.0 * 0.09450389438279896;
         cfg.grid.dz = 0.07004113430470048;
         cfg.xMax = 30.0;
         cfg.dx = 0.15;
@@ -3428,19 +3452,22 @@ void runWideAngleAndSlope()
     // ------------------------------------------------------------------
     // 7б. Сценарий по умолчанию из интерфейса
     //
-    // Эти же значения стоят в Main.qml при запуске: гребень вдоль X высотой
-    // 5 м и полушириной 6 м, антенна 10 м, сетка 256×256 с dy = dz = 0.1 м.
+    // Эти же значения поперечного сечения стоят в Main.qml при запуске:
+    // гребень вдоль X высотой 5 м и полушириной 6 м, антенна 10 м, сетка
+    // 256×256 с dy = dz = 0.1 м. Для скорости трасса укорочена до 60 м
+    // (профиль вдоль X постоянен), полные 180 м — при PWE_FULL_TESTS=1.
     // Тест страхует от того, что «Рассчитать» сразу после запуска снова
     // начнёт расходиться (при высоте 10 м наклон 1.4 — за пределами модели).
     // ------------------------------------------------------------------
     {
+        const bool full = fullTestsEnabled();
         SolverConfig cfg = baseConfig();
         cfg.grid.ny = 256;
         cfg.grid.nz = 256;
         cfg.grid.dy = 0.1;
         cfg.grid.dz = 0.1;
         cfg.frequencyHz = 1.0e9;
-        cfg.xMax = 180.0;
+        cfg.xMax = full ? 180.0 : 60.0;
         cfg.dx = 1.0;
         cfg.antenna.height = 10.0;
         cfg.antenna.elevationDeg = 0.0;
@@ -3456,7 +3483,10 @@ void runWideAngleAndSlope()
         cfg.sorOmega = 1.0;
         cfg.sorMaxIter = 80;
         cfg.sorTol = 1.0e-5;
-        cfg.sliceRanges = {40.0, 90.0, 180.0};
+        if (full)
+            cfg.sliceRanges = {40.0, 90.0, 180.0};
+        else
+            cfg.sliceRanges = {20.0, 40.0, 60.0};
         cfg.mode = DisplayMode::FieldDb;
 
         const SolverResult result = PweSolver().run(cfg);
@@ -3736,7 +3766,7 @@ void runBoundaryAndPolarization()
     {
         SolverConfig cfg;
         cfg.frequencyHz = 1.0e9;
-        cfg.grid.ny = 8;
+        cfg.grid.ny = fullTestsEnabled() ? 8 : 4;
         cfg.grid.nz = 256;
         cfg.grid.dy = 0.1;
         cfg.grid.dz = 0.02;
