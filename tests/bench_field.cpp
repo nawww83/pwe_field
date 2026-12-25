@@ -684,6 +684,79 @@ SphereSample sampleSlice(const pwe::FieldSlice& s, double y, double z)
     return out;
 }
 
+// Функции Бесселя для верификации шара. Стандартные C++17-функции
+// std::cyl_bessel_j/std::sph_bessel/std::sph_neumann есть не во всех
+// стандартных библиотеках (в частности, их нет в libc++ из llvm-mingw),
+// поэтому считаем их локально, чтобы pwe_bench собирался тем же тулчейном.
+
+double besselJ0(double x)
+{
+    x = std::abs(x);
+    if (x < 12.0) {
+        const double y = 0.25 * x * x;
+        double term = 1.0;
+        double sum = 1.0;
+        for (int k = 1; k < 200; ++k) {
+            term *= -y / (static_cast<double>(k) * static_cast<double>(k));
+            sum += term;
+            if (std::abs(term) < 1.0e-16 * std::abs(sum))
+                break;
+        }
+        return sum;
+    }
+    // Асимптотическое разложение (Numerical Recipes) для больших x.
+    const double z = 8.0 / x;
+    const double y = z * z;
+    const double xx = x - 0.785398164;
+    const double p1 = 1.0 + y * (-0.1098628627e-2 +
+                                 y * (0.2734510407e-4 +
+                                      y * (-0.2073370639e-5 + y * 0.2093887211e-6)));
+    const double p2 = -0.1562499995e-1 +
+                      y * (0.1430488765e-3 +
+                           y * (-0.6911147651e-5 +
+                                y * (0.7621095161e-6 - y * 0.934945152e-7)));
+    return std::sqrt(0.636619772 / x) * (std::cos(xx) * p1 - z * std::sin(xx) * p2);
+}
+
+void sphericalBesselFunctions(unsigned lmax, double x,
+                              std::vector<double>& j, std::vector<double>& y)
+{
+    j.assign(lmax + 1, 0.0);
+    y.assign(lmax + 1, 0.0);
+    if (x <= 0.0) {
+        j[0] = 1.0;
+        return;
+    }
+
+    // j_l: обратная рекурсия (алгоритм Миллера) устойчива в отличие от
+    // прямой, которая при l > x накапливает доминирующее решение y_l.
+    const int L = static_cast<int>(lmax) + 60;
+    std::vector<double> tmp(static_cast<size_t>(L) + 2, 0.0);
+    tmp[static_cast<size_t>(L)] = 1.0;
+    for (int l = L; l >= 1; --l) {
+        tmp[static_cast<size_t>(l - 1)] =
+            (2.0 * l + 1.0) / x * tmp[static_cast<size_t>(l)] -
+            tmp[static_cast<size_t>(l + 1)];
+        if (std::abs(tmp[static_cast<size_t>(l - 1)]) > 1.0e250) {
+            for (int k = l - 1; k <= L; ++k)
+                tmp[static_cast<size_t>(k)] *= 1.0e-250;
+        }
+    }
+    const double j0Exact =
+        x < 1.0e-4 ? 1.0 - x * x / 6.0 : std::sin(x) / x;
+    const double scale = j0Exact / tmp[0];
+    for (unsigned l = 0; l <= lmax; ++l)
+        j[l] = tmp[l] * scale;
+
+    // y_l: прямая рекурсия устойчива, так как y_l — доминирующее решение.
+    y[0] = -std::cos(x) / x;
+    if (lmax >= 1)
+        y[1] = -std::cos(x) / (x * x) - std::sin(x) / x;
+    for (unsigned l = 1; l < lmax; ++l) {
+        y[l + 1] = (2.0 * l + 1.0) / x * y[l] - y[l - 1];
+    }
+}
+
 // Поле за непрозрачным круглым диском радиуса a при плоской волне вдоль X
 // в приближении Френеля (Бабине: U_диск = U_своб − U_отверстие).
 // Возвращает 20·log10|U_диск/U_своб| в точке на расстоянии zObs за диском
@@ -696,7 +769,7 @@ double opaqueDiskFresnelDb(double a, double zObs, double rho, double k0, double 
     for (int i = 0; i < n; ++i) {
         const double r = (i + 0.5) * dr;
         const double phase = k0 * r * r / (2.0 * zObs);
-        const double j0 = std::cyl_bessel_j(0.0, k0 * r * rho / zObs);
+        const double j0 = besselJ0(k0 * r * rho / zObs);
         const double w = r * dr * j0;
         integral += w * std::complex<double>(std::cos(phase), std::sin(phase));
     }
@@ -722,15 +795,17 @@ double sphereSoftMieDb(double a, double zObs, double rho, double k0)
     const unsigned lmaxSphere =
         std::min(lmax, static_cast<unsigned>(std::ceil(ka + 4.0 * std::cbrt(ka) + 10.0)));
 
-    std::vector<double> jSphere(lmaxSphere + 1), ySphere(lmaxSphere + 1);
+    std::vector<double> jSphere, ySphere;
+    sphericalBesselFunctions(lmaxSphere, ka, jSphere, ySphere);
     std::vector<std::complex<double>> ratio(lmaxSphere + 1);
     for (unsigned l = 0; l <= lmaxSphere; ++l) {
-        jSphere[l] = std::sph_bessel(l, ka);
-        ySphere[l] = std::sph_neumann(l, ka);
         const std::complex<double> h(jSphere[l], ySphere[l]);
         ratio[l] =
             h == std::complex<double>(0.0, 0.0) ? std::complex<double>(0.0, 0.0) : jSphere[l] / h;
     }
+
+    std::vector<double> jR, yR;
+    sphericalBesselFunctions(lmax, kr, jR, yR);
 
     // P_l(cosθ) по рекуррентной формуле Лежандра.
     std::vector<double> legendre(lmax + 1);
@@ -746,8 +821,8 @@ double sphereSoftMieDb(double a, double zObs, double rho, double k0)
     std::complex<double> total(0.0, 0.0);
     std::complex<double> il(1.0, 0.0);
     for (unsigned l = 0; l <= lmax; ++l) {
-        const double jr = std::sph_bessel(l, kr);
-        const double yr = std::sph_neumann(l, kr);
+        const double jr = jR[l];
+        const double yr = yR[l];
         const std::complex<double> hr(jr, yr);
         const std::complex<double> hPart =
             l <= lmaxSphere ? ratio[l] * hr : std::complex<double>(0.0, 0.0);
