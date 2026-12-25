@@ -1,6 +1,6 @@
 #pragma once
 
-#include "solver.hpp"
+#include "solver/solver.hpp"
 #include "terrainfile.h"
 
 #include <QElapsedTimer>

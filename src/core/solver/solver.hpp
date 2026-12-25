@@ -213,7 +213,7 @@ inline std::vector<ObjectConfig> enabledObjectConfigs(const SolverConfig& cfg)
 // объекта. Пока волна идёт вне объекта, марш идёт на базовой сетке; при
 // входе в диапазон x объекта поле интерполируется на сетку, уплотнённую в
 // scale раз по каждой поперечной оси (физическая область и толщина PML
-// сохраняются), а при выходе возвращается на базовую. См. src/core/solver.cpp.
+// сохраняются), а при выходе возвращается на базовую. См. src/core/solver/solver.cpp.
 struct ObjectRefinement {
     bool active = false;   // уточнение будет применяться
     int requiredScale = 1; // требуемый фактор (степень двойки)
@@ -238,7 +238,7 @@ struct PmlAutoResult {
 };
 
 // Подбор параметров PML по текущим настройкам: частоте, сетке, ширине луча
-// и рельефу. См. src/core/solver_pml.cpp.
+// и рельефу. См. src/core/solver/solver_pml.cpp.
 PmlAutoResult tunePml(const SolverConfig& cfg);
 
 // Ожидаемое отражение от слоя, дБ. Считается по тому же профилю, что строит

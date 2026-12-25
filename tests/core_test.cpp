@@ -1,8 +1,8 @@
 #include "antenna.hpp"
 #include "fft2.hpp"
 #include "logging.hpp"
-#include "solver.hpp"
-#include "solver_internal.hpp"
+#include "solver/solver.hpp"
+#include "solver/solver_internal.hpp"
 
 #include <algorithm>
 #include <atomic>

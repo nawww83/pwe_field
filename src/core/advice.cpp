@@ -1,4 +1,4 @@
-#include "solver.hpp"
+#include "solver/solver.hpp"
 #include "terrain.hpp"
 
 #include <algorithm>

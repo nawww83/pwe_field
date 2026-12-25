@@ -1,6 +1,6 @@
 #include "object.hpp"
 
-#include "solver.hpp"
+#include "solver/solver.hpp"
 
 #include <algorithm>
 #include <cmath>

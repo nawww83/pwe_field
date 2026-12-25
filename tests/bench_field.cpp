@@ -2,7 +2,7 @@
 //
 // Запускает решатель на двух конфигурациях того же луча — «как по умолчанию»
 // и «черновая авто-сетка» — и печатает время и разбивку по этапам (её выводит
-// сам решатель при PWE_PROFILE=1, см. src/core/solver.cpp).
+// сам решатель при PWE_PROFILE=1, см. src/core/solver/solver.cpp).
 //
 //   pwe_bench            оба сценария
 //   pwe_bench default    только сценарий по умолчанию
@@ -10,7 +10,7 @@
 //
 // Число потоков можно задать вторым аргументом: pwe_bench default 1.
 
-#include "solver.hpp"
+#include "solver/solver.hpp"
 
 #include <algorithm>
 #include <cmath>
