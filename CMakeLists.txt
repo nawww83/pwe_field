@@ -96,6 +96,7 @@ add_library(pwe_core STATIC
     src/core/object.cpp
     src/core/solver.cpp
     src/core/solver_grid.cpp
+    src/core/solver_mg.cpp
     src/core/solver_slice.cpp
     src/core/solver_step.cpp
     src/core/solver_threads.cpp

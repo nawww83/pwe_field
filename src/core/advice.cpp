@@ -245,10 +245,11 @@ SolverAdvice adviseSolver(const SolverConfig& cfg)
     adv.beamClippedZ = adv.beamTopZM > adv.physicalTopZM + 1.0e-9;
 
     // --- Крупный объект ----------------------------------------------------
-    // Внутри диэлектрика длина волны λ/n, поэтому поперечная сетка должна
-    // разрешать хотя бы λ/(10·n). Ограничения на шаг по X нет: ПУ считает
-    // медленно меняющуюся комплексную амплитуду, а объёмный член в схеме
-    // Кранка–Николсона безусловно устойчив при любом dx.
+    // Поперечный шаг должен разрешать геометрию объекта и λ/(k·n) внутри
+    // диэлектрика (k зависит от качества сетки). Шаг по X внутри
+    // диэлектрика ограничивается отдельно по фазовому набегу объёмного члена
+    // (см. objectAxialStepLimit), чтобы схема Кранка–Николсона не давала
+    // большой фазовой ошибки при крупном dx.
     {
         std::vector<ObjectGeometry> objects;
         for (const ObjectConfig& oc : enabledObjectConfigs(cfg)) {
@@ -264,7 +265,6 @@ SolverAdvice adviseSolver(const SolverConfig& cfg)
             adv.objectAutoRefineFactor = refine.scale;
             adv.objectAutoRefineLimited = refine.limited;
 
-            const double omega = 2.0 * kPi * cfg.frequencyHz;
             const double hCell = std::max(cfg.grid.dy, cfg.grid.dz);
             const double physYMin = (static_cast<double>(crop) - cfg.grid.ny / 2.0) * cfg.grid.dy;
             const double physYMax =
@@ -275,10 +275,8 @@ SolverAdvice adviseSolver(const SolverConfig& cfg)
             int maxPasses = 1;
             for (const ObjectGeometry& g : objects) {
                 maxPasses = std::max(maxPasses, g.reflectionPasses);
-                if (!g.opaque) {
-                    const Complex eps = g.n2minus1 + Complex(1.0, 0.0);
-                    const double n = std::sqrt(std::max(std::abs(eps), 1.0e-12));
-                    const double limit = lambda / (10.0 * n);
+                const double limit = objectResolvingStepLimit(g, lambda, cfg.grid.qualityDiv);
+                if (std::isfinite(limit) && limit > 0.0) {
                     if (adv.objectCellLimitM <= 0.0)
                         adv.objectCellLimitM = limit;
                     else

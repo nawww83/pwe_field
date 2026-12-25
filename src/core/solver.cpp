@@ -583,6 +583,22 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
             }
             return limit;
         };
+        // Внутри диэлектрика объёмный член CN даёт фазовый набег
+        // k0·|n²−1|/2·dx. При крупном dx (например, 2λ у «Черновика») это
+        // десятки радиан на шаг, что портит фазу и усиливает жёсткость
+        // матрицы. Ограничиваем шаг до 0.5 рад на ячейку (objectAxialStepLimit).
+        auto dielectricAxialStepLimit = [&](double xx) {
+            double limit = std::numeric_limits<double>::infinity();
+            for (const ObjectGeometry& o : passObjects) {
+                if (!o.enabled || o.opaque)
+                    continue;
+                const auto [a, b] = localObjectSpan(o);
+                if (xx < a - epsX || xx >= b - epsX)
+                    continue;
+                limit = std::min(limit, objectAxialStepLimit(o, res.wavelength));
+            }
+            return limit;
+        };
         // Шаги выравниваются по границам всех объектов (и в отражённых
         // проходах тоже) — так вход в объект не перескакивается одним шагом.
         auto nextObjectBoundary = [&](double xx) {
@@ -811,11 +827,13 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                 // дуге ограничиваем поворот нормали (см. curvedStepLimit).
                 if (multiPass)
                     stepMax = std::min(stepMax, curvedStepLimit(x));
+                stepMax = std::min(stepMax, dielectricAxialStepLimit(x));
                 double step = std::min(stepHint, stepMax);
                 // Шаги выравниваются по границам объектов, чтобы переход
                 // сетки приходился точно на узел марша, а в многопроходном
-                // расчёте — чтобы вход в объект не перескакивался одним шагом.
-                if (passAdaptive || multiPass) {
+                // расчёте и внутри диэлектрика — чтобы вход в объект не
+                // перескакивался одним шагом.
+                if (passAdaptive || multiPass || anyDielectric) {
                     const double toBoundary = nextObjectBoundary(x);
                     if (toBoundary < 1.0e29)
                         step = std::min(step, toBoundary);
@@ -1188,6 +1206,7 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
 
                 x += step;
                 ++steps;
+                res.minDx = std::min(res.minDx, step);
                 // Слой, пришедшийся ровно на новый узел x, впрыскиваем до
                 // накопления срезов: иначе срез на этой дальности запомнил бы
                 // поле без только что добавленного источника.

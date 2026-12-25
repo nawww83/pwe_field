@@ -1,4 +1,5 @@
 #include "solver_internal.hpp"
+#include "solver_mg.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -273,11 +274,15 @@ int sorStep(const SolverConfig& cfg, double k0, double dx, const std::vector<dou
     // выключенном объекте не выделяются и не читаются.
     bool objectHere = false;
     bool hasOpaqueObject = false;
+    bool hasDielectricObject = false;
     for (const ObjectGeometry& obj : objects) {
         if (obj.enabled && xMid >= obj.minX && xMid <= obj.maxX) {
             objectHere = true;
-            if (obj.opaque)
+            if (obj.opaque) {
                 hasOpaqueObject = true;
+            } else if (std::norm(obj.n2minus1) > 0.0) {
+                hasDielectricObject = true;
+            }
         }
     }
     std::vector<Complex>& objectV = scratch.objectV;
@@ -525,6 +530,29 @@ int sorStep(const SolverConfig& cfg, double k0, double dx, const std::vector<dou
         }
     }
     prof.coef += since(tCoef);
+
+    // Диэлектрический объект: стационарный Line-SOR теряет устойчивость на
+    // положительном Re(n²−1) (объёмный член даёт положительную обратную
+    // связь в диагонали CN). Решаем точную CN-систему BiCGSTAB с
+    // геометрическим multigrid-предобусловливателем: V-цикл на грубых сетках
+    // забирает и жёсткость dx/h², и потенциал объекта.
+    if (objectHere && hasDielectricObject) {
+        const auto tMg = Clock::now();
+        if (!scratch.mg)
+            scratch.mg = std::make_shared<MgWorkspace>();
+        bool mgConverged = false;
+        long mgIters = 0;
+        double mgMaxAbs = 0.0;
+        scratch.mg->solveDielectricStep(cfg, k0, dx, hx, hy, hyy, pml, eta, u, un, objectV,
+                                        objectMask, hasDielectricObject, hasOpaqueObject, scratch,
+                                        scratch.maxWorkers, mgMaxAbs, mgConverged, mgIters, pause,
+                                        cancel);
+        maxFieldAbs = mgMaxAbs;
+        prof.iters += mgIters;
+        prof.yPass += since(tMg);
+        converged = mgConverged;
+        return static_cast<int>(mgIters);
+    }
 
     // Рабочие буферы прогонок — свои у каждого потока, иначе параллельные
     // линии затирали бы друг другу правые части и решения. Буферы

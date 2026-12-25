@@ -2301,10 +2301,10 @@ int main(int argc, char* argv[])
     }
 
     // Авто-сетка учитывает разрешение объекта с поправкой на локальное
-    // автоуточнение (до ×4 внутри объекта в рамках бюджета памяти):
+    // автоуточнение (до ×2 внутри объекта в рамках бюджета памяти):
     // базовая сетка не раздувается сверх нужного, но остаётся достаточно
     // мелкой, чтобы после локального уточнения разрешить стенку тоннеля
-    // (≥ 8 ячеек) и длину волны λ/n внутри диэлектрика.
+    // (≥ 6 ячеек) и длину волны λ/(k·n) внутри диэлектрика.
     {
         QVariantMap gp;
         gp[QStringLiteral("frequencyMHz")] = 500.0; // λ = 0.6 м
@@ -2319,8 +2319,8 @@ int main(int argc, char* argv[])
         gp[QStringLiteral("pmlWidth")] = 8;
         gp[QStringLiteral("autoPml")] = 0;
 
-        // Тонкая стенка 0.12 м: 8 ячеек требуют 0.015 м; с автоуточнением ×4
-        // базовой сетке нужен шаг ≤ 0.06 м (< λ/6 = 0.1 м).
+        // Тонкая стенка 0.12 м: 6 ячеек требуют 0.02 м; с автоуточнением ×2
+        // базовой сетке нужен шаг ≤ 0.04 м (< λ/6 = 0.1 м).
         QVariantMap tunnel;
         tunnel[QStringLiteral("enabled")] = true;
         tunnel[QStringLiteral("shape")] = QStringLiteral("tunnel");
@@ -2337,13 +2337,13 @@ int main(int argc, char* argv[])
         QVariantMap thinWall = gp;
         thinWall[QStringLiteral("objects")] = QVariantList{tunnel};
         const QVariantMap thinGrid = backend.suggestGrid(thinWall);
-        const double wallLimit = 0.12 / 8.0;
+        const double wallLimit = 0.12 / 6.0;
         const bool wallOk =
             thinGrid.value(QStringLiteral("objectRefined")).toBool() &&
             std::abs(thinGrid.value(QStringLiteral("objectStepLimit")).toDouble() - wallLimit) <
                 1.0e-9 &&
-            thinGrid.value(QStringLiteral("dy")).toDouble() <= wallLimit * 4.0 + 1.0e-9 &&
-            thinGrid.value(QStringLiteral("dz")).toDouble() <= wallLimit * 4.0 + 1.0e-9 &&
+            thinGrid.value(QStringLiteral("dy")).toDouble() <= wallLimit * 2.0 + 1.0e-9 &&
+            thinGrid.value(QStringLiteral("dz")).toDouble() <= wallLimit * 2.0 + 1.0e-9 &&
             thinGrid.value(QStringLiteral("note"))
                 .toString()
                 .contains(QStringLiteral("разрешением объекта"));
@@ -2357,9 +2357,9 @@ int main(int argc, char* argv[])
             ++failures;
         }
 
-        // Диэлектрик εr = 80: λ/(10·n) ≈ 0.00671 м; с локальным уточнением
-        // (до ×4, если бюджет ОЗУ позволяет) базовый шаг остаётся в пределах
-        // dielLimit × 4.
+        // Диэлектрик εr = 80: для «Обычной» предел λ/(6·n) ≈ 0.01118 м; с
+        // локальным уточнением (до ×2, если бюджет ОЗУ позволяет) базовый шаг
+        // остаётся в пределах dielLimit × 2.
         QVariantMap diel = tunnel;
         diel[QStringLiteral("shape")] = QStringLiteral("box");
         diel[QStringLiteral("sizeX")] = 8.0;
@@ -2372,12 +2372,12 @@ int main(int argc, char* argv[])
         dielParams[QStringLiteral("objects")] = QVariantList{diel};
         const QVariantMap dielGrid = backend.suggestGrid(dielParams);
         const double lambda = 300.0 / 500.0;
-        const double dielLimit = lambda / (10.0 * std::sqrt(80.0));
+        const double dielLimit = lambda / (6.0 * std::sqrt(80.0));
         const bool dielOk =
             dielGrid.value(QStringLiteral("objectRefined")).toBool() &&
             std::abs(dielGrid.value(QStringLiteral("objectStepLimit")).toDouble() - dielLimit) <
                 1.0e-9 &&
-            dielGrid.value(QStringLiteral("dy")).toDouble() <= dielLimit * 4.0 + 1.0e-9 &&
+            dielGrid.value(QStringLiteral("dy")).toDouble() <= dielLimit * 2.0 + 1.0e-9 &&
             dielGrid.value(QStringLiteral("note"))
                 .toString()
                 .contains(QStringLiteral("разрешением объекта"));
@@ -2386,6 +2386,20 @@ int main(int argc, char* argv[])
                       << dielGrid.value(QStringLiteral("objectStepLimit")).toDouble()
                       << ", ожидалось " << dielLimit << ", note="
                       << dielGrid.value(QStringLiteral("note")).toString().toStdString() << '\n';
+            ++failures;
+        }
+
+        // «Черновик» согласует делитель с качеством: λ/(4·n) вместо λ/(6·n).
+        QVariantMap dielDraftParams = dielParams;
+        dielDraftParams[QStringLiteral("quality")] = QStringLiteral("draft");
+        const QVariantMap dielDraftGrid = backend.suggestGrid(dielDraftParams);
+        const double draftLimit = lambda / (4.0 * std::sqrt(80.0));
+        if (std::abs(dielDraftGrid.value(QStringLiteral("objectStepLimit")).toDouble() -
+                     draftLimit) > 1.0e-9 ||
+            dielDraftGrid.value(QStringLiteral("dy")).toDouble() > draftLimit * 2.0 + 1.0e-9) {
+            std::cout << "grid:    FAIL «Черновик» не согласовал предел диэлектрика: limit="
+                      << dielDraftGrid.value(QStringLiteral("objectStepLimit")).toDouble()
+                      << ", ожидалось " << draftLimit << '\n';
             ++failures;
         }
     }

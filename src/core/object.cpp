@@ -400,7 +400,7 @@ ObjectRefinement planSingleObjectRefinement(const SolverConfig& cfg, const Objec
         return out;
 
     const double lambda = kSpeedOfLight / std::max(cfg.frequencyHz, 1.0e-9);
-    const double limit = objectResolvingStepLimit(g, lambda);
+    const double limit = objectResolvingStepLimit(g, lambda, cfg.grid.qualityDiv);
     double req = 1.0;
     if (std::isfinite(limit) && limit > 0.0 && hmax > limit)
         req = std::max(req, hmax / limit);
@@ -412,10 +412,11 @@ ObjectRefinement planSingleObjectRefinement(const SolverConfig& cfg, const Objec
     if (need <= 1)
         return out;
 
-    // Не больше четырёх раз по каждой оси: выше начинают расти и число
-    // ячеек, и время SOR, а нужное разрешение разумнее получить базовой
-    // сеткой. Фактический фактор дополнительно ограничивается памятью.
-    constexpr int kMaxRefineScale = 4;
+    // Не больше двух раз по каждой оси: этого достаточно, чтобы разрешить
+    // стенку и диэлектрик при базовой сетке, согласованной с качеством, а
+    // рост числа ячеек в 4 раза (а не в 16) сохраняет расчёт практичным.
+    // Фактический фактор дополнительно ограничивается памятью.
+    constexpr int kMaxRefineScale = 2;
     int s = std::min(need, kMaxRefineScale);
     const long long baseCells =
         static_cast<long long>(cfg.grid.ny) * static_cast<long long>(cfg.grid.nz);
@@ -467,7 +468,7 @@ ObjectRefinement planObjectRefinement(const SolverConfig& cfg,
     // Один уточнённый блок используется на всех объектах, поэтому фактор
     // общий — максимальный из требуемых. Проверка пределов та же, что для
     // одиночного объекта (см. planSingleObjectRefinement).
-    constexpr int kMaxRefineScale = 4;
+    constexpr int kMaxRefineScale = 2;
     int s = std::min(out.requiredScale, kMaxRefineScale);
     const long long baseCells =
         static_cast<long long>(cfg.grid.ny) * static_cast<long long>(cfg.grid.nz);
@@ -710,31 +711,49 @@ double objectCurvatureRadiusAlongX(const ObjectGeometry& g)
     return std::numeric_limits<double>::infinity();
 }
 
-double objectResolvingStepLimit(const ObjectGeometry& g, double lambda)
+double objectResolvingStepLimit(const ObjectGeometry& g, double lambda, double qualityDiv)
 {
     if (!g.enabled)
         return std::numeric_limits<double>::infinity();
     double limit = std::numeric_limits<double>::infinity();
     if (!g.opaque) {
-        // Внутри диэлектрика длина волны λ/n: шаг должен быть не больше
-        // λ/(10·n). n берётся по модулю комплексной ε, чтобы потери тоже
-        // учитывались в оценке длины волны.
+        // Внутри диэлектрика поперечный масштаб сжимается в n раз, но
+        // требовать всегда 10 точек на λ/n избыточно: в параксиальной и
+        // широкоугольной области поперечная длина волны длиннее, а тонкая
+        // стенка вообще не успевает набрать многомодовый резонанс. Поэтому
+        // делитель согласован с выбранным качеством сетки (4/6/8, не выше
+        // 10 у «Точной»): черновик не уточняет εr=4 на 1 ГГц до ×4.
+        // n берётся по модулю комплексной ε, чтобы потери тоже учитывались.
         const Complex eps = g.n2minus1 + Complex(1.0, 0.0);
         const double n = std::sqrt(std::max(std::abs(eps), 1.0e-12));
-        limit = std::min(limit, lambda / (10.0 * n));
+        const double div = std::clamp(qualityDiv > 0.0 ? qualityDiv : 6.0, 4.0, 8.0);
+        limit = std::min(limit, lambda / (div * n));
     }
-    // Геометрическое разрешение: хотя бы 8 ячеек по меньшему поперечному
+    // Геометрическое разрешение: хотя бы 6 ячеек по меньшему поперечному
     // размеру объекта. Это нужно и непрозрачной маске, чтобы её граница не
-    // была ступенькой в одну ячейку; у тоннеля дополнительно учитывается
-    // толщина стен и свода.
+    // была ступенькой в одну ячейку (2×2 подвыборки фракции достаточно);
+    // у тоннеля дополнительно учитывается толщина стен и свода. Для тонкой
+    // стенки этот предел сам становится определяющим вместо λ/(k·n).
     const double extY = g.maxY - g.minY;
     const double extZ = g.maxZ - g.minZ;
     double minExt = std::min(extY, extZ);
     if (g.shape == ObjectShape::Tunnel)
         minExt = std::min(minExt, g.wallThickness);
     if (minExt > 1.0e-9)
-        limit = std::min(limit, minExt / 8.0);
+        limit = std::min(limit, minExt / 6.0);
     return limit;
+}
+
+double objectAxialStepLimit(const ObjectGeometry& g, double lambda)
+{
+    if (!g.enabled || g.opaque)
+        return std::numeric_limits<double>::infinity();
+    const double dm = std::abs(g.n2minus1);
+    if (!(dm > 1.0e-12) || !(lambda > 0.0))
+        return std::numeric_limits<double>::infinity();
+    constexpr double kMaxPhaseRad = 0.5;
+    // k0·|n²−1|/2 · dx ≤ kMaxPhaseRad, k0 = 2π/λ.
+    return kMaxPhaseRad * lambda / (kPi * dm);
 }
 
 double objectFraction(const ObjectGeometry& g, double x, double y, double h, double zPrime,

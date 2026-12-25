@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <memory>
 #include <thread>
 #include <vector>
 
@@ -380,6 +381,11 @@ void filterPmlCheckerboard(std::vector<Complex>& u, int ny, int nz, int pmlW,
 // переиспользуем их между шагами по X, а не выделяем заново. Наборов
 // рабочих буферов — по одному на поток; их число задаёт maxWorkers и не
 // меняется, даже если потоков на ходу стало меньше или больше.
+// Геометрический multigrid-предобусловливатель; определение в
+// solver_mg.cpp, здесь только непрозрачная ссылка для переиспользования
+// между шагами.
+class MgWorkspace;
+
 struct SorScratch {
     int maxWorkers = 0;
     std::vector<Complex> cpZ;
@@ -410,6 +416,7 @@ struct SorScratch {
     // Заполняется в sorStep для сбора источников отражённых проходов
     // (Δf = max(0, f_curr − f_prev)); размер — ny×nz.
     std::vector<float> objectFrac;
+    std::shared_ptr<MgWorkspace> mg;
 };
 
 // Один шаг Кранка-Николсона с продольно-строчной релаксацией (line SOR).

@@ -953,6 +953,15 @@ bool FieldBackend::configFromParams(const QVariantMap& params, pwe::SolverConfig
     }
     cfg.grid.dy = paramDouble(params, "dy", 0.10);
     cfg.grid.dz = paramDouble(params, "dz", 0.10);
+    // Качество поперечной сетки нужно ядру, чтобы согласовать требование к
+    // диэлектрику объекта: λ/(4·n), λ/(6·n) или λ/(8·n) вместо всегда
+    // λ/(10·n). Значение по умолчанию — «обычная».
+    {
+        const QString quality = paramString(params, "quality", QStringLiteral("normal"));
+        cfg.grid.qualityDiv = (quality == QStringLiteral("fine"))    ? 10.0
+                              : (quality == QStringLiteral("draft")) ? 4.0
+                                                                     : 6.0;
+    }
 
     // x0/xMax и список срезов нужны уже для проверки памяти: каждый срез —
     // копия поля размером с сетку, поэтому он входит в тот же бюджет.
@@ -1810,7 +1819,7 @@ QVariantMap FieldBackend::suggestGrid(const QVariantMap& params) const
 
     // Разрешение самого объекта: тонкая стенка тоннеля и длина волны λ/n
     // внутри диэлектрика должны попадать на сетку. Внутри объекта решатель
-    // сам уплотняет поперечную сетку до ×4 (planObjectRefinement), поэтому
+    // сам уплотняет поперечную сетку до ×2 (planObjectRefinement), поэтому
     // базовой сетке достаточно шага objectStepLimit * refineScale, где
     // refineScale — максимальный доступный фактор (1, 2 или 4) в бюджете ОЗУ.
     // Иначе диэлектрик с высоким εr на ГГц раздувал бы всю трассу до
@@ -1823,13 +1832,13 @@ QVariantMap FieldBackend::suggestGrid(const QVariantMap& params) const
         const pwe::ObjectGeometry gobj = pwe::prepareObject(oc, terrainCfg, freqHz);
         if (!gobj.enabled || !(gobj.maxX > 0.0 && gobj.minX < xMax))
             continue;
-        const double limit = pwe::objectResolvingStepLimit(gobj, lambda);
+        const double limit = pwe::objectResolvingStepLimit(gobj, lambda, q.gridDiv);
         if (std::isfinite(limit) && limit > 0.0)
             objectStepLimit = std::min(objectStepLimit, limit);
     }
 
     auto maxRefineForGrid = [&](int baseNy, int baseNz) {
-        for (int cand : {4, 2}) {
+        for (int cand : {2}) {
             const long long fny = static_cast<long long>(baseNy) * cand;
             const long long fnz = static_cast<long long>(baseNz) * cand;
             const long long baseCells =
@@ -1846,7 +1855,7 @@ QVariantMap FieldBackend::suggestGrid(const QVariantMap& params) const
     const double baseDzTarget = dzTarget;
     int plannedObjectRefine = 1;
     if (std::isfinite(objectStepLimit)) {
-        // Начальная оценка с максимальным фактором ×4 (если он в принципе
+        // Начальная оценка с максимальным фактором ×2 (если он в принципе
         // влезает в бюджет ОЗУ хотя бы на минимальной сетке 16×16).
         plannedObjectRefine = maxRefineForGrid(16, 16);
         const double globalLimit = objectStepLimit * static_cast<double>(plannedObjectRefine);
@@ -1961,7 +1970,7 @@ QVariantMap FieldBackend::suggestGrid(const QVariantMap& params) const
 
     GridPlan grid = planGrid(dyTarget, dzTarget, dxTarget);
 
-    // Если после планирования базовой сетки локальное автоуточнение ×4 не
+    // Если после планирования базовой сетки локальное автоуточнение ×2 не
     // влезает в бюджет памяти (например, из-за большой ширины области),
     // снижаем ожидаемый фактор до доступного (×2 или ×1) и пересчитываем.
     if (std::isfinite(objectStepLimit) && plannedObjectRefine > 1) {
@@ -2397,7 +2406,7 @@ QVariantMap FieldBackend::advise(const QVariantMap& params) const
             const pwe::ObjectGeometry gobj = pwe::prepareObject(oc, cfg.terrain, cfg.frequencyHz);
             if (!gobj.enabled)
                 continue;
-            const double limit = pwe::objectResolvingStepLimit(gobj, lambda);
+            const double limit = pwe::objectResolvingStepLimit(gobj, lambda, cfg.grid.qualityDiv);
             if (std::isfinite(limit) && limit > 0.0)
                 objectStepLimit = std::min(objectStepLimit, limit);
         }

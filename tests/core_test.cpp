@@ -2035,6 +2035,32 @@ void runObject()
         check(tref.scale >= 2, "Объект: тонкая стенка тоннеля требует уточнения сетки",
               "scale=" + std::to_string(tref.scale));
 
+        // Предел поперечного шага согласован с качеством сетки: для εr=4
+        // черновик требует λ/(4·n), обычная λ/(6·n), точная λ/(8·n), а не
+        // всегда λ/(10·n). Геометрия даёт minExt/6.
+        ObjectConfig dielObj = oc;
+        dielObj.enabled = true;
+        dielObj.opaque = false;
+        dielObj.epsR = 4.0;
+        dielObj.sigma = 0.0;
+        const ObjectGeometry gd = prepareObject(dielObj, flat, freq);
+        const double lam = kSpeedOfLight / freq;
+        const double nDiel = 2.0;
+        const double l4 = objectResolvingStepLimit(gd, lam, 4.0);
+        const double l6 = objectResolvingStepLimit(gd, lam, 6.0);
+        const double l10 = objectResolvingStepLimit(gd, lam, 10.0);
+        check(std::abs(l4 - lam / (4.0 * nDiel)) < 1.0e-12 &&
+                  std::abs(l6 - lam / (6.0 * nDiel)) < 1.0e-12 &&
+                  std::abs(l10 - lam / (8.0 * nDiel)) < 1.0e-12,
+              "Объект: делитель λ/n согласован с качеством сетки",
+              "l4=" + std::to_string(l4) + ", l6=" + std::to_string(l6) +
+                  ", l10=" + std::to_string(l10));
+        const double axial = objectAxialStepLimit(gd, lam);
+        const double expectedAxial = lam / (2.0 * kPi * std::abs(gd.n2minus1));
+        check(std::abs(axial - expectedAxial) < 1.0e-12,
+              "Объект: шаг по X в диэлектрике ограничен набегом фазы 0.5 рад",
+              "axial=" + std::to_string(axial));
+
         // Привязка к рельефу в точке центра.
         TerrainConfig bump;
         bump.kind = TerrainKind::GaussianBump;
@@ -2395,8 +2421,8 @@ void runObject()
         SolverConfig cfg = baseConfig();
         cfg.grid.ny = 32;
         cfg.grid.nz = 32;
-        cfg.grid.dy = 0.8;
-        cfg.grid.dz = 0.8;
+        cfg.grid.dy = 0.4;
+        cfg.grid.dz = 0.4;
         cfg.frequencyHz = 1.0e8;
         cfg.dx = 0.4;
         cfg.xMax = 60.0;
@@ -2418,18 +2444,18 @@ void runObject()
         cfg.object.sigma = 0.0;
         const long long baseCells = 32LL * 32LL;
 
-        // Без ограничения: нужен фактор 4 (λ/(10·n) при dy=dz=0.8).
+        // Без ограничения: нужен фактор 2 (λ/(6·n) при dy=dz=0.4 и epsR=2).
         const SolverResult full = PweSolver().run(cfg);
-        check(full.ok && full.objectRefineFactor == 4 && !full.objectRefineLimited &&
+        check(full.ok && full.objectRefineFactor == 2 && !full.objectRefineLimited &&
                   full.objectRefineSteps >= 5,
-              "Авто-сетка: объект уточняет сетку ×4 и возвращается на базовую",
+              "Авто-сетка: объект уточняет сетку ×2 и возвращается на базовую",
               "ok=" + std::to_string(full.ok ? 1 : 0) +
                   ", factor=" + std::to_string(full.objectRefineFactor) +
                   ", steps=" + std::to_string(full.objectRefineSteps) + ", err=" + full.error);
         if (full.ok && full.slices.size() == 2) {
             check(full.slices[0].ny == 32 - 2 * 4 && full.slices[0].nz == 32 - 4 &&
-                      std::abs(full.slices[0].dy - 0.8) < 1.0e-12 &&
-                      std::abs(full.slices[0].dz - 0.8) < 1.0e-12,
+                      std::abs(full.slices[0].dy - 0.4) < 1.0e-12 &&
+                      std::abs(full.slices[0].dz - 0.4) < 1.0e-12,
                   "Авто-сетка: срезы остаются на базовой сетке");
             bool finite = true;
             for (double v : full.slices[1].values)
@@ -2437,14 +2463,14 @@ void runObject()
             check(finite, "Авто-сетка: поле после выхода с объекта конечно");
         }
 
-        // Предел памяти позволяет только ×2: фактор урезан, предупреждение
+        // Предел памяти не вмещает ×2: фактор урезан до ×1, предупреждение
         // (objectRefineLimited) выставлено.
         SolverConfig cap = cfg;
-        cap.maxCells = baseCells + 4LL * baseCells;
+        cap.maxCells = baseCells + 2LL * baseCells;
         const SolverResult capped = PweSolver().run(cap);
-        check(capped.ok && capped.objectRefineFactor == 2 && capped.objectRefineLimited &&
-                  capped.objectRefineSteps >= 5,
-              "Авто-сетка: предел памяти ограничивает фактор до ×2",
+        check(capped.ok && capped.objectRefineFactor == 1 && capped.objectRefineLimited &&
+                  capped.objectRefineSteps == 0,
+              "Авто-сетка: предел памяти отключает уточнение ×2",
               "factor=" + std::to_string(capped.objectRefineFactor) +
                   ", limited=" + std::to_string(capped.objectRefineLimited ? 1 : 0) +
                   ", steps=" + std::to_string(capped.objectRefineSteps));
@@ -2460,13 +2486,13 @@ void runObject()
                   ", steps=" + std::to_string(notFit.objectRefineSteps));
 
         // Геометрическое разрешение работает и для непрозрачного объекта:
-        // поперечник 1.6 м на шаге 0.8 м — это 2 ячейки, нужно ×4.
+        // поперечник 1.6 м на шаге 0.4 м — около 2.7 ячейки, нужно ×2.
         SolverConfig opq = cfg;
         opq.object.opaque = true;
         opq.object.sizeY = 1.6;
         opq.object.sizeZ = 1.6;
         const SolverResult opqRes = PweSolver().run(opq);
-        check(opqRes.ok && opqRes.objectRefineFactor == 4 && !opqRes.objectRefineLimited,
+        check(opqRes.ok && opqRes.objectRefineFactor == 2 && !opqRes.objectRefineLimited,
               "Авто-сетка: мелкий непрозрачный объект тоже уточняет сетку",
               "factor=" + std::to_string(opqRes.objectRefineFactor) + ", err=" + opqRes.error);
     }
