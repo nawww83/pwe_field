@@ -13,6 +13,8 @@
 #include "solver.hpp"
 
 #include <algorithm>
+#include <cmath>
+#include <complex>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -651,6 +653,330 @@ void runCornerStudy(double xMax = 90.0)
         std::fflush(stdout);
     }
 }
+// Верификация расчёта с объектом «Шар»: дифракция непрозрачного шара
+// (формула Бабине/Френеля для круглого диска при плоской волне) и отражение
+// от шара (геометрическая оптика: выпуклое зеркало радиуса a). Широкоугольная
+// коррекция и два прохода (прямой и обратный) включены. Падающая волна —
+// практически плоская: угловая ширина ДН меньше шага по поперечной
+// пространственной частоте, поэтому в спектре остаётся только центральная
+// гармоника ky = kz = 0.
+struct SphereSample {
+    double y = 0.0;
+    double z = 0.0;
+    double fieldDb = -1.0e300;
+    double refDb = -1.0e300;
+    double fDb = -1.0e300;
+};
+
+SphereSample sampleSlice(const pwe::FieldSlice& s, double y, double z)
+{
+    SphereSample out;
+    const int j = static_cast<int>(std::lround((y - s.yMin) / s.dy));
+    const int m = static_cast<int>(std::lround((z - s.zMin) / s.dz));
+    if (j < 0 || j >= s.ny || m < 0 || m >= s.nz)
+        return out;
+    out.y = s.yMin + j * s.dy;
+    out.z = s.zMin + m * s.dz;
+    const size_t idx = static_cast<size_t>(j) * s.nz + static_cast<size_t>(m);
+    out.fieldDb = s.values[idx];
+    out.refDb = s.refDb.empty() ? -1.0e300 : s.refDb[idx];
+    out.fDb = out.fieldDb - out.refDb;
+    return out;
+}
+
+// Поле за непрозрачным круглым диском радиуса a при плоской волне вдоль X
+// в приближении Френеля (Бабине: U_диск = U_своб − U_отверстие).
+// Возвращает 20·log10|U_диск/U_своб| в точке на расстоянии zObs за диском
+// на поперечном расстоянии rho от оси.
+double opaqueDiskFresnelDb(double a, double zObs, double rho, double k0, double lambda)
+{
+    const int n = 4000;
+    const double dr = a / n;
+    std::complex<double> integral(0.0, 0.0);
+    for (int i = 0; i < n; ++i) {
+        const double r = (i + 0.5) * dr;
+        const double phase = k0 * r * r / (2.0 * zObs);
+        const double j0 = std::cyl_bessel_j(0.0, k0 * r * rho / zObs);
+        const double w = r * dr * j0;
+        integral += w * std::complex<double>(std::cos(phase), std::sin(phase));
+    }
+    const std::complex<double> prefactor =
+        std::exp(std::complex<double>(0.0, k0 * rho * rho / (2.0 * zObs))) *
+        (2.0 * pwe::kPi / std::complex<double>(0.0, lambda * zObs));
+    const std::complex<double> uAperture = prefactor * integral;
+    const std::complex<double> disk = std::complex<double>(1.0, 0.0) - uAperture;
+    return 20.0 * std::log10(std::max(std::abs(disk), 1.0e-30));
+}
+
+// Точное скалярное поле за непрозрачным («мягким», граничное условие Дирихле)
+// шаром радиуса a при плоской волне вдоль X — ряд Ми по сферическим
+// гармоникам. Возвращает 20·log10|ψ_total| на расстоянии zObs за центром шара
+// на поперечном расстоянии rho от оси (|ψ_inc| = 1).
+double sphereSoftMieDb(double a, double zObs, double rho, double k0)
+{
+    const double r = std::hypot(zObs, rho);
+    const double cosTheta = zObs / r;
+    const double ka = k0 * a;
+    const double kr = k0 * r;
+    const unsigned lmax = static_cast<unsigned>(std::ceil(kr)) + 80;
+    const unsigned lmaxSphere =
+        std::min(lmax, static_cast<unsigned>(std::ceil(ka + 4.0 * std::cbrt(ka) + 10.0)));
+
+    std::vector<double> jSphere(lmaxSphere + 1), ySphere(lmaxSphere + 1);
+    std::vector<std::complex<double>> ratio(lmaxSphere + 1);
+    for (unsigned l = 0; l <= lmaxSphere; ++l) {
+        jSphere[l] = std::sph_bessel(l, ka);
+        ySphere[l] = std::sph_neumann(l, ka);
+        const std::complex<double> h(jSphere[l], ySphere[l]);
+        ratio[l] =
+            h == std::complex<double>(0.0, 0.0) ? std::complex<double>(0.0, 0.0) : jSphere[l] / h;
+    }
+
+    // P_l(cosθ) по рекуррентной формуле Лежандра.
+    std::vector<double> legendre(lmax + 1);
+    legendre[0] = 1.0;
+    if (lmax >= 1)
+        legendre[1] = cosTheta;
+    for (unsigned l = 2; l <= lmax; ++l) {
+        legendre[l] = ((2.0 * l - 1.0) * cosTheta * legendre[l - 1] -
+                       static_cast<double>(l - 1) * legendre[l - 2]) /
+                      static_cast<double>(l);
+    }
+
+    std::complex<double> total(0.0, 0.0);
+    std::complex<double> il(1.0, 0.0);
+    for (unsigned l = 0; l <= lmax; ++l) {
+        const double jr = std::sph_bessel(l, kr);
+        const double yr = std::sph_neumann(l, kr);
+        const std::complex<double> hr(jr, yr);
+        const std::complex<double> hPart =
+            l <= lmaxSphere ? ratio[l] * hr : std::complex<double>(0.0, 0.0);
+        total += static_cast<double>(2 * l + 1) * il * legendre[l] *
+                 (std::complex<double>(jr, 0.0) - hPart);
+        il *= std::complex<double>(0.0, 1.0);
+    }
+    return 20.0 * std::log10(std::max(std::abs(total), 1.0e-30));
+}
+
+void runSphereStudy()
+{
+    pwe::SolverConfig base = baseConfig();
+    // λ ≈ 0.6 м, сетка 512×512 с шагом λ/10: шар R = 1 м занимает ~17 ячеек
+    // по радиусу, рабочая область 30.72×30.72 м; PML 48 узлов (2.88 м).
+    base.frequencyHz = 5.0e8;
+    base.grid.ny = 512;
+    base.grid.nz = 512;
+    base.grid.dy = 0.06;
+    base.grid.dz = 0.06;
+    base.xMax = 37.0;
+    base.dx = 0.5;
+    base.autoPml = false;
+    base.pmlWidth = 48;
+    base.pmlStrength = 8.0;
+
+    const double lambda = 299792458.0 / base.frequencyHz;
+    const double k0 = 2.0 * pwe::kPi / lambda;
+    const double radius = 1.0;
+    const double xCenter = 10.0;
+    const double zCenter = 0.5 * base.grid.nz * base.grid.dz;
+    // Угловая ширина ДН много меньше шага dky/k0 ≈ 1.68°: в спектре только ky=kz=0.
+    const double beamDeg = 0.05;
+    const std::vector<double> diffractionX = {25.0, 30.0, 35.0};
+    const std::vector<double> reflectionL = {2.0, 4.0, 5.0, 6.0, 8.0};
+
+    base.antenna.height = zCenter;
+    base.antenna.elevationDeg = 0.0;
+    base.antenna.azimuthDeg = 0.0;
+    base.antenna.beamWidthYDeg = beamDeg;
+    base.antenna.beamWidthZDeg = beamDeg;
+    base.terrain.kind = pwe::TerrainKind::Flat;
+    base.terrain.amplitude = 0.0;
+    base.wideAngle = true;
+    base.exactReference = true;
+    base.sorMaxIter = 80;
+    base.sorTol = 1.0e-5;
+    base.threads = 0;
+
+    base.sliceRanges = diffractionX;
+    for (double L : reflectionL) {
+        const double x0 = xCenter - radius - L;
+        for (int i = 0; i <= 8; ++i)
+            base.sliceRanges.push_back(x0 + i * lambda / 16.0);
+    }
+    std::sort(base.sliceRanges.begin(), base.sliceRanges.end());
+    base.sliceRanges.erase(std::unique(base.sliceRanges.begin(), base.sliceRanges.end()),
+                           base.sliceRanges.end());
+
+    const pwe::SolverResult freeRes = pwe::PweSolver().run(base);
+    if (!freeRes.ok) {
+        std::printf("Шар: свободный расчёт не удался: %s\n", freeRes.error.c_str());
+        return;
+    }
+
+    auto findSlice = [](const pwe::SolverResult& r, double x) -> const pwe::FieldSlice* {
+        for (const pwe::FieldSlice& s : r.slices)
+            if (std::abs(s.x - x) < 1.0e-6)
+                return &s;
+        return nullptr;
+    };
+
+    // Свободное поле против точного опорного: F должно быть около нуля.
+    for (double xObs : diffractionX) {
+        const pwe::FieldSlice* s = findSlice(freeRes, xObs);
+        if (!s)
+            continue;
+        std::printf("  свободный F x=%.0f:", xObs);
+        for (double y : {0.0, 1.0, 2.0, 3.0, 4.0, 5.0})
+            std::printf(" %.2f", sampleSlice(*s, y, zCenter).fDb);
+        std::printf("\n");
+    }
+
+    pwe::SolverConfig cfg = base;
+    cfg.object.enabled = true;
+    cfg.object.shape = pwe::ObjectShape::Sphere;
+    cfg.object.centerX = xCenter;
+    cfg.object.centerY = 0.0;
+    cfg.object.baseZ = zCenter - radius;
+    cfg.object.radius = radius;
+    cfg.object.opaque = true;
+    cfg.object.reflectionPasses = 2;
+    const pwe::SolverResult res = pwe::PweSolver().run(cfg);
+    std::printf("\n=== Шар непрозрачный, R=%.1f м, x=%.1f м, λ=%.2f м, "
+                "широкоугольная + 2 прохода: %s ===\n",
+                radius, xCenter, lambda, res.ok ? "готово" : "ОШИБКА");
+    if (!res.ok) {
+        std::printf("  %s\n", res.error.c_str());
+        return;
+    }
+    std::printf("  время %.1f с, SOR %.1f, шагов %d, уточнение ×%d\n", res.elapsedSec,
+                res.avgSorIterations, res.steps, res.objectRefineFactor);
+
+    // Дифракция за шаром: профиль вдоль Y на высоте центра.
+    for (double xObs : diffractionX) {
+        const pwe::FieldSlice* s = findSlice(res, xObs);
+        if (!s)
+            continue;
+        const double zObs = xObs - xCenter;
+        const pwe::FieldSlice* sf = findSlice(freeRes, xObs);
+        std::printf("  дифракция x=%.0f (z=%.0f м):\n", xObs, zObs);
+        std::printf("    %6s %10s %10s %10s %10s %10s %10s\n", "y,м", "F числ.,дБ", "F своб.,дБ",
+                    "F Ми,дБ", "разн.Ми", "F Френель", "разн.Фр.");
+        for (double y : {0.0, 1.0, 2.0, 3.0, 4.0, 5.0}) {
+            const SphereSample smp = sampleSlice(*s, y, zCenter);
+            const double freeF = sf ? sampleSlice(*sf, y, zCenter).fDb : 0.0;
+            const double numCorr = smp.fDb - freeF;
+            const double rho = std::hypot(smp.y, smp.z - zCenter);
+            const double mie = sphereSoftMieDb(radius, zObs, rho, k0);
+            const double fresnel = opaqueDiskFresnelDb(radius, zObs, y, k0, lambda);
+            std::printf("    %6.1f %10.2f %10.2f %10.2f %10.2f %10.2f %10.2f\n", y, smp.fDb, freeF,
+                        mie, numCorr - mie, fresnel, numCorr - fresnel);
+        }
+    }
+
+    // Отражение перед шаром: на оси ищем амплитуду и фазу отражённой волны
+    // по интерференции с прямым полем на срезе.
+    // u_отр/u_своб = C·e^{−2ikx}, где для плоской волны и выпуклого зеркала
+    // |C| = |R|·a/(2L+a) и arg C = arg(R) + 2k·x_front.
+    auto reportReflection = [&](const pwe::SolverResult& r, const std::complex<double>& refl,
+                                const char* label) {
+        const double xFront = xCenter - radius;
+        double expectedPhase = std::arg(refl) + 2.0 * k0 * xFront;
+        while (expectedPhase > pwe::kPi)
+            expectedPhase -= 2.0 * pwe::kPi;
+        while (expectedPhase < -pwe::kPi)
+            expectedPhase += 2.0 * pwe::kPi;
+        std::printf("  отражение %s (R = %.3f + %.3fi, |R| = %.3f):\n", label, refl.real(),
+                    refl.imag(), std::abs(refl));
+        std::printf("    %6s %10s %10s %10s %10s\n", "L,м", "|ρ| числ.", "|ρ| ГО", "фаза числ.",
+                    "фаза ГО");
+        for (double L : reflectionL) {
+            const double x0 = xFront - L;
+            // r² = |u_total|²/|u_free|² = 1 + |C|² + 2 Re(C e^{−2ikx}).
+            // Берём 9 отсчётов на период λ/2 и подгоняем синусоиду МНК.
+            double sum1 = 0.0, sumC = 0.0, sumS = 0.0;
+            double sumCC = 0.0, sumSS = 0.0, sumCS = 0.0;
+            double sumY = 0.0, sumYC = 0.0, sumYS = 0.0;
+            int n = 0;
+            for (int i = 0; i <= 8; ++i) {
+                const double x = x0 + i * lambda / 16.0;
+                const pwe::FieldSlice* sl = findSlice(r, x);
+                const pwe::FieldSlice* sf = findSlice(freeRes, x);
+                if (!sl || !sf)
+                    continue;
+                const SphereSample a = sampleSlice(*sl, 0.0, zCenter);
+                const SphereSample b = sampleSlice(*sf, 0.0, zCenter);
+                const double ratio = std::pow(10.0, (a.fieldDb - b.fieldDb) / 20.0);
+                const double yv = ratio * ratio;
+                const double ph = -2.0 * k0 * x;
+                const double c = std::cos(ph);
+                const double sn = std::sin(ph);
+                sum1 += 1.0;
+                sumC += c;
+                sumS += sn;
+                sumCC += c * c;
+                sumSS += sn * sn;
+                sumCS += c * sn;
+                sumY += yv;
+                sumYC += yv * c;
+                sumYS += yv * sn;
+                ++n;
+            }
+            if (n < 5)
+                continue;
+            // Решаем нормальные уравнения для y = a0 + aC cos + aS sin.
+            const double m[3][3] = {{sum1, sumC, sumS}, {sumC, sumCC, sumCS}, {sumS, sumCS, sumSS}};
+            const double rhs[3] = {sumY, sumYC, sumYS};
+            auto det3 = [](const double a[3][3]) {
+                return a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1]) -
+                       a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0]) +
+                       a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
+            };
+            const double d = det3(m);
+            double sol[3] = {0.0, 0.0, 0.0};
+            if (std::abs(d) > 1.0e-15) {
+                for (int col = 0; col < 3; ++col) {
+                    double mm[3][3];
+                    for (int rr = 0; rr < 3; ++rr)
+                        for (int c = 0; c < 3; ++c)
+                            mm[rr][c] = (c == col) ? rhs[rr] : m[rr][c];
+                    sol[col] = det3(mm) / d;
+                }
+            }
+            const double amp = 0.5 * std::hypot(sol[1], sol[2]);
+            const double phase = std::atan2(-sol[2], sol[1]);
+            const double expAmp = std::abs(refl) * radius / (2.0 * L + radius);
+            double phaseWrapped = phase;
+            while (phaseWrapped - expectedPhase > pwe::kPi)
+                phaseWrapped -= 2.0 * pwe::kPi;
+            while (phaseWrapped - expectedPhase < -pwe::kPi)
+                phaseWrapped += 2.0 * pwe::kPi;
+            std::printf("    %6.1f %10.4f %10.4f %10.3f %10.3f\n", L, amp, expAmp, phaseWrapped,
+                        expectedPhase);
+        }
+    };
+    reportReflection(res, std::complex<double>(-1.0, 0.0), "непрозрачный");
+
+    if (std::getenv("PWE_SPHERE_DIELECTRIC")) {
+        pwe::SolverConfig die = cfg;
+        die.object.opaque = false;
+        die.object.epsR = 4.0;
+        die.object.sigma = 0.0;
+        const pwe::SolverResult dieRes = pwe::PweSolver().run(die);
+        std::printf("\n=== Шар диэлектрический (εr=4), R=%.1f м, x=%.1f м, λ=%.2f м, "
+                    "широкоугольная + 2 прохода: %s ===\n",
+                    radius, xCenter, lambda, dieRes.ok ? "готово" : "ОШИБКА");
+        if (!dieRes.ok) {
+            std::printf("  %s\n", dieRes.error.c_str());
+            return;
+        }
+        std::printf("  время %.1f с, SOR %.1f, шагов %d, уточнение ×%d\n", dieRes.elapsedSec,
+                    dieRes.avgSorIterations, dieRes.steps, dieRes.objectRefineFactor);
+        const double n = 2.0;
+        reportReflection(dieRes, std::complex<double>((1.0 - n) / (1.0 + n), 0.0), "диэлектрик");
+    }
+    std::fflush(stdout);
+}
+
 // Насколько широкоугольная коррекция меняет результат на обычном сценарии:
 // поле (values) и множитель F, при одинаковом (точном) опорном поле.
 void runWideCompare(const pwe::SolverConfig& base)
@@ -866,6 +1192,11 @@ int main(int argc, char** argv)
 
     if (which == "reflect") {
         runReflectStudy();
+        return 0;
+    }
+
+    if (which == "sphere") {
+        runSphereStudy();
         return 0;
     }
 

@@ -479,7 +479,6 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
         // только объекты, которым нужен проход 3: их objectFrac заполняется
         // для сбора источников повторного отражения. На проходе 3 объектов нет.
         std::vector<ObjectGeometry> passObjects;
-        std::vector<float> prevObjectFrac;
         std::vector<bool> passTargetDone;
         // Сколько проходов дали вклад в каждый запрошенный срез: при
         // расходимости строим срезы только по реально достигнутым дальностям.
@@ -513,8 +512,6 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
             basePrev = baseCurr;
             active = &fineBlock;
             fineActive = true;
-            if (multiPass)
-                prevObjectFrac.assign(static_cast<size_t>(fineBlock.ny) * fineBlock.nz, 0.0f);
             {
                 std::ostringstream os;
                 os << "Решатель: уточнение сетки включено на x=" << passPhysX(x)
@@ -536,8 +533,6 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
             baseCurr = u;
             active = &baseBlock;
             fineActive = false;
-            if (multiPass)
-                prevObjectFrac.assign(static_cast<size_t>(baseBlock.ny) * baseBlock.nz, 0.0f);
             {
                 std::ostringstream os;
                 os << "Решатель: возврат на базовую сетку " << baseBlock.ny << "×" << baseBlock.nz
@@ -563,17 +558,30 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
             }
             return false;
         };
-        auto insideCurvedObject = [&](double xx) {
+        // Допустимый поворот нормали в пределах одного шага по X для
+        // искривлённого объекта. Для шара R шаг ограничен дугой, на которой
+        // нормаль поворачивается не более чем на этот угол:
+        //   R·(1 − cos θmax) ≈ R·θmax²/2.
+        // Для слабо искривлённых и плоских поверхностей ограничение не
+        // накладывается; снизу шаг ограничен λ/30, чтобы очень малые радиусы
+        // не дробили марш бесконечно.
+        constexpr double kCurvatureAnglePerStep = 0.22;
+        auto curvedStepLimit = [&](double xx) {
+            double limit = std::numeric_limits<double>::infinity();
             for (const ObjectGeometry& o : objects) {
+                if (!o.enabled || o.reflectionPasses <= passIndex)
+                    continue;
                 const auto [a, b] = localObjectSpan(o);
                 if (xx < a - epsX || xx >= b - epsX)
                     continue;
-                if (o.shape == ObjectShape::Sphere ||
-                    ((o.shape == ObjectShape::Box || o.shape == ObjectShape::Tunnel) &&
-                     std::abs(o.sinYaw) > 1.0e-6))
-                    return true;
+                const double radius = objectCurvatureRadiusAlongX(o);
+                if (!std::isfinite(radius) || !(radius > 0.0))
+                    continue;
+                double stepCurv = radius * (1.0 - std::cos(kCurvatureAnglePerStep));
+                stepCurv = std::max(stepCurv, res.wavelength / 30.0);
+                limit = std::min(limit, stepCurv);
             }
-            return false;
+            return limit;
         };
         // Шаги выравниваются по границам всех объектов (и в отражённых
         // проходах тоже) — так вход в объект не перескакивается одним шагом.
@@ -798,11 +806,11 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
 
                 const double xPrev = x;
                 double stepMax = std::min(dxStep, passSEnd - x);
-                // Внутри искривлённого/повёрнутого объекта при учёте
-                // отражений шаг по X не крупнее λ/6: нормаль и коэффициент
-                // отражения меняются вдоль границы плавно.
-                if (multiPass && insideCurvedObject(x))
-                    stepMax = std::min(stepMax, res.wavelength / 6.0);
+                // Внутри искривлённого объекта при учёте отражений шаг по X
+                // адаптивный: плоские грани идут номинальным шагом, а на
+                // дуге ограничиваем поворот нормали (см. curvedStepLimit).
+                if (multiPass)
+                    stepMax = std::min(stepMax, curvedStepLimit(x));
                 double step = std::min(stepHint, stepMax);
                 // Шаги выравниваются по границам объектов, чтобы переход
                 // сетки приходился точно на узел марша, а в многопроходном
@@ -903,107 +911,147 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
 
                 const double xMidLocal = x + 0.5 * step;
                 const double xMidPhys = passPhysX(xMidLocal);
-                const bool objectAtStep = sourceObjectAt(xMidPhys);
 
                 // Сбор источников для следующего (отражённого) прохода.
-                // Δf = max(0, f_curr − f_prev) по каждой ячейке: вход волны в
-                // объект учитывается один раз и не двоится на следующих шагах.
-                // Берём поле ДО шага (u) — это падающая волна на границе
-                // объекта; после шага внутри непрозрачной маски поле уже
-                // обнулено, и среднее (u+un)/2 занизило бы источник вдвое.
-                if (multiPass && passCollectNext && objectAtStep && passNextSources) {
+                // Источник привязывается к реальной точке пересечения луча
+                // (2×2 подвыборки ячейки) с границей объекта внутри шага:
+                // фаза 2k·x_s и нормаль берутся на поверхности, а не в
+                // середине шага X. Так устраняется фазовая ошибка квантования
+                // границы по шагам марша (особенно заметная на сфере и
+                // косо повёрнутых объектах).
+                if (multiPass && passCollectNext && sourceObjectAt(xMidPhys) && passNextSources) {
                     const int bNy = blk.ny;
                     const int bNz = blk.nz;
+                    const double dy = blk.dy;
+                    const double dz = blk.dz;
                     const size_t cells = static_cast<size_t>(bNy) * static_cast<size_t>(bNz);
-                    const std::vector<float>& fracNow = blk.scratch.objectFrac;
-                    if (fracNow.size() == cells) {
-                        if (prevObjectFrac.size() != cells)
-                            prevObjectFrac.assign(cells, 0.0f);
-                        std::vector<Complex> src(cells, Complex(0.0, 0.0));
-                        bool anyDelta = false;
-                        // Фаза инъекции: для прямого прохода (1→2) xInj —
-                        // физическая координата; для обратного (2→3) локальная
-                        // координата прохода даёт xInj = x_max − s.
-                        const double xInjPhys = passPhysX(xMidLocal);
-                        const Complex phaseFactor =
-                            (passIndex == 1)
-                                ? reflectionPhaseForwardToBackward(k0, cfg.xMax, xInjPhys)
-                                : reflectionPhaseBackwardToForward(k0, cfg.xMax, xInjPhys);
-                        // Направление падения: прямой проход идёт вдоль +x,
-                        // обратный (passIndex == 2) — вдоль −x. Условие
-                        // cosθ = −(n·s) > 0 на обратном проходе отбирает
-                        // грани с n_x > 0, обращённые навстречу обратной
-                        // волне; иначе отражение ошибочно собиралось бы с
-                        // передней стенки (n_x < 0), от которой волна уходит.
-                        const Vec3 incidentDir =
-                            passBackward ? Vec3{-1.0, 0.0, 0.0} : Vec3{1.0, 0.0, 0.0};
-                        for (int j = 0; j < bNy; ++j) {
-                            const double y = (j - bNy / 2) * blk.dy;
+                    const double xStartPhys = passPhysX(x);
+                    const double xEndPhys = passPhysX(x + step);
+                    const double stepLo = std::min(xStartPhys, xEndPhys);
+                    const double stepHi = std::max(xStartPhys, xEndPhys);
+                    const double stepWidth = std::max(stepHi - stepLo, 1.0e-12);
+                    // Внутри одного шага поля источник может лежать в разных
+                    // точках X. Раскладываем его по подслоям с шагом не крупнее
+                    // λ/24, чтобы и фаза, и координата впрыска в обратном
+                    // проходе соответствовали реальной границе.
+                    const int subCount = std::clamp(
+                        static_cast<int>(std::ceil(stepWidth / (res.wavelength / 24.0))), 1, 8);
+                    std::vector<std::vector<Complex>> srcSub(static_cast<size_t>(subCount));
+                    std::vector<double> binWeight(static_cast<size_t>(subCount), 0.0);
+                    std::vector<double> binXWeight(static_cast<size_t>(subCount), 0.0);
+                    std::vector<bool> binUsed(static_cast<size_t>(subCount), false);
+                    const double oy = 0.25 * dy;
+                    const double oz = 0.25 * dz;
+                    const Vec3 incidentDir =
+                        passBackward ? Vec3{-1.0, 0.0, 0.0} : Vec3{1.0, 0.0, 0.0};
+                    const double centerJ = static_cast<double>(bNy / 2);
+                    for (const ObjectGeometry& obj : objects) {
+                        if (!obj.enabled || obj.reflectionPasses <= passIndex)
+                            continue;
+                        if (stepHi < obj.minX - epsX || stepLo > obj.maxX + epsX)
+                            continue;
+                        const int jMin = std::max(
+                            1, static_cast<int>(std::ceil(centerJ + (obj.minY - oy) / dy)));
+                        const int jMax = std::min(
+                            bNy - 2, static_cast<int>(std::floor(centerJ + (obj.maxY + oy) / dy)));
+                        if (jMin > jMax)
+                            continue;
+                        for (int j = jMin; j <= jMax; ++j) {
+                            const double y = (j - bNy / 2) * dy;
                             const double h = blk.hNode[static_cast<size_t>(j)];
-                            const size_t row = static_cast<size_t>(j) * bNz;
-                            for (int m = 0; m < bNz; ++m) {
+                            const double zBottom =
+                                obj.terrainFoundation ? (h + obj.terrainGapM) : obj.minZ;
+                            const double zTop = obj.terrainFoundation ? obj.zTop : obj.maxZ;
+                            const int mMin =
+                                std::max(0, static_cast<int>(std::ceil((zBottom - h - oz) / dz)));
+                            const int mMax = std::min(
+                                bNz - 2, static_cast<int>(std::floor((zTop - h + oz) / dz)));
+                            if (mMin > mMax)
+                                continue;
+                            const size_t row = static_cast<size_t>(j) * static_cast<size_t>(bNz);
+                            for (int m = mMin; m <= mMax; ++m) {
                                 const size_t idx = row + static_cast<size_t>(m);
-                                const double curr = static_cast<double>(fracNow[idx]);
-                                const double prev = static_cast<double>(prevObjectFrac[idx]);
-                                if (curr == 0.0 && prev == 0.0)
-                                    continue;
-                                // До прихода волны (нулевое поле) долю не
-                                // запоминаем: иначе пройденный с нулём объём
-                                // объекта «съест» Δf на входе отражённой волны.
+                                // До прихода волны (нулевое поле) источник не
+                                // создаём: отражённый проход ещё не дошёл сюда.
                                 if (std::norm(u[idx]) == 0.0)
                                     continue;
-                                const double df = std::max(0.0, curr - prev);
-                                prevObjectFrac[idx] = static_cast<float>(curr);
-                                if (df <= 0.0)
-                                    continue;
-                                const double z = h + m * blk.dz;
-                                // У нескольких объектов берём тот, чья доля в
-                                // этой ячейке максимальна (у перекрытия — один
-                                // источник с нормалью доминирующей поверхности).
-                                const ObjectGeometry* srcObject = nullptr;
-                                double bestFrac = 0.0;
-                                for (const ObjectGeometry& o : objects) {
-                                    if (o.reflectionPasses <= passIndex)
-                                        continue;
-                                    if (xMidPhys < o.minX || xMidPhys > o.maxX)
-                                        continue;
-                                    const double f = objectFraction(o, xMidPhys, y, h, m * blk.dz,
-                                                                    blk.dy, blk.dz);
-                                    if (f > bestFrac) {
-                                        bestFrac = f;
-                                        srcObject = &o;
+                                const double z = h + m * dz;
+                                for (int iy = 0; iy < 2; ++iy) {
+                                    const double ys = y + (iy == 0 ? -oy : oy);
+                                    for (int iz = 0; iz < 2; ++iz) {
+                                        const double zs = z + (iz == 0 ? -oz : oz);
+                                        const std::vector<ObjectXInterval> intervals =
+                                            objectXIntervals(obj, ys, zs, h);
+                                        for (const ObjectXInterval& iv : intervals) {
+                                            double xHit = 0.0;
+                                            if (!passBackward) {
+                                                // Шаг идёт по +X: вход — левая
+                                                // граница интервала. Шаг полуоткрытый
+                                                // [stepLo, stepHi), поэтому общая
+                                                // граница шагов учитывается один раз.
+                                                if (iv.x0 < stepLo - epsX || iv.x0 >= stepHi - epsX)
+                                                    continue;
+                                                xHit = std::clamp(iv.x0, stepLo, stepHi);
+                                            } else {
+                                                // Шаг идёт по −X: вход — правая
+                                                // граница интервала, шаг (stepLo, stepHi].
+                                                if (iv.x1 <= stepLo + epsX || iv.x1 > stepHi + epsX)
+                                                    continue;
+                                                xHit = std::clamp(iv.x1, stepLo, stepHi);
+                                            }
+                                            const Vec3 nrm = objectNormal(obj, xHit, ys, zs, h);
+                                            const Complex refl = objectReflectionCoeff(
+                                                obj, cfg.polarization, nrm, incidentDir);
+                                            if (std::norm(refl) == 0.0)
+                                                continue;
+                                            const Complex phaseFactor =
+                                                (passIndex == 1)
+                                                    ? reflectionPhaseForwardToBackward(k0, cfg.xMax,
+                                                                                       xHit)
+                                                    : reflectionPhaseBackwardToForward(k0, cfg.xMax,
+                                                                                       xHit);
+                                            const Complex val =
+                                                (0.25 * refl * u[idx]) * phaseFactor;
+                                            if (std::norm(val) > 0.0) {
+                                                const int b = std::clamp(
+                                                    static_cast<int>((xHit - stepLo) / stepWidth *
+                                                                     subCount),
+                                                    0, subCount - 1);
+                                                if (srcSub[b].empty())
+                                                    srcSub[b].assign(cells, Complex(0.0, 0.0));
+                                                srcSub[b][idx] += val;
+                                                binUsed[b] = true;
+                                                const double w = std::abs(val);
+                                                binWeight[b] += w;
+                                                binXWeight[b] += w * xHit;
+                                            }
+                                        }
                                     }
                                 }
-                                if (!srcObject)
-                                    continue;
-                                const Vec3 nrm = objectNormal(*srcObject, xMidPhys, y, z, h);
-                                const Complex refl = objectReflectionCoeff(
-                                    *srcObject, cfg.polarization, nrm, incidentDir);
-                                const Complex val = (df * refl * u[idx]) * phaseFactor;
-                                if (std::norm(val) > 0.0) {
-                                    src[idx] = val;
-                                    anyDelta = true;
-                                }
                             }
                         }
-                        if (anyDelta) {
-                            SourceLayer layer;
-                            layer.injectS = cfg.xMax - xMidLocal;
-                            if (stepOnFine) {
-                                // Источник с тонкой границы объекта переносим
-                                // на базовую сетку консервативным усреднением:
-                                // спектральное обрезание давало звон Гиббса по
-                                // всей плоскости на уровне −40…−50 дБ.
-                                downsampleSourceConservative(src, fineBlock.ny, fineBlock.nz,
-                                                             layer.field, baseBlock.ny,
-                                                             baseBlock.nz);
-                            } else {
-                                layer.field = std::move(src);
-                            }
-                            smoothSourceField(layer.field, baseBlock.ny, baseBlock.nz);
-                            zeroFieldEdges(layer.field, baseBlock.ny, baseBlock.nz);
-                            passNextSources->push_back(std::move(layer));
+                    }
+                    for (int b = 0; b < subCount; ++b) {
+                        if (!binUsed[b] || srcSub[b].empty())
+                            continue;
+                        SourceLayer layer;
+                        const double middle = stepLo + (b + 0.5) * stepWidth / subCount;
+                        const double xLayerPhys =
+                            binWeight[b] > 0.0 ? binXWeight[b] / binWeight[b] : middle;
+                        layer.injectS = passBackward ? xLayerPhys : (cfg.xMax - xLayerPhys);
+                        if (stepOnFine) {
+                            // Источник с тонкой границы объекта переносим
+                            // на базовую сетку консервативным усреднением:
+                            // спектральное обрезание давало звон Гиббса по
+                            // всей плоскости на уровне −40…−50 дБ.
+                            downsampleSourceConservative(srcSub[b], fineBlock.ny, fineBlock.nz,
+                                                         layer.field, baseBlock.ny, baseBlock.nz);
+                        } else {
+                            layer.field = std::move(srcSub[b]);
                         }
+                        smoothSourceField(layer.field, baseBlock.ny, baseBlock.nz);
+                        zeroFieldEdges(layer.field, baseBlock.ny, baseBlock.nz);
+                        passNextSources->push_back(std::move(layer));
                     }
                 }
 
@@ -1304,9 +1352,6 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                     }
                 }
             }
-            if (multiPass)
-                prevObjectFrac.assign(
-                    static_cast<size_t>(baseBlock.ny) * static_cast<size_t>(baseBlock.nz), 0.0f);
             if (passIndex == 1) {
                 u = source.field;
             } else {

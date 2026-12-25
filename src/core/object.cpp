@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace pwe {
 namespace {
@@ -78,8 +79,7 @@ double tunnelOuterHeight(const ObjectGeometry& g)
 // жёсткое (w = z − zBase). С фундаментом низ в точке (x,y) равен
 // terrainH + terrainGapM, а наружный свод остаётся на горизонтальной
 // отметке zTop, поэтому по высоте сечение линейно сжимается/растягивается.
-bool tunnelLocalW(const ObjectGeometry& g, double z, double terrainH, double& w,
-                  double& zScale)
+bool tunnelLocalW(const ObjectGeometry& g, double z, double terrainH, double& w, double& zScale)
 {
     if (g.terrainFoundation) {
         const double outerHeight = tunnelOuterHeight(g);
@@ -96,8 +96,7 @@ bool tunnelLocalW(const ObjectGeometry& g, double z, double terrainH, double& w,
     return true;
 }
 
-bool pointInsideTunnel(const ObjectGeometry& g, double x, double y, double z,
-                       double terrainH)
+bool pointInsideTunnel(const ObjectGeometry& g, double x, double y, double z, double terrainH)
 {
     double u = 0.0;
     double v = 0.0;
@@ -480,6 +479,224 @@ ObjectRefinement planObjectRefinement(const SolverConfig& cfg,
     out.limited = (s < out.requiredScale);
     out.active = (s > 1);
     return out;
+}
+
+std::vector<ObjectXInterval> objectXIntervals(const ObjectGeometry& g, double y, double z,
+                                              double terrainH)
+{
+    std::vector<ObjectXInterval> out;
+    if (!g.enabled)
+        return out;
+
+    constexpr double eps = 1.0e-12;
+
+    // Пересечь интервал [tLo,tHi] с условием |c*t + d| <= H.
+    auto clipAbs = [&](double& tLo, double& tHi, double c, double d, double H) {
+        if (std::abs(c) <= 1.0e-14)
+            return std::abs(d) <= H + eps;
+        double a = (-H - d) / c;
+        double b = (H - d) / c;
+        if (a > b)
+            std::swap(a, b);
+        tLo = std::max(tLo, a);
+        tHi = std::min(tHi, b);
+        return tLo <= tHi + eps;
+    };
+
+    if (g.shape == ObjectShape::Sphere) {
+        const double dy = y - g.centerY;
+        const double dz = z - g.zBase; // для сферы zBase — центр по Z
+        const double rr = g.radius * g.radius - dy * dy - dz * dz;
+        if (rr < -eps * std::max(1.0, g.radius * g.radius))
+            return out;
+        const double half = std::sqrt(std::max(0.0, rr));
+        out.push_back(ObjectXInterval{g.centerX - half, g.centerX + half});
+        return out;
+    }
+
+    if (g.shape == ObjectShape::Box) {
+        const double zBottom = g.terrainFoundation ? (terrainH + g.terrainGapM) : g.zBase;
+        const double zTop = g.terrainFoundation ? g.zTop : (g.zBase + 2.0 * g.halfZ);
+        if (z < zBottom - eps || z > zTop + eps)
+            return out;
+
+        // В собственных осях: u = cosYaw·t + sinYaw·dv,
+        // v = −sinYaw·t + cosYaw·dv, где t = x − centerX.
+        double tLo = -std::numeric_limits<double>::infinity();
+        double tHi = std::numeric_limits<double>::infinity();
+        const double dv = y - g.centerY;
+        if (!clipAbs(tLo, tHi, g.cosYaw, g.sinYaw * dv, g.halfX))
+            return out;
+        if (!clipAbs(tLo, tHi, -g.sinYaw, g.cosYaw * dv, g.halfY))
+            return out;
+        if (!(tLo <= tHi + eps) || !std::isfinite(tLo) || !std::isfinite(tHi))
+            return out;
+
+        double x0 = g.centerX + tLo;
+        double x1 = g.centerX + tHi;
+        if (x1 < g.minX - eps || x0 > g.maxX + eps)
+            return out;
+        x0 = std::max(x0, g.minX);
+        x1 = std::min(x1, g.maxX);
+        if (x1 >= x0 - eps)
+            out.push_back(ObjectXInterval{std::min(x0, x1), std::max(x0, x1)});
+        return out;
+    }
+
+    if (g.shape == ObjectShape::Tunnel) {
+        double w = 0.0;
+        double zScale = 1.0;
+        if (!tunnelLocalW(g, z, terrainH, w, zScale) || w < -eps)
+            return out;
+        const double aO = tunnelHalfWidthAt(g, w, true);
+        if (aO < -eps)
+            return out;
+        const double outer = std::max(0.0, aO);
+        const double aI = tunnelHalfWidthAt(g, w, false);
+
+        // Сечение оболочки при фиксированном w: либо всё наружное сечение
+        // (выше внутреннего свода), либо две боковые стенки без просвета.
+        std::vector<std::pair<double, double>> vSpans;
+        if (aI <= eps) {
+            vSpans.push_back({-outer, outer});
+        } else {
+            const double inner = std::min(aI, outer);
+            if (outer > inner + eps) {
+                vSpans.push_back({-outer, -inner});
+                vSpans.push_back({inner, outer});
+            }
+        }
+        if (vSpans.empty())
+            return out;
+
+        // Ограничение по длине тоннеля: |u| <= halfX.
+        double tLo = -std::numeric_limits<double>::infinity();
+        double tHi = std::numeric_limits<double>::infinity();
+        const double dv = y - g.centerY;
+        if (!clipAbs(tLo, tHi, g.cosYaw, g.sinYaw * dv, g.halfX))
+            return out;
+
+        // В поперечном сечении v = −sinYaw·t + cosYaw·dv.
+        const double c = -g.sinYaw;
+        const double d = g.cosYaw * dv;
+        for (const auto& span : vSpans) {
+            double lo = tLo;
+            double hi = tHi;
+            if (std::abs(c) > 1.0e-14) {
+                double a = (span.first - d) / c;
+                double b = (span.second - d) / c;
+                if (a > b)
+                    std::swap(a, b);
+                lo = std::max(lo, a);
+                hi = std::min(hi, b);
+            } else if (d < span.first - eps || d > span.second + eps) {
+                continue;
+            }
+            if (!(lo <= hi + eps) || !std::isfinite(lo) || !std::isfinite(hi))
+                continue;
+            double x0 = std::max(g.minX, g.centerX + lo);
+            double x1 = std::min(g.maxX, g.centerX + hi);
+            if (x1 >= x0 - eps)
+                out.push_back(ObjectXInterval{std::min(x0, x1), std::max(x0, x1)});
+        }
+
+        std::sort(out.begin(), out.end(),
+                  [](const ObjectXInterval& a, const ObjectXInterval& b) { return a.x0 < b.x0; });
+        std::vector<ObjectXInterval> merged;
+        for (const ObjectXInterval& iv : out) {
+            if (!merged.empty() && iv.x0 <= merged.back().x1 + 1.0e-9)
+                merged.back().x1 = std::max(merged.back().x1, iv.x1);
+            else
+                merged.push_back(iv);
+        }
+        return merged;
+    }
+
+    // Форма без аналитической ветки: численная страховка по objectContains.
+    // Для сложных объектов желательно добавить точную ветку выше.
+    constexpr int kSamples = 128;
+    if (!(g.maxX > g.minX))
+        return out;
+    auto inside = [&](double x) {
+        return objectContains(g, x, y, z, terrainH);
+    };
+    double xPrev = g.minX;
+    bool inPrev = inside(xPrev);
+    double enterOpen = g.minX;
+    bool open = inPrev;
+    for (int i = 1; i <= kSamples; ++i) {
+        const double xCurr = g.minX + (g.maxX - g.minX) * static_cast<double>(i) / kSamples;
+        const bool inCurr = inside(xCurr);
+        if (!inPrev && inCurr) {
+            double a = xPrev;
+            double b = xCurr;
+            for (int k = 0; k < 48; ++k) {
+                const double mid = 0.5 * (a + b);
+                if (inside(mid))
+                    b = mid;
+                else
+                    a = mid;
+            }
+            enterOpen = b;
+            open = true;
+        } else if (inPrev && !inCurr) {
+            double a = xPrev;
+            double b = xCurr;
+            for (int k = 0; k < 48; ++k) {
+                const double mid = 0.5 * (a + b);
+                if (inside(mid))
+                    a = mid;
+                else
+                    b = mid;
+            }
+            if (open)
+                out.push_back(ObjectXInterval{enterOpen, b});
+            open = false;
+        }
+        xPrev = xCurr;
+        inPrev = inCurr;
+    }
+    if (open)
+        out.push_back(ObjectXInterval{enterOpen, g.maxX});
+    return out;
+}
+
+double objectCurvatureRadiusAlongX(const ObjectGeometry& g)
+{
+    if (!g.enabled)
+        return std::numeric_limits<double>::infinity();
+
+    if (g.shape == ObjectShape::Sphere)
+        return g.radius > 0.0 ? g.radius : std::numeric_limits<double>::infinity();
+
+    if (g.shape == ObjectShape::Box)
+        return std::numeric_limits<double>::infinity();
+
+    if (g.shape == ObjectShape::Tunnel) {
+        const double sinYaw = std::abs(g.sinYaw);
+        if (sinYaw <= 1.0e-6)
+            return std::numeric_limits<double>::infinity();
+        // Арочный свод — полуэллипс с полуосями a (по v) и b (по w).
+        // Минимальный радиус кривизны эллипса достигается в одной из вершин:
+        // min(a²/b, b²/a). При повороте тоннеля на угол yaw вдоль X
+        // поперечная координата меняется со скоростью |sinYaw|, поэтому
+        // эффективный радиус вдоль X равен R_сечения / |sinYaw|.
+        double minRadius = std::numeric_limits<double>::infinity();
+        auto considerArch = [&](double a, double b) {
+            if (!(a > 1.0e-12) || !(b > 1.0e-12))
+                return;
+            minRadius = std::min(minRadius, std::min(a * a / b, b * b / a));
+        };
+        const double aInner = 0.5 * g.archWidth;
+        const double bInner = g.archHeight;
+        considerArch(aInner, bInner);
+        considerArch(aInner + g.wallThickness, bInner + g.wallThickness);
+        if (!std::isfinite(minRadius) || !(minRadius > 0.0))
+            return std::numeric_limits<double>::infinity();
+        return minRadius / sinYaw;
+    }
+
+    return std::numeric_limits<double>::infinity();
 }
 
 double objectFraction(const ObjectGeometry& g, double x, double y, double h, double zPrime,

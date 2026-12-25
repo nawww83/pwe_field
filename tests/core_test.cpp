@@ -1901,6 +1901,10 @@ void runObject()
         check(objectContains(g, 90.0, 0.0, 3.0) && !objectContains(g, 90.0, 0.0, 6.5) &&
                   !objectContains(g, 80.0, 0.0, 3.0),
               "Объект: точка внутри/снаружи параллелепипеда");
+        const std::vector<ObjectXInterval> boxXi = objectXIntervals(g, 0.0, 3.0, 0.0);
+        check(boxXi.size() == 1 && std::abs(boxXi[0].x0 - 85.0) < 1.0e-9 &&
+                  std::abs(boxXi[0].x1 - 95.0) < 1.0e-9,
+              "Объект: интервал X параллелепипеда совпадает с гранями");
         const double fIn = objectFraction(g, 90.0, 0.0, 0.0, 3.0, 0.2, 0.2);
         const double fBase = objectFraction(g, 90.0, 0.0, 0.0, 0.0, 0.2, 0.2);
         const double fOut = objectFraction(g, 80.0, 0.0, 0.0, 3.0, 0.2, 0.2);
@@ -1918,6 +1922,10 @@ void runObject()
         check(objectContains(gr, 90.0, 3.0, 3.0) && !objectContains(gr, 93.0, 0.0, 3.0) &&
                   std::abs(gr.minX - 89.0) < 1.0e-9 && std::abs(gr.maxY - 5.0) < 1.0e-9,
               "Объект: поворот на 90° меняет оси местами");
+        const std::vector<ObjectXInterval> rotXi = objectXIntervals(gr, 3.0, 3.0, 0.0);
+        check(rotXi.size() == 1 && std::abs(rotXi[0].x0 - 89.0) < 1.0e-9 &&
+                  std::abs(rotXi[0].x1 - 91.0) < 1.0e-9,
+              "Объект: интервал X повёрнутого параллелепипеда");
 
         // Сфера: baseZ — высота нижней точки над рельефом.
         ObjectConfig sp;
@@ -1932,6 +1940,18 @@ void runObject()
                   objectContains(gs, 50.0, 10.0, 6.0) && objectContains(gs, 50.0, 10.0, 2.01) &&
                   !objectContains(gs, 50.0, 10.0, 1.99) && !objectContains(gs, 54.01, 10.0, 6.0),
               "Объект: геометрия сферы (низ на baseZ над рельефом)");
+        const std::vector<ObjectXInterval> sphXi = objectXIntervals(gs, 10.0, 6.0, 0.0);
+        const std::vector<ObjectXInterval> sphOff = objectXIntervals(gs, 12.0, 6.0, 0.0);
+        const double sphHalf = std::sqrt(16.0 - 4.0);
+        check(sphXi.size() == 1 && std::abs(sphXi[0].x0 - 46.0) < 1.0e-9 &&
+                  std::abs(sphXi[0].x1 - 54.0) < 1.0e-9 && sphOff.size() == 1 &&
+                  std::abs(sphOff[0].x0 - (50.0 - sphHalf)) < 1.0e-9 &&
+                  std::abs(sphOff[0].x1 - (50.0 + sphHalf)) < 1.0e-9,
+              "Объект: интервалы X сферы по хорде");
+        check(std::abs(objectCurvatureRadiusAlongX(gs) - 4.0) < 1.0e-12 &&
+                  !std::isfinite(objectCurvatureRadiusAlongX(g)) &&
+                  !std::isfinite(objectCurvatureRadiusAlongX(gr)),
+              "Объект: радиус кривизны сферы; плоские грани его не задают");
 
         // Тоннель: полая арочная оболочка постоянного сечения вдоль X.
         // a = 3, t = 0.5, H = 6, h_арки = 2.5 → пятa на 3.5, свод 6/6.5.
@@ -1956,6 +1976,13 @@ void runObject()
                   objectContains(gt, 50.0, 0.0, 7.2) && !objectContains(gt, 50.0, 0.0, 6.0) &&
                   !objectContains(gt, 60.1, 3.25, 2.0),
               "Объект: тоннель содержит оболочку и полый просвет");
+        const std::vector<ObjectXInterval> wallXi = objectXIntervals(gt, 3.25, 2.0, 0.0);
+        const std::vector<ObjectXInterval> voidXi = objectXIntervals(gt, 0.0, 3.0, 0.0);
+        check(wallXi.size() == 1 && std::abs(wallXi[0].x0 - 40.0) < 1.0e-9 &&
+                  std::abs(wallXi[0].x1 - 60.0) < 1.0e-9 && voidXi.empty(),
+              "Объект: интервал X тоннеля в стенке и в просвете");
+        check(!std::isfinite(objectCurvatureRadiusAlongX(gt)),
+              "Объект: тоннель вдоль X не требует дробления шага по кривизне");
         const Vec3 nOuterSide = objectNormal(gt, 50.0, 3.5, 2.0, 0.0);
         const Vec3 nInnerSide = objectNormal(gt, 50.0, 3.0, 2.0, 0.0);
         const Vec3 nOuterCrown = objectNormal(gt, 50.0, 0.0, 7.5, 0.0);
@@ -1984,6 +2011,22 @@ void runObject()
                   objectContains(gtr, 53.25, 2.0, 2.0) && !objectContains(gtr, 50.0, 2.0, 3.0) &&
                   !objectContains(gtr, 50.0, 10.1, 2.0),
               "Объект: поворот тоннеля на 90° направляет длину вдоль Y");
+        const std::vector<ObjectXInterval> trXi = objectXIntervals(gtr, 2.0, 2.0, 0.0);
+        check(trXi.size() == 2 && std::abs(trXi[0].x0 - 46.5) < 1.0e-9 &&
+                  std::abs(trXi[0].x1 - 47.0) < 1.0e-9 && std::abs(trXi[1].x0 - 53.0) < 1.0e-9 &&
+                  std::abs(trXi[1].x1 - 53.5) < 1.0e-9,
+              "Объект: повёрнутый тоннель даёт два интервала X (две стенки)");
+        const double tunnelR = objectCurvatureRadiusAlongX(gtr);
+        const double tunnelRExpected = std::min(9.0 / 2.5, 6.25 / 3.0);
+        ObjectConfig tc30 = tcRot;
+        tc30.yawDeg = 30.0;
+        const ObjectGeometry gt30 = prepareObject(tc30, flat, freq);
+        const double tunnelR30 = objectCurvatureRadiusAlongX(gt30);
+        const double sin30 = std::sin(30.0 * kPi / 180.0);
+        check(std::abs(tunnelR - tunnelRExpected) < 1.0e-9 &&
+                  std::abs(tunnelR30 - tunnelRExpected / sin30) < 1.0e-9,
+              "Объект: радиус кривизны повёрнутого тоннеля по минимальному радиусу арки",
+              "R90=" + std::to_string(tunnelR) + ", R30=" + std::to_string(tunnelR30));
 
         SolverConfig refineCfg = baseConfig();
         refineCfg.grid.dy = 0.1;
@@ -2054,30 +2097,25 @@ void runObject()
         const double hLowX = sampleTerrain(planeX, 47.0, 0.0).h;
         const double hHighX = sampleTerrain(planeX, 53.0, 0.0).h;
         const double lowBottom = hLowX + tc.baseZ;
-        const bool tunnelLowReg =
-            objectContains(gtSlope, 47.0, -3.25, lowBottom + 0.05, hLowX);
-        const bool tunnelLowFound =
-            objectContains(gtf, 47.0, -3.25, lowBottom + 0.05, hLowX);
-        const bool tunnelCrownFound =
-            objectContains(gtf, 53.0, 0.0, tunnelTop - 0.05, hHighX);
-        check(gtf.enabled && gtf.terrainFoundation &&
-                  std::abs(gtf.zTop - tunnelTop) < 1.0e-12 &&
+        const bool tunnelLowReg = objectContains(gtSlope, 47.0, -3.25, lowBottom + 0.05, hLowX);
+        const bool tunnelLowFound = objectContains(gtf, 47.0, -3.25, lowBottom + 0.05, hLowX);
+        const bool tunnelCrownFound = objectContains(gtf, 53.0, 0.0, tunnelTop - 0.05, hHighX);
+        check(gtf.enabled && gtf.terrainFoundation && std::abs(gtf.zTop - tunnelTop) < 1.0e-12 &&
                   std::abs(gtf.maxZ - tunnelTop) < 1.0e-12 &&
-                  gtf.minZ < hCenterX + tc.baseZ - 0.5 && !tunnelLowReg &&
-                  tunnelLowFound && tunnelCrownFound,
+                  gtf.minZ < hCenterX + tc.baseZ - 0.5 && !tunnelLowReg && tunnelLowFound &&
+                  tunnelCrownFound,
               "Объект: фундамент тоннеля следует рельефу, свод остаётся горизонтальным",
-              "minZ=" + std::to_string(gtf.minZ) + ", low=" +
-                  std::to_string(tunnelLowReg) + "/" + std::to_string(tunnelLowFound) +
-                  ", crown=" + std::to_string(tunnelCrownFound));
-        const Vec3 nTunnelSlope =
-            objectNormal(gtf, 47.0, -3.25, lowBottom + 1.0, hLowX);
+              "minZ=" + std::to_string(gtf.minZ) + ", low=" + std::to_string(tunnelLowReg) + "/" +
+                  std::to_string(tunnelLowFound) + ", crown=" + std::to_string(tunnelCrownFound));
+        const Vec3 nTunnelSlope = objectNormal(gtf, 47.0, -3.25, lowBottom + 1.0, hLowX);
         check(nTunnelSlope.y < -0.99 && std::abs(nTunnelSlope.z) < 1.0e-9,
               "Объект: нормаль боковой стенки тоннеля с фундаментом");
 
         ObjectConfig off = oc;
         off.enabled = false;
         const ObjectGeometry go = prepareObject(off, flat, freq);
-        check(!go.enabled && objectFraction(go, 90.0, 0.0, 0.0, 3.0, 0.2, 0.2) == 0.0,
+        check(!go.enabled && objectFraction(go, 90.0, 0.0, 0.0, 3.0, 0.2, 0.2) == 0.0 &&
+                  objectXIntervals(go, 0.0, 3.0, 0.0).empty(),
               "Объект: выключенный не занимает ячеек");
     }
 
