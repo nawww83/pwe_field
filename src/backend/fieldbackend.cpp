@@ -953,16 +953,6 @@ bool FieldBackend::configFromParams(const QVariantMap& params, pwe::SolverConfig
     }
     cfg.grid.dy = paramDouble(params, "dy", 0.10);
     cfg.grid.dz = paramDouble(params, "dz", 0.10);
-    // Качество поперечной сетки нужно ядру, чтобы согласовать требование к
-    // диэлектрику объекта: λ/(4·n), λ/(6·n) или λ/(8·n) вместо всегда
-    // λ/(10·n). Значение по умолчанию — «обычная».
-    {
-        const QString quality = paramString(params, "quality", QStringLiteral("normal"));
-        cfg.grid.qualityDiv = (quality == QStringLiteral("fine"))    ? 10.0
-                              : (quality == QStringLiteral("draft")) ? 4.0
-                                                                     : 6.0;
-    }
-
     // x0/xMax и список срезов нужны уже для проверки памяти: каждый срез —
     // копия поля размером с сетку, поэтому он входит в тот же бюджет.
     cfg.x0 = 0.0;
@@ -971,6 +961,24 @@ bool FieldBackend::configFromParams(const QVariantMap& params, pwe::SolverConfig
         parseSlices(paramString(params, "slices", QStringLiteral("40, 90, 180")), cfg.xMax);
 
     cfg.frequencyHz = paramDouble(params, "frequencyMHz", 1000.0) * 1.0e6;
+    // Качество поперечной сетки нужно ядру, чтобы согласовать требование к
+    // диэлектрику объекта: λ/(4·n), λ/(6·n) или λ/(8·n) вместо всегда
+    // λ/(10·n). Если передан явный ключ quality, берём его; иначе
+    // восстанавливаем из фактического шага λ / max(dy, dz), чтобы advise и
+    // решатель проверяли сетку тем же критерием, по которому её строила
+    // авто-сетка.
+    {
+        const QString quality = paramString(params, "quality", QString());
+        if (!quality.isEmpty()) {
+            cfg.grid.qualityDiv = (quality == QStringLiteral("fine"))    ? 10.0
+                                  : (quality == QStringLiteral("draft")) ? 4.0
+                                                                         : 6.0;
+        } else if (cfg.frequencyHz > 0.0 && std::max(cfg.grid.dy, cfg.grid.dz) > 0.0) {
+            const double lam = pwe::kSpeedOfLight / cfg.frequencyHz;
+            const double actualDiv = lam / std::max(cfg.grid.dy, cfg.grid.dz);
+            cfg.grid.qualityDiv = (actualDiv >= 8.0) ? 10.0 : (actualDiv >= 5.0) ? 6.0 : 4.0;
+        }
+    }
     // Рефракция через эффективный радиус Земли: R_eff = k·R⊕.
     // 0 — плоская Земля, 4/3 — стандартная атмосфера.
     cfg.earthRadiusFactor = paramDouble(params, "earthRadiusFactor", 0.0);

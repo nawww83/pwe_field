@@ -2402,6 +2402,38 @@ int main(int argc, char* argv[])
                       << ", ожидалось " << draftLimit << '\n';
             ++failures;
         }
+
+        // Если ключ quality не передан (как в calcParams() Main.qml), качество
+        // восстанавливается из фактического шага dy/dz: черновичная сетка
+        // λ/4.3 даёт qualityDiv=4, поэтому advise не выводит ложное
+        // предупреждение по нормальному λ/6.
+        QVariantMap inferred = dielParams;
+        inferred.remove(QStringLiteral("quality"));
+        inferred[QStringLiteral("ny")] = 1024;
+        inferred[QStringLiteral("nz")] = 512;
+        inferred[QStringLiteral("dy")] = 0.0629;
+        inferred[QStringLiteral("dz")] = 0.0702;
+        inferred[QStringLiteral("frequencyMHz")] = 1000.0;
+        inferred[QStringLiteral("xMax")] = 180.0;
+        QVariantMap inferredObj = diel;
+        inferredObj[QStringLiteral("epsR")] = 4.0;
+        inferredObj[QStringLiteral("sigma")] = 0.001;
+        inferredObj[QStringLiteral("sizeX")] = 30.0;
+        inferredObj[QStringLiteral("centerX")] = 90.0;
+        inferredObj[QStringLiteral("centerY")] = 0.0;
+        inferred[QStringLiteral("objects")] = QVariantList{inferredObj};
+        const QVariantMap inferredAdvice = backend.advise(inferred);
+        if (inferredAdvice.value(QStringLiteral("objectWarning")).toBool() ||
+            inferredAdvice.value(QStringLiteral("objectInfo")).toString().isEmpty()) {
+            std::cout << "grid:    FAIL без ключа quality advise не восстановил качество из "
+                         "шага: warning="
+                      << inferredAdvice.value(QStringLiteral("objectWarning")).toBool() << ", note="
+                      << inferredAdvice.value(QStringLiteral("objectNote")).toString().toStdString()
+                      << ", info="
+                      << inferredAdvice.value(QStringLiteral("objectInfo")).toString().toStdString()
+                      << '\n';
+            ++failures;
+        }
     }
 
     // Контуры объектов в срезе: тоннель даёт замкнутый контур оболочки
