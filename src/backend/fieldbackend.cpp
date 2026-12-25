@@ -57,8 +57,8 @@ constexpr double kBytesPerSliceCell = 12.0;
 // Предел числа срезов: защищает от патологических строк в поле ввода и от
 // того, чтобы копии полей вытеснили память, отведённую под саму сетку.
 constexpr int kMaxSlices = 32;
-constexpr int kHardMaxNy = 2048;
-constexpr int kHardMaxNz = 1024;
+constexpr int kHardMaxNy = 8192;
+constexpr int kHardMaxNz = 4096;
 
 // Версия формата файла сеанса. Растёт, только если меняется смысл полей;
 // незнакомые ключи при чтении просто игнорируются, поэтому старые файлы
@@ -895,7 +895,8 @@ FieldBackend::FieldBackend(QObject* parent)
         const int cap = axisCapFromBudget(budgetCells, kHardMaxNy);
         m_maxNy = std::min(kHardMaxNy, cap);
         m_maxNz = std::min(kHardMaxNz, cap);
-        m_maxCells = static_cast<long long>(m_maxNy) * m_maxNz;
+        m_maxCells = static_cast<long long>(
+            std::min(budgetCells, static_cast<double>(kHardMaxNy) * kHardMaxNz * 2.0));
 
         m_memoryNote =
             QStringLiteral("Предел по памяти: до %1 × %2 (%3 млн ячеек, ≈ %4 при ~%5 Б/ячейку")
@@ -917,7 +918,7 @@ FieldBackend::FieldBackend(QObject* parent)
     } else {
         m_maxNy = kHardMaxNy;
         m_maxNz = kHardMaxNz;
-        m_maxCells = static_cast<long long>(kHardMaxNy) * kHardMaxNz;
+        m_maxCells = 2LL * kHardMaxNy * kHardMaxNz;
         m_memoryNote =
             QStringLiteral("Предел по памяти: до %1 × %2 (объём ОЗУ определить не удалось)")
                 .arg(m_maxNy)
@@ -1808,10 +1809,12 @@ QVariantMap FieldBackend::suggestGrid(const QVariantMap& params) const
     }
 
     // Разрешение самого объекта: тонкая стенка тоннеля и длина волны λ/n
-    // внутри диэлектрика должны попадать на сетку. Иначе вся нагрузка
-    // ложится на внутреннее автоуточнение решателя (ограниченное ×4), и при
-    // слишком грубом базовом шаге точность падает. Ограничиваем целевые шаги
-    // той же величиной, что использует planSingleObjectRefinement.
+    // внутри диэлектрика должны попадать на сетку. Внутри объекта решатель
+    // сам уплотняет поперечную сетку до ×4 (planObjectRefinement), поэтому
+    // базовой сетке достаточно шага objectStepLimit * refineScale, где
+    // refineScale — максимальный доступный фактор (1, 2 или 4) в бюджете ОЗУ.
+    // Иначе диэлектрик с высоким εr на ГГц раздувал бы всю трассу до
+    // 2048×1024 и упирался в потолок отсчётов, не набирая ширину/высоту.
     double objectStepLimit = std::numeric_limits<double>::infinity();
     const double freqHz = frequencyMHz * 1.0e6;
     for (const pwe::ObjectConfig& oc : sgObjects) {
@@ -1824,15 +1827,32 @@ QVariantMap FieldBackend::suggestGrid(const QVariantMap& params) const
         if (std::isfinite(limit) && limit > 0.0)
             objectStepLimit = std::min(objectStepLimit, limit);
     }
-    const double objectDyBefore = dyTarget;
-    const double objectDzBefore = dzTarget;
+
+    auto maxRefineForGrid = [&](int baseNy, int baseNz) {
+        for (int cand : {4, 2}) {
+            const long long fny = static_cast<long long>(baseNy) * cand;
+            const long long fnz = static_cast<long long>(baseNz) * cand;
+            const long long baseCells =
+                static_cast<long long>(baseNy) * static_cast<long long>(baseNz);
+            if (fny <= m_maxNy && fnz <= m_maxNz &&
+                (m_maxCells <= 0 || baseCells + fny * fnz <= m_maxCells)) {
+                return cand;
+            }
+        }
+        return 1;
+    };
+
+    const double baseDyTarget = dyTarget;
+    const double baseDzTarget = dzTarget;
+    int plannedObjectRefine = 1;
     if (std::isfinite(objectStepLimit)) {
-        dyTarget = std::min(dyTarget, objectStepLimit);
-        dzTarget = std::min(dzTarget, objectStepLimit);
+        // Начальная оценка с максимальным фактором ×4 (если он в принципе
+        // влезает в бюджет ОЗУ хотя бы на минимальной сетке 16×16).
+        plannedObjectRefine = maxRefineForGrid(16, 16);
+        const double globalLimit = objectStepLimit * static_cast<double>(plannedObjectRefine);
+        dyTarget = std::min(baseDyTarget, globalLimit);
+        dzTarget = std::min(baseDzTarget, globalLimit);
     }
-    const bool objectRefined =
-        std::isfinite(objectStepLimit) &&
-        (dyTarget < objectDyBefore - 1.0e-12 || dzTarget < objectDzBefore - 1.0e-12);
 
     constexpr double kPi = 3.14159265358979323846;
     constexpr double kDeg = kPi / 180.0;
@@ -1894,9 +1914,10 @@ QVariantMap FieldBackend::suggestGrid(const QVariantMap& params) const
     // Размеры сетки: степень двойки не меньше желаемого числа узлов.
     auto countFor = [](double span, double step, int maxCount) {
         const double raw = std::ceil(span / step - 1.0e-9);
-        const int wanted =
-            static_cast<int>(std::clamp(std::isfinite(raw) ? raw : 4096.0, 16.0, 4096.0));
         const int lo = std::min(16, maxCount);
+        const double upper = static_cast<double>(std::max(maxCount, 16));
+        const int wanted =
+            static_cast<int>(std::clamp(std::isfinite(raw) ? raw : upper, 16.0, upper));
         return std::clamp(nextPow2(wanted), lo, maxCount);
     };
 
@@ -1939,6 +1960,23 @@ QVariantMap FieldBackend::suggestGrid(const QVariantMap& params) const
     };
 
     GridPlan grid = planGrid(dyTarget, dzTarget, dxTarget);
+
+    // Если после планирования базовой сетки локальное автоуточнение ×4 не
+    // влезает в бюджет памяти (например, из-за большой ширины области),
+    // снижаем ожидаемый фактор до доступного (×2 или ×1) и пересчитываем.
+    if (std::isfinite(objectStepLimit) && plannedObjectRefine > 1) {
+        const int actualRefine = maxRefineForGrid(grid.ny, grid.nz);
+        if (actualRefine < plannedObjectRefine) {
+            plannedObjectRefine = actualRefine;
+            const double globalLimit = objectStepLimit * static_cast<double>(plannedObjectRefine);
+            dyTarget = std::min(baseDyTarget, globalLimit);
+            dzTarget = std::min(baseDzTarget, globalLimit);
+            grid = planGrid(dyTarget, dzTarget, dxTarget);
+        }
+    }
+    const bool objectRefined =
+        std::isfinite(objectStepLimit) &&
+        (grid.dyTarget < baseDyTarget - 1.0e-12 || grid.dzTarget < baseDzTarget - 1.0e-12);
 
     // --- Уплотнение под крутой рельеф ---------------------------------
     // Геометрия луча и зона Френеля задают размер области, но не шаг по
@@ -2128,9 +2166,19 @@ QVariantMap FieldBackend::suggestGrid(const QVariantMap& params) const
     if (slopeRefined)
         note += QStringLiteral(" · шаг уплотнён под наклон рельефа (|h_x| ≤ %1, |h_y| ≤ %2)")
                     .arg(numfmt::number(slopes.maxSlopeX, 2), numfmt::number(slopes.maxSlopeY, 2));
-    if (objectRefined)
-        note += QStringLiteral(" · шаг ограничен разрешением объекта (≤ %1 м: толщина стен / λ/n)")
+    if (objectRefined) {
+        if (plannedObjectRefine > 1) {
+            note += QStringLiteral(" · шаг ограничен разрешением объекта (≤ %1 м на базовой сетке "
+                                   "с автоуточнением ×%2 до %3 м)")
+                        .arg(numfmt::number(objectStepLimit * plannedObjectRefine, 3))
+                        .arg(plannedObjectRefine)
+                        .arg(numfmt::number(objectStepLimit, 3));
+        } else {
+            note +=
+                QStringLiteral(" · шаг ограничен разрешением объекта (≤ %1 м: толщина стен / λ/n)")
                     .arg(numfmt::number(objectStepLimit, 3));
+        }
+    }
     if (reflectionFactor > 1.0) {
         note += QStringLiteral(" · отражения от объекта: %1 проход(а/ов), время ×%2")
                     .arg(reflectionPasses)
@@ -2353,8 +2401,9 @@ QVariantMap FieldBackend::advise(const QVariantMap& params) const
             if (std::isfinite(limit) && limit > 0.0)
                 objectStepLimit = std::min(objectStepLimit, limit);
         }
-        if (std::isfinite(objectStepLimit) &&
-            std::max(cfg.grid.dy, cfg.grid.dz) > objectStepLimit * (1.0 + 1.0e-9)) {
+        const double effectiveStep =
+            std::max(cfg.grid.dy, cfg.grid.dz) / std::max(1, a.objectAutoRefineFactor);
+        if (std::isfinite(objectStepLimit) && effectiveStep > objectStepLimit * (1.0 + 1.0e-9)) {
             QString text =
                 QStringLiteral("Сетка не разрешает объект: dy = %1 м, dz = %2 м крупнее "
                                "допустимого %3 м (толщина стен тоннеля / длина волны λ/n "
@@ -2520,9 +2569,10 @@ QVariantMap FieldBackend::gridInfo(double targetSpanY, double targetHeightZ, dou
 
     auto countFor = [](double span, double step, int maxCount) {
         const double raw = std::ceil(span / step - 1.0e-9);
-        const int wanted =
-            static_cast<int>(std::clamp(std::isfinite(raw) ? raw : 4096.0, 16.0, 4096.0));
         const int lo = std::min(16, maxCount);
+        const double upper = static_cast<double>(std::max(maxCount, 16));
+        const int wanted =
+            static_cast<int>(std::clamp(std::isfinite(raw) ? raw : upper, 16.0, upper));
         return std::clamp(nextPow2(wanted), lo, maxCount);
     };
 

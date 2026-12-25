@@ -1056,11 +1056,11 @@ int main(int argc, char* argv[])
             ++failures;
         }
 
-        // Цель 40 м при dy = 0.01 требует 4096 узлов, предел — 2048:
-        // фактическая ширина 20.48 м, значит должно быть предупреждение.
-        const QVariantMap capped = backend.gridInfo(40.0, 25.6, 0.01, 0.1, 16, false);
+        // Цель 100 м при dy = 0.01 требует 10000 узлов — больше любого
+        // аппаратного предела, значит должно быть предупреждение.
+        const QVariantMap capped = backend.gridInfo(100.0, 25.6, 0.01, 0.1, 16, false);
         const bool cappedOk = capped.value(QStringLiteral("ny")).toInt() == backend.maxNy() &&
-                              capped.value(QStringLiteral("spanY")).toDouble() < 40.0 &&
+                              capped.value(QStringLiteral("spanY")).toDouble() < 100.0 &&
                               !capped.value(QStringLiteral("warning")).toString().isEmpty();
         if (!cappedOk) {
             std::cout << "grid:    FAIL предел Ny не отмечен предупреждением: "
@@ -1069,15 +1069,15 @@ int main(int argc, char* argv[])
         }
 
         // Пределы сетки по памяти: степени двойки, не меньше 16 и не выше
-        // аппаратных 2048/1024; gridInfo их не превышает.
+        // аппаратных 8192/4096; gridInfo их не превышает.
         auto isPow2 = [](int v) {
             return v > 0 && (v & (v - 1)) == 0;
         };
         const int mny = backend.maxNy();
         const int mnz = backend.maxNz();
         const QVariantMap atCap = backend.gridInfo(1.0e6, 1.0e6, 1.0e-4, 1.0e-4, 16, false);
-        const bool limitsOk = isPow2(mny) && isPow2(mnz) && mny >= 16 && mnz >= 16 && mny <= 2048 &&
-                              mnz <= 1024 && gi.value(QStringLiteral("maxNy")).toInt() == mny &&
+        const bool limitsOk = isPow2(mny) && isPow2(mnz) && mny >= 16 && mnz >= 16 && mny <= 8192 &&
+                              mnz <= 4096 && gi.value(QStringLiteral("maxNy")).toInt() == mny &&
                               gi.value(QStringLiteral("maxNz")).toInt() == mnz &&
                               atCap.value(QStringLiteral("ny")).toInt() == mny &&
                               atCap.value(QStringLiteral("nz")).toInt() == mnz &&
@@ -1111,8 +1111,8 @@ int main(int argc, char* argv[])
         // без выделения массивов и без перехода в состояние «выполняется».
         FieldBackend probe;
         QVariantMap huge;
-        huge[QStringLiteral("ny")] = 4096;
-        huge[QStringLiteral("nz")] = 2048;
+        huge[QStringLiteral("ny")] = 16384;
+        huge[QStringLiteral("nz")] = 8192;
         huge[QStringLiteral("xMax")] = 10.0;
         huge[QStringLiteral("slices")] = QStringLiteral("10");
         probe.start(huge);
@@ -2300,7 +2300,10 @@ int main(int argc, char* argv[])
         }
     }
 
-    // Авто-сетка учитывает разрешение объекта: тонкую стенку тоннеля
+    // Авто-сетка учитывает разрешение объекта с поправкой на локальное
+    // автоуточнение (до ×4 внутри объекта в рамках бюджета памяти):
+    // базовая сетка не раздувается сверх нужного, но остаётся достаточно
+    // мелкой, чтобы после локального уточнения разрешить стенку тоннеля
     // (≥ 8 ячеек) и длину волны λ/n внутри диэлектрика.
     {
         QVariantMap gp;
@@ -2310,12 +2313,14 @@ int main(int argc, char* argv[])
         gp[QStringLiteral("beamWidthZDeg")] = 4.0;
         gp[QStringLiteral("antennaHeight")] = 10.0;
         gp[QStringLiteral("terrainKind")] = QStringLiteral("flat");
-        gp[QStringLiteral("quality")] = QStringLiteral("normal");
+        gp[QStringLiteral("quality")] = QStringLiteral("normal"); // λ/6 = 0.1 м
         gp[QStringLiteral("targetSpanY")] = 32.0;
         gp[QStringLiteral("targetHeightZ")] = 24.0;
         gp[QStringLiteral("pmlWidth")] = 8;
         gp[QStringLiteral("autoPml")] = 0;
 
+        // Тонкая стенка 0.12 м: 8 ячеек требуют 0.015 м; с автоуточнением ×4
+        // базовой сетке нужен шаг ≤ 0.06 м (< λ/6 = 0.1 м).
         QVariantMap tunnel;
         tunnel[QStringLiteral("enabled")] = true;
         tunnel[QStringLiteral("shape")] = QStringLiteral("tunnel");
@@ -2325,22 +2330,23 @@ int main(int argc, char* argv[])
         tunnel[QStringLiteral("tunnelHeight")] = 6.0;
         tunnel[QStringLiteral("archWidth")] = 4.0;
         tunnel[QStringLiteral("archHeight")] = 2.0;
-        tunnel[QStringLiteral("wallThickness")] = 0.5;
+        tunnel[QStringLiteral("wallThickness")] = 0.12;
         tunnel[QStringLiteral("opaque")] = true;
         tunnel[QStringLiteral("reflectionPasses")] = 1;
 
         QVariantMap thinWall = gp;
         thinWall[QStringLiteral("objects")] = QVariantList{tunnel};
         const QVariantMap thinGrid = backend.suggestGrid(thinWall);
-        const double wallLimit = 0.5 / 8.0;
-        const bool wallOk = thinGrid.value(QStringLiteral("objectRefined")).toBool() &&
-                            std::abs(thinGrid.value(QStringLiteral("objectStepLimit")).toDouble() -
-                                     wallLimit) < 1.0e-9 &&
-                            thinGrid.value(QStringLiteral("dy")).toDouble() <= wallLimit + 1.0e-9 &&
-                            thinGrid.value(QStringLiteral("dz")).toDouble() <= wallLimit + 1.0e-9 &&
-                            thinGrid.value(QStringLiteral("note"))
-                                .toString()
-                                .contains(QStringLiteral("разрешением объекта"));
+        const double wallLimit = 0.12 / 8.0;
+        const bool wallOk =
+            thinGrid.value(QStringLiteral("objectRefined")).toBool() &&
+            std::abs(thinGrid.value(QStringLiteral("objectStepLimit")).toDouble() - wallLimit) <
+                1.0e-9 &&
+            thinGrid.value(QStringLiteral("dy")).toDouble() <= wallLimit * 4.0 + 1.0e-9 &&
+            thinGrid.value(QStringLiteral("dz")).toDouble() <= wallLimit * 4.0 + 1.0e-9 &&
+            thinGrid.value(QStringLiteral("note"))
+                .toString()
+                .contains(QStringLiteral("разрешением объекта"));
         if (!wallOk) {
             std::cout << "grid:    FAIL тонкая стенка не ограничила авто-сетку: dy="
                       << thinGrid.value(QStringLiteral("dy")).toDouble()
@@ -2351,6 +2357,9 @@ int main(int argc, char* argv[])
             ++failures;
         }
 
+        // Диэлектрик εr = 80: λ/(10·n) ≈ 0.00671 м; с локальным уточнением
+        // (до ×4, если бюджет ОЗУ позволяет) базовый шаг остаётся в пределах
+        // dielLimit × 4.
         QVariantMap diel = tunnel;
         diel[QStringLiteral("shape")] = QStringLiteral("box");
         diel[QStringLiteral("sizeX")] = 8.0;
@@ -2364,12 +2373,14 @@ int main(int argc, char* argv[])
         const QVariantMap dielGrid = backend.suggestGrid(dielParams);
         const double lambda = 300.0 / 500.0;
         const double dielLimit = lambda / (10.0 * std::sqrt(80.0));
-        const bool dielOk = dielGrid.value(QStringLiteral("objectRefined")).toBool() &&
-                            std::abs(dielGrid.value(QStringLiteral("objectStepLimit")).toDouble() -
-                                     dielLimit) < 1.0e-9 &&
-                            dielGrid.value(QStringLiteral("note"))
-                                .toString()
-                                .contains(QStringLiteral("разрешением объекта"));
+        const bool dielOk =
+            dielGrid.value(QStringLiteral("objectRefined")).toBool() &&
+            std::abs(dielGrid.value(QStringLiteral("objectStepLimit")).toDouble() - dielLimit) <
+                1.0e-9 &&
+            dielGrid.value(QStringLiteral("dy")).toDouble() <= dielLimit * 4.0 + 1.0e-9 &&
+            dielGrid.value(QStringLiteral("note"))
+                .toString()
+                .contains(QStringLiteral("разрешением объекта"));
         if (!dielOk) {
             std::cout << "grid:    FAIL диэлектрик не ограничил авто-сетку: limit="
                       << dielGrid.value(QStringLiteral("objectStepLimit")).toDouble()

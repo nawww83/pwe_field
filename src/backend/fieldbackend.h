@@ -366,9 +366,9 @@ private:
     int m_pmlWidthUsed = 0;
 
     // Пределы сетки по памяти (определяются в конструкторе).
-    int m_maxNy = 2048;
-    int m_maxNz = 1024;
-    long long m_maxCells = 2048LL * 1024LL;
+    int m_maxNy = 8192;
+    int m_maxNz = 4096;
+    long long m_maxCells = 2LL * 8192LL * 4096LL;
     int m_objectReflectionPasses = 1;
     // Бюджет памяти в байтах: 0 — объём ОЗУ определить не удалось. Нужен,
     // чтобы учитывать память срезов поверх бюджета сетки.
