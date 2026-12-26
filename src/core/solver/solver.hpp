@@ -281,6 +281,9 @@ struct SolverAdvice {
     double maxAngleDeg = 0.0; // наибольший значимый угол к оси, °
     double phaseErrorDeg = 0.0; // накопленная фазовая ошибка за трассу, °
     double rayShiftM = 0.0; // поперечный снос луча из-за ошибки угла, м
+    // wideAngleNeeded — мягкая рекомендация: по углу луча/рельефу или
+    // из-за включённого крупного объекта в области расчёта; critical — только
+    // по фазовой ошибке/сносу луча.
     bool wideAngleNeeded = false;
     bool wideAngleCritical = false;
 

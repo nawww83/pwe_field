@@ -112,6 +112,14 @@ Window {
                             }
                         }
 
+                        // Масштаб вида не относится к параметрам расчёта:
+                        // переключать его можно и во время счёта.
+                        CheckBox {
+                            id: equalPlanScaleBox
+                            text: "Масштаб 1:1 в плане (X:Y)"
+                            checked: false
+                        }
+
                         Item { Layout.preferredHeight: 6 }
                     }
                 }
@@ -129,6 +137,7 @@ Window {
                     id: terrainView
                     anchors.fill: parent
                     anchors.margins: 1
+                    equalPlanScale: equalPlanScaleBox.checked
                     params: ({
                         "terrainKind": calcParams.terrainKind,
                         "terrainAmplitude": calcParams.terrainAmplitude,

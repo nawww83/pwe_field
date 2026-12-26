@@ -2355,14 +2355,32 @@ QVariantMap FieldBackend::advise(const QVariantMap& params) const
     // цветом, а не значком «не оптимально».
     QStringList info;
 
-    // Широкоугольная коррекция: угол за пределами параксиальной модели.
+    // Широкоугольная коррекция: угол за пределами параксиальной модели или
+    // крупный объект в области расчёта.
     if (a.wideAngleNeeded && !cfg.wideAngle) {
-        const QString phase = (a.phaseErrorDeg > 9999.0) ? QStringLiteral(">10 000")
-                                                         : numfmt::number(a.phaseErrorDeg, 0);
-        lines << QStringLiteral("Включите «Широкоугольную коррекцию»: угол до %1°, "
-                                "фазовая ошибка ≈ %2° за трассу.")
-                     .arg(numfmt::number(a.maxAngleDeg, 0), phase);
-    } else if (cfg.wideAngle && a.maxAngleDeg < 6.0) {
+        if (a.objectCount > 0 && a.maxAngleDeg < 15.0) {
+            lines << QStringLiteral(
+                         "Включите «Широкоугольную коррекцию»: объект в области расчёта "
+                         "создаёт дифракцию на гранях и поверхности и отражения под "
+                         "большими углами — коррекция нужна для точной фазы этих волн и "
+                         "также подавляет высокоугловые сеточные моды (угол луча до %1°).")
+                         .arg(numfmt::number(a.maxAngleDeg, 0));
+        } else {
+            const QString phase = (a.phaseErrorDeg > 9999.0)
+                                      ? QStringLiteral(">10 000")
+                                      : numfmt::number(a.phaseErrorDeg, 0);
+            QString text = QStringLiteral("Включите «Широкоугольную коррекцию»: угол до %1°, "
+                                          "фазовая ошибка ≈ %2° за трассу.")
+                               .arg(numfmt::number(a.maxAngleDeg, 0), phase);
+            if (a.objectCount > 0) {
+                text += QStringLiteral(
+                    " Дополнительно объект в области расчёта создаёт дифракцию на гранях и "
+                    "поверхности и отражения под большими углами, а коррекция подавляет "
+                    "высокоугловые сеточные моды.");
+            }
+            lines << text;
+        }
+    } else if (cfg.wideAngle && a.maxAngleDeg < 6.0 && a.objectCount == 0) {
         lines << QStringLiteral("«Широкоугольную коррекцию» можно выключить: угол до %1°, "
                                 "параксиальная модель здесь точна.")
                      .arg(numfmt::number(a.maxAngleDeg, 0));

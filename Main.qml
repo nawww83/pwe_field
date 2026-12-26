@@ -984,7 +984,8 @@ ApplicationWindow {
                 "rangeMin": backend.rangeMin,
                 "rangeMax": backend.rangeMax,
                 "sliceIndex": backend.sliceIndex,
-                "zAbsolute": backend.zAbsolute
+                "zAbsolute": backend.zAbsolute,
+                "equalAspect": fieldMap.equalAspect
             }
         }
     }
@@ -1022,6 +1023,7 @@ ApplicationWindow {
         backend.setDisplayRange(-40, 10)
         backend.setAutoRange(true)
         backend.setZAbsolute(false)
+        fieldMap.equalAspect = false
         // Сброс меняет входные параметры, но оставляет прежнюю карту; старые
         // предупреждения к ней больше не относятся.
         backend.clearRunHints()
@@ -1303,7 +1305,8 @@ ApplicationWindow {
             "rangeMin": sessionNumber(view.rangeMin, backend.rangeMin, -120, 300),
             "rangeMax": sessionNumber(view.rangeMax, backend.rangeMax, -120, 300),
             "sliceIndex": sessionInteger(view.sliceIndex, 0, 0, 1000),
-            "zAbsolute": view.zAbsolute === true
+            "zAbsolute": view.zAbsolute === true,
+            "equalAspect": view.equalAspect === true
         }
         applyPendingView(true)
 
@@ -1633,6 +1636,7 @@ ApplicationWindow {
             if (!v.autoRange)
                 backend.setDisplayRange(v.rangeMin, v.rangeMax)
             backend.setZAbsolute(v.zAbsolute === true)
+            fieldMap.equalAspect = v.equalAspect === true
             pendingView = { "sliceIndex": v.sliceIndex }
             syncViewControls()
             return
@@ -3876,6 +3880,28 @@ ApplicationWindow {
                                     ToolTip.delay: 400
                                     ToolTip.text: "Абсолютная высота Z от минимума рельефа всей поверхности. Поле поднято вместе с землёй, рельеф закрашен внизу карты; верх подрезан по минимальной высоте, поэтому поле есть во всех столбцах."
                                 }
+                            }
+
+                            // Одинаковый масштаб по Y и высоте (1:1): сечения
+                            // объектов и наклоны рельефа без искажения пропорций.
+                            Button {
+                                text: "1:1"
+                                font.pixelSize: 11
+                                implicitHeight: 28
+                                leftPadding: 10
+                                rightPadding: 10
+                                topPadding: 2
+                                bottomPadding: 2
+                                highlighted: fieldMap.equalAspect
+                                onClicked: fieldMap.equalAspect = !fieldMap.equalAspect
+
+                                HoverHandler {
+                                    id: mapEqualAspectHover
+                                    acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                                }
+                                ToolTip.visible: mapEqualAspectHover.hovered
+                                ToolTip.delay: 400
+                                ToolTip.text: "Одинаковый масштаб по Y и высоте (1:1): сохраняет истинные пропорции сечения объектов и наклонов рельефа"
                             }
 
                             // Пока курсор на сводке, вместо runInfo — координаты

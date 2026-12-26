@@ -302,6 +302,13 @@ SolverAdvice adviseSolver(const SolverConfig& cfg)
             adv.objectReflectionPasses = (maxPasses > 1) ? std::min(maxPasses, 3) : 1;
             adv.objectReflectionTimeMultiplier =
                 reflectionTimeMultiplier(adv.objectReflectionPasses, true);
+            // Крупный объект в области расчёта рекомендует широкоугольную
+            // коррекцию даже над плоской землёй и при узком луче: дифракция
+            // на гранях и отражения создают волны под большими углами, а
+            // коррекция также подавляет высокоугловые сеточные моды. Это
+            // мягкая рекомендация — critical по углу/рельефу не поднимаем.
+            if (!anyOutside)
+                adv.wideAngleNeeded = true;
         }
     }
 

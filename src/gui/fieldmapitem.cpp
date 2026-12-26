@@ -208,6 +208,17 @@ void FieldMapItem::setZAbsolute(bool on)
     emit zAbsoluteChanged();
 }
 
+void FieldMapItem::setEqualAspect(bool on)
+{
+    if (m_equalAspect == on)
+        return;
+    m_equalAspect = on;
+    if (m_cursorInside)
+        updateCursorFromPos(m_cursorPos);
+    update();
+    emit equalAspectChanged();
+}
+
 double FieldMapItem::groundShiftRows(int terrainIndex) const
 {
     if (m_terrain.isEmpty() || m_image.isNull() || !(m_zMax > m_zMin) || terrainIndex < 0 ||
@@ -476,7 +487,17 @@ void FieldMapItem::paint(QPainter* painter)
     const qreal top = 12.0;
     const qreal bottom = m_zAbsolute ? 56.0 : 106.0;
 
-    QRectF plot(left, top, width() - left - right, height() - top - bottom);
+    const QRectF availRect(left, top, width() - left - right, height() - top - bottom);
+    QRectF plot = availRect;
+    if (m_equalAspect && m_yMax > m_yMin && m_zMax > m_zMin) {
+        const double yRange = m_yMax - m_yMin;
+        const double zRange = m_zMax - m_zMin;
+        const double pxPerM = std::min(availRect.width() / yRange, availRect.height() / zRange);
+        const double plotW = yRange * pxPerM;
+        const double plotH = zRange * pxPerM;
+        plot = QRectF(availRect.left() + 0.5 * (availRect.width() - plotW),
+                      availRect.top() + 0.5 * (availRect.height() - plotH), plotW, plotH);
+    }
     m_plotRect = plot;
     if (plot.width() < 60.0 || plot.height() < 60.0)
         return;

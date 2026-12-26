@@ -53,6 +53,15 @@ void TerrainViewItem::setParams(const QVariantMap& p)
     emit paramsChanged();
 }
 
+void TerrainViewItem::setEqualPlanScale(bool on)
+{
+    if (m_equalPlanScale == on)
+        return;
+    m_equalPlanScale = on;
+    update();
+    emit equalPlanScaleChanged();
+}
+
 bool TerrainViewItem::attachHeightField(pwe::TerrainConfig& cfg, double xMax, double ySpan,
                                         double y0)
 {
@@ -133,8 +142,14 @@ void TerrainViewItem::paint(QPainter* painter)
     // этом диапазоне, а не на ny·dy: иначе DEM растягивается на лишнюю ячейку.
     const double yMin = -0.5 * static_cast<double>(gridNy) * dy;
     const double ySpan = static_cast<double>(gridNy - 1) * dy;
-    // Физическая точка y = 0 в нормированных координатах вида [-1, 1].
-    const double yAnt = 1.0 / static_cast<double>(std::max(1, gridNy - 1));
+    // Одинаковый масштаб в плане (X:Y): полуразмеры сцены по X и Y
+    // пропорциональны физическим размерам области. Без 1:1 каждая ось
+    // растянута на [-1, 1] независимо.
+    const double planMax = std::max(xMax, ySpan);
+    const double halfWorldX = m_equalPlanScale ? (xMax / planMax) : 1.0;
+    const double halfWorldY = m_equalPlanScale ? (ySpan / planMax) : 1.0;
+    // Физическая точка y = 0 в нормированных координатах вида.
+    const double yAnt = halfWorldY * (2.0 * (-yMin) / ySpan - 1.0);
 
     pwe::TerrainConfig cfg = terrainparams::config(m_params);
     if (cfg.kind == pwe::TerrainKind::HeightFile && !attachHeightField(cfg, xMax, ySpan, yMin)) {
@@ -199,8 +214,8 @@ void TerrainViewItem::paint(QPainter* painter)
     const double hRange = std::max(zScaleMax - zScaleMin, 1.0);
     const double zSpan = 0.5;
     auto world = [&](int i, int j) {
-        const double x = -1.0 + 2.0 * static_cast<double>(i) / kCols;
-        const double y = -1.0 + 2.0 * static_cast<double>(j) / kRows;
+        const double x = -halfWorldX + 2.0 * halfWorldX * static_cast<double>(i) / kCols;
+        const double y = -halfWorldY + 2.0 * halfWorldY * static_cast<double>(j) / kRows;
         const double h = heights[static_cast<size_t>(i) * (kRows + 1) + j];
         const double z = (h - zScaleMin) / hRange * zSpan;
         return std::array<double, 3>{x, y, z};
@@ -208,8 +223,8 @@ void TerrainViewItem::paint(QPainter* painter)
     // Физические (x, y, z) → те же нормированные координаты сцены, в которых
     // задана поверхность. Нужна для объекта, размеры которого заданы в метрах.
     auto worldFromPhysical = [&](double px, double py, double pz) {
-        const double x = -1.0 + 2.0 * (px / xMax);
-        const double y = -1.0 + 2.0 * ((py - yMin) / ySpan);
+        const double x = -halfWorldX + 2.0 * halfWorldX * (px / xMax);
+        const double y = -halfWorldY + 2.0 * halfWorldY * ((py - yMin) / ySpan);
         const double z = (pz - zScaleMin) / hRange * zSpan;
         return std::array<double, 3>{x, y, z};
     };
@@ -236,7 +251,7 @@ void TerrainViewItem::paint(QPainter* painter)
     // Антенна может выступать над самым высоким участком рельефа — её тоже
     // включаем в габариты, чтобы маркер и подпись не обрезались.
     for (const double z : {zAntBase, zAntTop}) {
-        const Projected p = project(-1.0, yAnt, z);
+        const Projected p = project(-halfWorldX, yAnt, z);
         minX = std::min(minX, p.sx);
         maxX = std::max(maxX, p.sx);
         minY = std::min(minY, p.sy);
@@ -613,16 +628,18 @@ void TerrainViewItem::paint(QPainter* painter)
     painter->setBrush(Qt::NoBrush);
     painter->setPen(QPen(QColor(120, 130, 145, 160), 1.0));
     QPolygonF base;
-    base << toScreen(project(-1.0, -1.0, 0.0)) << toScreen(project(1.0, -1.0, 0.0))
-         << toScreen(project(1.0, 1.0, 0.0)) << toScreen(project(-1.0, 1.0, 0.0));
+    base << toScreen(project(-halfWorldX, -halfWorldY, 0.0))
+         << toScreen(project(halfWorldX, -halfWorldY, 0.0))
+         << toScreen(project(halfWorldX, halfWorldY, 0.0))
+         << toScreen(project(-halfWorldX, halfWorldY, 0.0));
     painter->drawPolygon(base);
 
     // Источник поля — антенна в точке (x = 0, y = 0). Вертикальная штриховая
     // линия показывает её высоту над поверхностью в том же масштабе, что и
     // неровности рельефа; подпись — насколько фазовый центр выше земли.
     {
-        const QPointF sBase = toScreen(project(-1.0, yAnt, zAntBase));
-        const QPointF sTop = toScreen(project(-1.0, yAnt, zAntTop));
+        const QPointF sBase = toScreen(project(-halfWorldX, yAnt, zAntBase));
+        const QPointF sTop = toScreen(project(-halfWorldX, yAnt, zAntTop));
 
         painter->save();
         painter->setPen(QPen(QColor(255, 178, 82, 210), 1.5, Qt::DashLine));
@@ -676,16 +693,16 @@ void TerrainViewItem::paint(QPainter* painter)
         painter->drawText(QRectF(p.x() - 60.0, p.y() - 8.0, 120.0, 16.0), flags, s);
     };
 
-    textAt(toScreen(project(-1.0, -1.0, 0.0)), QStringLiteral("x = 0"),
+    textAt(toScreen(project(-halfWorldX, -halfWorldY, 0.0)), QStringLiteral("x = 0"),
            Qt::AlignRight | Qt::AlignVCenter);
-    textAt(toScreen(project(1.0, -1.0, 0.0)),
+    textAt(toScreen(project(halfWorldX, -halfWorldY, 0.0)),
            QStringLiteral("x = %1 м").arg(QString::number(xMax, 'f', 0)),
            Qt::AlignLeft | Qt::AlignVCenter);
     const double yMax = yMin + ySpan;
-    textAt(toScreen(project(-1.0, 1.0, 0.0)),
+    textAt(toScreen(project(-halfWorldX, halfWorldY, 0.0)),
            QStringLiteral("y = +%1 м").arg(QString::number(yMax, 'f', 1)),
            Qt::AlignRight | Qt::AlignVCenter);
-    textAt(toScreen(project(-1.0, -1.0, 0.0)) + QPointF(0.0, 16.0),
+    textAt(toScreen(project(-halfWorldX, -halfWorldY, 0.0)) + QPointF(0.0, 16.0),
            QStringLiteral("y = −%1 м").arg(QString::number(-yMin, 'f', 1)),
            Qt::AlignRight | Qt::AlignVCenter);
 
@@ -695,13 +712,14 @@ void TerrainViewItem::paint(QPainter* painter)
         (cfg.kind == pwe::TerrainKind::HeightFile && !m_heightFileFormat.isEmpty())
             ? m_heightFileFormat + QStringLiteral(" · ")
             : QString();
+    const QString planScaleText = m_equalPlanScale ? QStringLiteral("X и Y — 1:1 в плане")
+                                                   : QStringLiteral("X и Y — независимый масштаб");
     const QString caption =
         source +
-        QStringLiteral(
-            "h = %1…%2 м · антенна h_a = %3 м (z = %4 м) · Z ×%5 · X и Y — независимый масштаб")
+        QStringLiteral("h = %1…%2 м · антенна h_a = %3 м (z = %4 м) · Z ×%5 · %6")
             .arg(QString::number(hMin, 'f', 1), QString::number(hMax, 'f', 1),
                  QString::number(antennaHeight, 'f', 1), QString::number(hAntTop, 'f', 1),
-                 QString::number(zExag, 'f', 1));
+                 QString::number(zExag, 'f', 1), planScaleText);
     painter->setPen(kTextDim);
     painter->drawText(QRectF(16.0, height() - 30.0, width() - 32.0, 18.0),
                       Qt::AlignLeft | Qt::AlignVCenter, caption);

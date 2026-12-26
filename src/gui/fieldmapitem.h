@@ -31,6 +31,9 @@ class FieldMapItem : public QQuickPaintedItem {
     // вверх на высоту земли в каждом столбце, внизу карты рисуется профиль
     // рельефа, а верх подрезан по самой низкой точке.
     Q_PROPERTY(bool zAbsolute READ zAbsolute WRITE setZAbsolute NOTIFY zAbsoluteChanged)
+    // Одинаковый масштаб по Y и высоте (1:1): сохраняет истинные пропорции
+    // сечения объектов и наклонов рельефа.
+    Q_PROPERTY(bool equalAspect READ equalAspect WRITE setEqualAspect NOTIFY equalAspectChanged)
 
 public:
     explicit FieldMapItem(QQuickItem* parent = nullptr);
@@ -51,6 +54,9 @@ public:
     bool zAbsolute() const { return m_zAbsolute; }
     void setZAbsolute(bool on);
 
+    bool equalAspect() const { return m_equalAspect; }
+    void setEqualAspect(bool on);
+
     // Убирает перекрестие-маркер профиля (после закрытия окна профиля).
     Q_INVOKABLE void clearMarker();
 
@@ -62,6 +68,7 @@ signals:
     void profileMenuEnabledChanged();
     void highlightExtremesChanged();
     void zAbsoluteChanged();
+    void equalAspectChanged();
     // Правый клик по карте: координаты точки в метрах и позиция клика
     // в координатах элемента — по ней ставится контекстное меню.
     void contextMenuRequested(double y, double z, double px, double py);
@@ -153,6 +160,7 @@ private:
     bool m_hasExtremes = false;
     bool m_highlightExtremes = false;
     bool m_zAbsolute = false;
+    bool m_equalAspect = false;
 
     // Курсор над полем: перекрестие и координаты в статусе.
     bool m_cursorInside = false;

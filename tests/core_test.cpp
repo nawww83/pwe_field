@@ -2803,6 +2803,44 @@ void runObject()
                   std::abs(aro.objectReflectionTimeMultiplier - 1.0) < 1.0e-12,
               "Объект: без объекта эффективно один проход",
               "множитель=" + std::to_string(aro.objectReflectionTimeMultiplier));
+
+        // Крупный объект в области расчёта рекомендует широкоугольную
+        // коррекцию даже на плоской земле с узким лучом и нулевым углом
+        // места, но это мягкая рекомендация, а не критическое предупреждение.
+        SolverConfig flat = baseConfig();
+        flat.antenna.elevationDeg = 0.0;
+        flat.antenna.beamWidthYDeg = 3.0;
+        flat.antenna.beamWidthZDeg = 3.0;
+        flat.object.enabled = false;
+        const SolverAdvice flatAdv = adviseSolver(flat);
+        check(!flatAdv.wideAngleNeeded,
+              "Объект: на плоской земле без объектов широкоугольная коррекция не нужна",
+              "угол " + std::to_string(flatAdv.maxAngleDeg) + "°");
+
+        SolverConfig withObj = flat;
+        withObj.object.enabled = true;
+        const SolverAdvice objAdv = adviseSolver(withObj);
+        check(objAdv.wideAngleNeeded && !objAdv.wideAngleCritical,
+              "Объект: включённый объект в области рекомендует широкоугольную коррекцию",
+              "угол " + std::to_string(objAdv.maxAngleDeg) + "°, критично=" +
+                  std::to_string(objAdv.wideAngleCritical ? 1 : 0));
+
+        SolverConfig objOff = withObj;
+        objOff.object.enabled = false;
+        check(!adviseSolver(objOff).wideAngleNeeded,
+              "Объект: выключенный объект не даёт лишней рекомендации");
+
+        SolverConfig objOutY = withObj;
+        objOutY.object.centerY = 100.0;
+        const SolverAdvice outYAdv = adviseSolver(objOutY);
+        check(outYAdv.objectOutsidePhysical && !outYAdv.wideAngleNeeded,
+              "Объект: объект вне области по Y не даёт рекомендации коррекции");
+
+        SolverConfig objOutX = withObj;
+        objOutX.object.centerX = 1000.0;
+        const SolverAdvice outXAdv = adviseSolver(objOutX);
+        check(outXAdv.objectOutsidePhysical && !outXAdv.wideAngleNeeded,
+              "Объект: объект за пределами xMax не даёт рекомендации коррекции");
     }
 
     // ------------------------------------------------------------------

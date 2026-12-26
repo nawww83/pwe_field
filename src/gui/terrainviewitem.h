@@ -16,6 +16,8 @@
 class TerrainViewItem : public QQuickPaintedItem {
     Q_OBJECT
     Q_PROPERTY(QVariantMap params READ params WRITE setParams NOTIFY paramsChanged)
+    Q_PROPERTY(bool equalPlanScale READ equalPlanScale WRITE setEqualPlanScale NOTIFY
+                   equalPlanScaleChanged)
 
 public:
     explicit TerrainViewItem(QQuickItem* parent = nullptr);
@@ -23,10 +25,14 @@ public:
     QVariantMap params() const { return m_params; }
     void setParams(const QVariantMap& p);
 
+    bool equalPlanScale() const { return m_equalPlanScale; }
+    void setEqualPlanScale(bool on);
+
     void paint(QPainter* painter) override;
 
 signals:
     void paramsChanged();
+    void equalPlanScaleChanged();
 
 protected:
     void mousePressEvent(QMouseEvent* event) override;
@@ -48,6 +54,7 @@ private:
     double m_zoom = 1.0;
     QPointF m_lastPos;
     bool m_drag = false;
+    bool m_equalPlanScale = false;
 
     QString m_heightFilePath;
     int m_heightFileRevision = -1;
