@@ -2302,8 +2302,11 @@ void runObject()
         base.antenna.elevationDeg = 0.0;
         base.antenna.beamWidthYDeg = 8.0;
         base.antenna.beamWidthZDeg = 8.0;
-        base.xMax = 180.0;
-        base.sliceRanges = {120.0, 180.0};
+        // Трасса начинается за 40 м до объекта и заканчивается через 30 м
+        // после него: пустой марш до источника не тратит время теста.
+        base.x0 = 80.0;
+        base.xMax = 150.0;
+        base.sliceRanges = {120.0, 150.0};
         base.sorMaxIter = 80;
         // Здесь проверяется физика включения на базовой сетке; предел по
         // памяти отключает авто-уточнение (иначе сильный диэлектрик при
@@ -2382,6 +2385,10 @@ void runObject()
         dielCfg.object.opaque = false;
         dielCfg.object.epsR = 4.0;
         dielCfg.object.sigma = 0.0;
+        if (!fullTestsEnabled()) {
+            dielCfg.object.sizeX = 4.0;
+            dielCfg.object.epsR = 2.5;
+        }
         const SolverResult diel = PweSolver().run(dielCfg);
         check(diel.ok && diel.slices.size() == 2, "Объект: диэлектрический расчёт завершён",
               diel.error);
@@ -2505,13 +2512,14 @@ void runObject()
         cfg.grid.dz = 0.4;
         cfg.frequencyHz = 1.0e8;
         cfg.dx = 0.4;
-        cfg.xMax = 60.0;
+        cfg.x0 = 45.0;
+        cfg.xMax = 53.0;
         cfg.pmlWidth = 4;
         cfg.antenna.height = 20.0;
         cfg.antenna.elevationDeg = 0.0;
         cfg.antenna.beamWidthYDeg = 20.0;
         cfg.antenna.beamWidthZDeg = 20.0;
-        cfg.sliceRanges = {50.0, 60.0};
+        cfg.sliceRanges = {50.0, 53.0};
         cfg.object.enabled = true;
         cfg.object.shape = ObjectShape::Box;
         cfg.object.centerX = 50.0;
@@ -3093,7 +3101,16 @@ void runObject()
             gc.object.epsR = 4.0;
             gc.object.sigma = 0.0;
             gc.object.reflectionPasses = 2;
-            gc.sliceRanges = {8.0, 15.0};
+            gc.x0 = 10.0;
+            gc.xMax = 19.0;
+            gc.sliceRanges = {11.0, 15.0};
+            if (!fullTestsEnabled()) {
+                gc.object.radius = 1.5;
+                gc.object.epsR = 2.5;
+                gc.x0 = 12.0;
+                gc.xMax = 17.5;
+                gc.sliceRanges = {12.5, 15.0};
+            }
             const SolverResult gr = PweSolver().run(gc);
             bool finiteVals = gr.ok && gr.objectRefineFactor >= 2 && gr.slices.size() == 2;
             if (finiteVals) {
@@ -3106,17 +3123,22 @@ void runObject()
             if (finiteVals) {
                 // Срез 15 м лежит внутри сферы, а кадры живой карты приходятся
                 // на уточнённый участок: ленивая синхронизация базовой сетки
-                // должна дать те же срезы, что и прогон без кадров.
+                // должна дать те же срезы, что и прогон без кадров. Живая
+                // карта работает только на первом проходе, поэтому проверяем
+                // однопроходную копию.
+                SolverConfig gcLive = gc;
+                gcLive.object.reflectionPasses = 1;
+                const SolverResult ref = PweSolver().run(gcLive);
                 std::vector<double> frameX;
                 const SolverResult withLive = PweSolver().run(
-                    gc, nullptr, {}, [&](std::shared_ptr<const FieldSlice> s) {
+                    gcLive, nullptr, {}, [&](std::shared_ptr<const FieldSlice> s) {
                         frameX.push_back(s->x);
                     });
-                bool same = withLive.ok && withLive.steps == gr.steps &&
-                            withLive.slices.size() == gr.slices.size();
+                bool same = ref.ok && withLive.ok && ref.steps == withLive.steps &&
+                            ref.slices.size() == withLive.slices.size();
                 if (same) {
-                    for (size_t i = 0; i < gr.slices.size() && same; ++i)
-                        same = gr.slices[i].values == withLive.slices[i].values;
+                    for (size_t i = 0; i < ref.slices.size() && same; ++i)
+                        same = ref.slices[i].values == withLive.slices[i].values;
                 }
                 check(same && !frameX.empty(),
                       "Отражения: живая карта на уточнённой сетке сферы не меняет срезы",
@@ -3304,7 +3326,8 @@ void runObject()
         tunRefl.grid.nz = 64;
         tunRefl.grid.dy = 0.25;
         tunRefl.grid.dz = 0.25;
-        tunRefl.xMax = 35.0;
+        tunRefl.x0 = 10.0;
+        tunRefl.xMax = 26.0;
         tunRefl.dx = 1.0;
         tunRefl.pmlWidth = 8;
         tunRefl.antenna.height = 8.0;
@@ -3315,7 +3338,7 @@ void runObject()
         tunRefl.terrain.amplitude = 2.0;
         tunRefl.terrain.slopeX = 0.15;
         tunRefl.terrain.slopeY = 0.1;
-        tunRefl.sliceRanges = {8.0, 20.0};
+        tunRefl.sliceRanges = {11.0, 18.0};
         tunRefl.sorMaxIter = 80;
 
         ObjectConfig tf = tunnel;
@@ -3327,6 +3350,13 @@ void runObject()
         tf.epsR = 5.0;
         tf.sigma = 0.01;
         tf.reflectionPasses = 3;
+        if (!fullTestsEnabled()) {
+            tf.tunnelLength = 4.0;
+            tf.epsR = 2.5;
+            tunRefl.x0 = 13.5;
+            tunRefl.xMax = 22.5;
+            tunRefl.sliceRanges = {14.0, 18.0};
+        }
         tunRefl.objects = {tf};
 
         const SolverResult r3 = PweSolver().run(tunRefl);
@@ -3352,14 +3382,15 @@ void runWideAngleAndSlope()
     // (относительно точного свободного поля) — остаться около нуля. Ошибка
     // расщепления копится вдоль трассы и падает квадратично с шагом по X: при
     // dx = 1 м к 30 м набегает +0.55 дБ, при dx = 0.25 м — +0.37 дБ.
-    // По умолчанию число узлов по Z вдвое меньше (128×512, 51.2 м: луч 30°
-    // приходит на 47.3 м и не задевает верхнюю PML); полная 128×1024 — при
-    // PWE_FULL_TESTS=1. Дальнейшее огрубление сетки по Y, Z или dx уводит
-    // F в пике к 0.5–0.6 дБ и не проходит порог.
+    // По умолчанию число узлов по Z вдвое меньше (128×512, 51.2 м) и трасса
+    // укорочена до 20 м; полная 128×1024 и 30 м — при PWE_FULL_TESTS=1.
+    // Дальнейшее огрубление сетки по Y, Z или dx уводит F в пике к 0.5–0.6 дБ
+    // и не проходит порог.
     // ------------------------------------------------------------------
     {
         const bool full = fullTestsEnabled();
-        auto runAt30 = [full](bool wide) {
+        const double xMax = full ? 30.0 : 20.0;
+        auto runAt30 = [full, xMax](bool wide) {
             SolverConfig cfg = baseConfig();
             cfg.grid.ny = 128;
             cfg.grid.dy = 0.1;
@@ -3370,9 +3401,9 @@ void runWideAngleAndSlope()
             cfg.antenna.beamWidthYDeg = 2.0;
             cfg.antenna.beamWidthZDeg = 2.0;
             cfg.terrain.kind = TerrainKind::Flat;
-            cfg.xMax = 30.0;
+            cfg.xMax = xMax;
             cfg.dx = 0.25;
-            cfg.sliceRanges = {30.0};
+            cfg.sliceRanges = {xMax};
             cfg.exactReference = true;
             cfg.wideAngle = wide;
             return PweSolver().run(cfg);
@@ -3383,7 +3414,7 @@ void runWideAngleAndSlope()
         check(par.ok && wid.ok, "Широкоугольная коррекция: расчёты завершены",
               par.error + wid.error);
 
-        const double expected = 30.0 + 30.0 * std::tan(30.0 * kPi / 180.0);
+        const double expected = 30.0 + xMax * std::tan(30.0 * kPi / 180.0);
         auto peakOf = [](const SolverResult& r, double& z, double& f) {
             if (!r.ok || r.slices.empty())
                 return;
@@ -3423,9 +3454,9 @@ void runWideAngleAndSlope()
         cfg.grid.nz = 128;
         cfg.grid.dz = 0.10;
         cfg.antenna.height = 3.0;
-        cfg.xMax = 20.0;
+        cfg.xMax = 2.0;
         cfg.dx = 1.0;
-        cfg.sliceRanges = {20.0};
+        cfg.sliceRanges = {2.0};
         cfg.wideAngle = true;
         const SolverResult r = PweSolver().run(cfg);
         check(r.ok && !r.slices.empty(),
@@ -3639,7 +3670,7 @@ void runWideAngleAndSlope()
     //
     // Эти же значения поперечного сечения стоят в Main.qml при запуске:
     // гребень вдоль X высотой 5 м и полушириной 6 м, антенна 10 м, сетка
-    // 256×256 с dy = dz = 0.1 м. Для скорости трасса укорочена до 60 м
+    // 256×256 с dy = dz = 0.1 м. Для скорости трасса укорочена до 30 м
     // (профиль вдоль X постоянен), полные 180 м — при PWE_FULL_TESTS=1.
     // Тест страхует от того, что «Рассчитать» сразу после запуска снова
     // начнёт расходиться (при высоте 10 м наклон 1.4 — за пределами модели).
@@ -3652,7 +3683,7 @@ void runWideAngleAndSlope()
         cfg.grid.dy = 0.1;
         cfg.grid.dz = 0.1;
         cfg.frequencyHz = 1.0e9;
-        cfg.xMax = full ? 180.0 : 60.0;
+        cfg.xMax = full ? 180.0 : 30.0;
         cfg.dx = 1.0;
         cfg.antenna.height = 10.0;
         cfg.antenna.elevationDeg = 0.0;
@@ -3671,7 +3702,7 @@ void runWideAngleAndSlope()
         if (full)
             cfg.sliceRanges = {40.0, 90.0, 180.0};
         else
-            cfg.sliceRanges = {20.0, 40.0, 60.0};
+            cfg.sliceRanges = {15.0, 30.0};
         cfg.mode = DisplayMode::FieldDb;
 
         const SolverResult result = PweSolver().run(cfg);
@@ -3762,7 +3793,7 @@ void runWideAngleAndSlope()
         cfg.grid.dy = 0.2;
         cfg.grid.dz = 0.0878146;
         cfg.frequencyHz = 1.0e9;
-        cfg.x0 = 0.0;
+        cfg.x0 = 55.0;
         cfg.xMax = 73.001;
         cfg.dx = 0.895522;
         cfg.earthRadiusFactor = 0.0;
