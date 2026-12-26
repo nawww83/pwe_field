@@ -2964,70 +2964,98 @@ void runObject()
             // обрезание даёт звон Гиббса от мелкомасштабной структуры в объекте
             // (на срезе — «крест» вдоль осей Y и Z на уровне −50…−60 дБ).
             // Плавный спад на краю полосы оставляет поле вне объекта гладким.
+            // Проверяем также S = 4, несимметричные сетки (dNy != dNz) и
+            // понижение только по одной оси.
             {
-                const int fn = 64;
-                const int ccn = 32;
-                std::vector<Complex> fine(static_cast<size_t>(fn) * fn, Complex(0.0, 0.0));
-                for (int j = 0; j < fn; ++j) {
-                    for (int m = 0; m < fn; ++m) {
-                        const double y = j - fn / 2;
-                        const double z = m - fn / 2;
-                        double re = std::exp(-(y * y + z * z) / 100.0);
-                        double im = 0.0;
-                        const double r2 = y * y + z * z;
-                        if (r2 <= 16.0) {
-                            const double ph = 20.0 * std::sqrt(std::max(16.0 - r2, 0.0)) / 4.0;
-                            const double c = std::cos(ph);
-                            const double s = std::sin(ph);
-                            const double nr = re * c;
-                            im = re * s;
-                            re = nr;
+                auto fillDiskField = [](std::vector<Complex>& f, int fny, int fnz,
+                                        double width, double radius, double phase) {
+                    f.assign(static_cast<size_t>(fny) * fnz, Complex(0.0, 0.0));
+                    for (int j = 0; j < fny; ++j) {
+                        for (int m = 0; m < fnz; ++m) {
+                            const double y = j - fny / 2;
+                            const double z = m - fnz / 2;
+                            double re = std::exp(-(y * y + z * z) / (width * width));
+                            double im = 0.0;
+                            const double r2 = y * y + z * z;
+                            if (r2 <= radius * radius) {
+                                const double ph =
+                                    phase * std::sqrt(std::max(radius * radius - r2, 0.0)) /
+                                    radius;
+                                const double c = std::cos(ph);
+                                const double s = std::sin(ph);
+                                const double nr = re * c;
+                                im = re * s;
+                                re = nr;
+                            }
+                            f[static_cast<size_t>(j) * fnz + m] = Complex(re, im);
                         }
-                        fine[static_cast<size_t>(j) * fn + m] = Complex(re, im);
                     }
-                }
-                std::vector<Complex> coarse;
-                detail::resampleGridField(fine, fn, fn, coarse, ccn, ccn, 1);
-                double peak = 0.0;
-                for (const Complex& v : coarse)
-                    peak = std::max(peak, std::abs(v));
-                double periph = 0.0;
-                for (int j = 0; j < ccn; ++j) {
-                    for (int m = 0; m < ccn; ++m) {
-                        const double y = j - ccn / 2;
-                        const double z = m - ccn / 2;
-                        if (y * y + z * z >= 12.0 * 12.0)
-                            periph = std::max(
-                                periph, std::abs(coarse[static_cast<size_t>(j) * ccn + m]));
-                    }
-                }
-                const double ratio = (peak > 0.0) ? periph / peak : 1.0;
-                check(ratio < 0.006,
-                      "Объект: понижение сетки не даёт звона Гиббса «крестом»",
-                      "хвост " + std::to_string(20.0 * std::log10(std::max(ratio, 1.0e-30))) +
-                          " дБ");
+                };
 
-                // Плавный край полосы не должен искажать гладкое поле,
-                // разрешённое базовой сеткой: результат совпадает с отсчётами
-                // мелкого поля в узлах грубой сетки.
-                for (int j = 0; j < fn; ++j) {
-                    for (int m = 0; m < fn; ++m) {
-                        const double y = j - fn / 2;
-                        const double z = m - fn / 2;
-                        fine[static_cast<size_t>(j) * fn + m] =
-                            Complex(std::exp(-(y * y + z * z) / 100.0), 0.0);
+                auto checkResample = [&](const std::string& label, int fny, int fnz, int cny,
+                                         int cnz, double width, double radius, double phase,
+                                         double maxRatio) {
+                    std::vector<Complex> fine;
+                    fillDiskField(fine, fny, fnz, width, radius, phase);
+                    std::vector<Complex> coarse;
+                    detail::resampleGridField(fine, fny, fnz, coarse, cny, cnz, 1);
+                    double peak = 0.0;
+                    for (const Complex& v : coarse)
+                        peak = std::max(peak, std::abs(v));
+                    double periph = 0.0;
+                    for (int j = 0; j < cny; ++j) {
+                        for (int m = 0; m < cnz; ++m) {
+                            const double ny =
+                                std::abs((j - cny / 2) / (0.5 * static_cast<double>(cny)));
+                            const double nz =
+                                std::abs((m - cnz / 2) / (0.5 * static_cast<double>(cnz)));
+                            if (std::max(ny, nz) >= 0.75)
+                                periph = std::max(
+                                    periph,
+                                    std::abs(coarse[static_cast<size_t>(j) * cnz + m]));
+                        }
                     }
-                }
-                detail::resampleGridField(fine, fn, fn, coarse, ccn, ccn, 1);
-                double smoothErr = 0.0;
-                for (int j = 0; j < ccn; ++j)
-                    for (int m = 0; m < ccn; ++m)
-                        smoothErr = std::max(
-                            smoothErr,
-                            std::abs(coarse[static_cast<size_t>(j) * ccn + m] -
-                                     fine[static_cast<size_t>(2 * j) * fn + 2 * m]));
-                check(smoothErr < 1.0e-4, "Объект: понижение сетки сохраняет гладкое поле",
-                      "ошибка " + std::to_string(smoothErr));
+                    const double ratio = (peak > 0.0) ? periph / peak : 1.0;
+                    check(ratio < maxRatio,
+                          "Объект: понижение сетки (" + label +
+                              ") не даёт звона Гиббса «крестом»",
+                          "хвост " +
+                              std::to_string(20.0 * std::log10(std::max(ratio, 1.0e-30))) +
+                              " дБ");
+
+                    // Плавный край полосы не должен искажать гладкое поле,
+                    // разрешённое базовой сеткой: результат совпадает с отсчётами
+                    // мелкого поля в узлах грубой сетки.
+                    for (int j = 0; j < fny; ++j) {
+                        for (int m = 0; m < fnz; ++m) {
+                            const double y = j - fny / 2;
+                            const double z = m - fnz / 2;
+                            fine[static_cast<size_t>(j) * fnz + m] =
+                                Complex(std::exp(-(y * y + z * z) / (width * width)), 0.0);
+                        }
+                    }
+                    detail::resampleGridField(fine, fny, fnz, coarse, cny, cnz, 1);
+                    const int sy = fny / cny;
+                    const int sz = fnz / cnz;
+                    double smoothErr = 0.0;
+                    for (int j = 0; j < cny; ++j)
+                        for (int m = 0; m < cnz; ++m)
+                            smoothErr = std::max(
+                                smoothErr,
+                                std::abs(coarse[static_cast<size_t>(j) * cnz + m] -
+                                         fine[static_cast<size_t>(sy * j) * fnz + sz * m]));
+                    check(smoothErr < 1.0e-4,
+                          "Объект: понижение сетки (" + label +
+                              ") сохраняет гладкое поле",
+                          "ошибка " + std::to_string(smoothErr));
+                };
+
+                checkResample("×2", 64, 64, 32, 32, 10.0, 4.0, 20.0, 0.006);
+                checkResample("S=4", 128, 128, 32, 32, 20.0, 8.0, 20.0, 0.006);
+                checkResample("S=4, 128×64→32×16, несимметричная", 128, 64, 32, 16, 10.0, 8.0,
+                              20.0, 0.04);
+                checkResample("Y×4, Z без изменения, 64×64→16×64", 64, 64, 16, 64, 10.0, 4.0,
+                              20.0, 0.03);
             }
         }
 

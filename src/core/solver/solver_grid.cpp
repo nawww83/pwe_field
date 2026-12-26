@@ -37,7 +37,7 @@ void GridBlock::setup(const SolverConfig& base, int s, bool withOpaque, bool wit
 
     pml = makePmlStretch(cfg, ny, nz);
 
-    // Скрчатч-буферы SOR — один набор на возможный поток.
+    // Рабочие (scratch) буферы SOR — один набор на возможный поток.
     {
         const int wLive = liveWorkerCount(cfg, ny, nz);
         const int wMax = workerCount(kMaxLiveThreads, ny, nz);

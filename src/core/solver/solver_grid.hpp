@@ -71,6 +71,10 @@ struct GridBlock {
 // полей, разрешённых базовой сеткой.
 void resampleGridField(const std::vector<Complex>& src, int sNy, int sNz, std::vector<Complex>& dst,
                        int dNy, int dNz, int threads);
+// Обнуляет боковые края j = 0, j = ny−1 и верхнюю границу m = nz−1, оставляя
+// нижнюю строку m = 0 (поверхность земли). Вызывается после resampleGridField:
+// периодическое БПФ при спектральном сглаживании может перенести следовые
+// значения поля с земли m = 0 на верхнюю границу m = nz−1.
 void zeroFieldEdges(std::vector<Complex>& f, int ny, int nz);
 
 } // namespace detail
