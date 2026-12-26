@@ -377,7 +377,7 @@ PmlGuardStats applyPmlGuard(std::vector<Complex>& u, int ny, int nz, int pmlW, i
 void filterPmlCheckerboard(std::vector<Complex>& u, int ny, int nz, int pmlW,
                            std::vector<Complex>& buf);
 
-// Скрчатч-буферы SOR: размеры сетки постоянны на весь прогон, поэтому
+// Скрэтч-буферы SOR: размеры сетки постоянны на весь прогон, поэтому
 // переиспользуем их между шагами по X, а не выделяем заново. Наборов
 // рабочих буферов — по одному на поток; их число задаёт maxWorkers и не
 // меняется, даже если потоков на ходу стало меньше или больше.

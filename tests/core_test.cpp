@@ -652,6 +652,29 @@ void runFftAndSource()
         const SolverResult badRes = PweSolver().run(badGrid);
         check(!badRes.ok && !badRes.error.empty(),
               "Валидация: некорректная сетка отклоняется до расчёта", badRes.error);
+
+        SolverConfig lossyEps1 = baseConfig();
+        lossyEps1.epsR = 1.0;
+        lossyEps1.sigma = 0.005;
+        bool lossyEps1Accepted = true;
+        try {
+            detail::validate(lossyEps1);
+            (void)detail::groundImpedance(lossyEps1);
+        } catch (const std::exception&) {
+            lossyEps1Accepted = false;
+        }
+        check(lossyEps1Accepted, "Валидация: почва εr=1 с потерями допустима");
+
+        SolverConfig losslessEps1 = lossyEps1;
+        losslessEps1.sigma = 0.0;
+        bool losslessEps1Rejected = false;
+        try {
+            detail::validate(losslessEps1);
+            (void)detail::groundImpedance(losslessEps1);
+        } catch (const std::invalid_argument&) {
+            losslessEps1Rejected = true;
+        }
+        check(losslessEps1Rejected, "Валидация: почва εr=1 без потерь отвергается");
     }
 }
 
@@ -1917,7 +1940,7 @@ void runObject()
         check(objectContains(g, 90.0, 0.0, 3.0) && !objectContains(g, 90.0, 0.0, 6.5) &&
                   !objectContains(g, 80.0, 0.0, 3.0),
               "Объект: точка внутри/снаружи параллелепипеда");
-        const std::vector<ObjectXInterval> boxXi = objectXIntervals(g, 0.0, 3.0, 0.0);
+        const ObjectXIntervals boxXi = objectXIntervals(g, 0.0, 3.0, 0.0);
         check(boxXi.size() == 1 && std::abs(boxXi[0].x0 - 85.0) < 1.0e-9 &&
                   std::abs(boxXi[0].x1 - 95.0) < 1.0e-9,
               "Объект: интервал X параллелепипеда совпадает с гранями");
@@ -1938,7 +1961,7 @@ void runObject()
         check(objectContains(gr, 90.0, 3.0, 3.0) && !objectContains(gr, 93.0, 0.0, 3.0) &&
                   std::abs(gr.minX - 89.0) < 1.0e-9 && std::abs(gr.maxY - 5.0) < 1.0e-9,
               "Объект: поворот на 90° меняет оси местами");
-        const std::vector<ObjectXInterval> rotXi = objectXIntervals(gr, 3.0, 3.0, 0.0);
+        const ObjectXIntervals rotXi = objectXIntervals(gr, 3.0, 3.0, 0.0);
         check(rotXi.size() == 1 && std::abs(rotXi[0].x0 - 89.0) < 1.0e-9 &&
                   std::abs(rotXi[0].x1 - 91.0) < 1.0e-9,
               "Объект: интервал X повёрнутого параллелепипеда");
@@ -1956,8 +1979,8 @@ void runObject()
                   objectContains(gs, 50.0, 10.0, 6.0) && objectContains(gs, 50.0, 10.0, 2.01) &&
                   !objectContains(gs, 50.0, 10.0, 1.99) && !objectContains(gs, 54.01, 10.0, 6.0),
               "Объект: геометрия сферы (низ на baseZ над рельефом)");
-        const std::vector<ObjectXInterval> sphXi = objectXIntervals(gs, 10.0, 6.0, 0.0);
-        const std::vector<ObjectXInterval> sphOff = objectXIntervals(gs, 12.0, 6.0, 0.0);
+        const ObjectXIntervals sphXi = objectXIntervals(gs, 10.0, 6.0, 0.0);
+        const ObjectXIntervals sphOff = objectXIntervals(gs, 12.0, 6.0, 0.0);
         const double sphHalf = std::sqrt(16.0 - 4.0);
         check(sphXi.size() == 1 && std::abs(sphXi[0].x0 - 46.0) < 1.0e-9 &&
                   std::abs(sphXi[0].x1 - 54.0) < 1.0e-9 && sphOff.size() == 1 &&
@@ -1992,8 +2015,8 @@ void runObject()
                   objectContains(gt, 50.0, 0.0, 7.2) && !objectContains(gt, 50.0, 0.0, 6.0) &&
                   !objectContains(gt, 60.1, 3.25, 2.0),
               "Объект: тоннель содержит оболочку и полый просвет");
-        const std::vector<ObjectXInterval> wallXi = objectXIntervals(gt, 3.25, 2.0, 0.0);
-        const std::vector<ObjectXInterval> voidXi = objectXIntervals(gt, 0.0, 3.0, 0.0);
+        const ObjectXIntervals wallXi = objectXIntervals(gt, 3.25, 2.0, 0.0);
+        const ObjectXIntervals voidXi = objectXIntervals(gt, 0.0, 3.0, 0.0);
         check(wallXi.size() == 1 && std::abs(wallXi[0].x0 - 40.0) < 1.0e-9 &&
                   std::abs(wallXi[0].x1 - 60.0) < 1.0e-9 && voidXi.empty(),
               "Объект: интервал X тоннеля в стенке и в просвете");
@@ -2027,7 +2050,7 @@ void runObject()
                   objectContains(gtr, 53.25, 2.0, 2.0) && !objectContains(gtr, 50.0, 2.0, 3.0) &&
                   !objectContains(gtr, 50.0, 10.1, 2.0),
               "Объект: поворот тоннеля на 90° направляет длину вдоль Y");
-        const std::vector<ObjectXInterval> trXi = objectXIntervals(gtr, 2.0, 2.0, 0.0);
+        const ObjectXIntervals trXi = objectXIntervals(gtr, 2.0, 2.0, 0.0);
         check(trXi.size() == 2 && std::abs(trXi[0].x0 - 46.5) < 1.0e-9 &&
                   std::abs(trXi[0].x1 - 47.0) < 1.0e-9 && std::abs(trXi[1].x0 - 53.0) < 1.0e-9 &&
                   std::abs(trXi[1].x1 - 53.5) < 1.0e-9,
@@ -2951,6 +2974,36 @@ void runObject()
                       std::to_string(maxima.size()) + ", λ/2=" + std::to_string(halfLambda));
         }
 
+        // Остановка многопроходного расчёта на пройденной дальности:
+        // накопленные срезы (включая прямой проход) должны остаться
+        // доступными, а не подменяться одним последним живым кадром.
+        {
+            SolverConfig stopCfg = cfg;
+            stopCfg.xMax = 24.0;
+            stopCfg.sliceRanges = {5.0, 10.0, 15.0, 20.0, 24.0};
+            stopCfg.object.reflectionPasses = 2;
+            std::atomic_bool cancelStop{false};
+            const SolverResult stopped = PweSolver().run(
+                stopCfg, &cancelStop, {},
+                [&](const std::shared_ptr<const FieldSlice>& frame) {
+                    if (frame && frame->x >= 18.0 - 1.0e-9)
+                        cancelStop.store(true);
+                });
+            bool xsOk = stopped.canceled && !stopped.ok && stopped.slices.size() == 3;
+            if (xsOk) {
+                for (size_t i = 0; i < stopped.slices.size(); ++i) {
+                    const FieldSlice& s = stopped.slices[i];
+                    xsOk = xsOk && std::abs(s.x - (5.0 + 5.0 * static_cast<double>(i))) < 1.0e-9 &&
+                           !s.values.empty();
+                    for (double v : s.values)
+                        xsOk = xsOk && std::isfinite(v);
+                }
+            }
+            check(xsOk, "Отражения: остановка сохраняет срезы до пройденной дальности",
+                  "отменён=" + std::to_string(stopped.canceled ? 1 : 0) +
+                      ", срезов=" + std::to_string(stopped.slices.size()));
+        }
+
         // Непрозрачная сфера: доля ячейки по X в каждой поперечной трубке
         // набирает не больше единицы, поэтому сумма Δf ≤ 1.
         {
@@ -3110,7 +3163,10 @@ void runObject()
                                 smoothErr,
                                 std::abs(coarse[static_cast<size_t>(j) * cnz + m] -
                                          fine[static_cast<size_t>(sy * j) * fnz + sz * m]));
-                    check(smoothErr < 1.0e-4,
+                    // Окно спада начинается с 0.55 новой частоты Найквиста,
+                    // поэтому допуск учитывает лёгкое ослабление хвоста
+                    // гауссова спектра (ошибка порядка 1e-4…3e-4).
+                    check(smoothErr < 5.0e-4,
                           "Объект: понижение сетки (" + label +
                               ") сохраняет гладкое поле",
                           "ошибка " + std::to_string(smoothErr));
@@ -3122,6 +3178,159 @@ void runObject()
                               20.0, 0.04);
                 checkResample("Y×4, Z без изменения, 64×64→16×64", 64, 64, 16, 64, 10.0, 4.0,
                               20.0, 0.03);
+            }
+
+            // Чётное продолжение по Z при повышении сетки: поле на земле
+            // m = 0 (ненулевое значение и ненулевая производная) не должно
+            // давать разрыва с верхней границей и краевого звона Гиббса.
+            // На кратных узлах значения совпадают точно, а в приземных
+            // промежуточных узлах интерполяция близка к аналитической.
+            for (int S : {2, 4}) {
+                const int cNy = 64;
+                const int cNz = 64;
+                const double dy = 0.2;
+                const double dz = 0.2;
+                const double w = 8.0 * dy;
+                const double alpha = 0.2;
+                const double beta = 1.5;
+                auto analytic = [&](double y, double z) {
+                    const double env = std::exp(-(y * y) / (w * w)) * std::exp(-alpha * z);
+                    return env * Complex(std::cos(beta * z), std::sin(beta * z));
+                };
+                std::vector<Complex> coarse(static_cast<size_t>(cNy) * cNz);
+                for (int j = 0; j < cNy; ++j) {
+                    const double y = (j - cNy / 2) * dy;
+                    for (int m = 0; m < cNz; ++m)
+                        coarse[static_cast<size_t>(j) * cNz + m] =
+                            analytic(y, m * dz);
+                }
+                const int fNy = cNy * S;
+                const int fNz = cNz * S;
+                const double fdy = dy / S;
+                const double fdz = dz / S;
+                std::vector<Complex> fine;
+                detail::resampleGridField(coarse, cNy, cNz, fine, fNy, fNz, 1);
+                double nodeErr = 0.0;
+                for (int j = 0; j < cNy; ++j)
+                    for (int m = 0; m < cNz; ++m)
+                        nodeErr = std::max(
+                            nodeErr,
+                            std::abs(fine[static_cast<size_t>(S * j) * fNz + S * m] -
+                                     coarse[static_cast<size_t>(j) * cNz + m]));
+                check(nodeErr < 1.0e-9,
+                      "Объект: повышение сетки ×" + std::to_string(S) +
+                          " сохраняет узлы поля у земли",
+                      "ошибка " + std::to_string(nodeErr));
+                double nearErr = 0.0;
+                double nearMax = 0.0;
+                for (int j = 0; j < fNy; ++j) {
+                    const double y = (j - fNy / 2) * fdy;
+                    for (int m = 1; m <= 4 * S && m < fNz; ++m) {
+                        const double z = m * fdz;
+                        const Complex v = fine[static_cast<size_t>(j) * fNz + m];
+                        nearErr = std::max(nearErr, std::abs(v - analytic(y, z)));
+                        nearMax = std::max(nearMax, std::abs(v));
+                    }
+                }
+                check(nearErr < 0.05 && nearMax < 1.05,
+                      "Объект: повышение сетки ×" + std::to_string(S) +
+                          " не даёт краевого звона Гиббса у земли",
+                      "ошибка " + std::to_string(nearErr) + ", макс |u|=" +
+                          std::to_string(nearMax));
+            }
+
+            // Понижение сетки с физическими параметрами: изотропный
+            // радиальный срез по κ подавляет осевые лучи «креста» от
+            // локализованного волнового пакета.
+            {
+                const int fNy = 256;
+                const int fNz = 256;
+                const int cNy = 64;
+                const int cNz = 64;
+                const double fdy = 0.125;
+                const double fdz = 0.125;
+                const double dy = 0.5;
+                const double dz = 0.5;
+                const double k0 = 4.0;
+                const double sigma = 1.2;
+                const double kyCarrier = 0.8;
+                std::vector<Complex> fine(static_cast<size_t>(fNy) * fNz);
+                for (int j = 0; j < fNy; ++j) {
+                    const double y = (j - fNy / 2) * fdy;
+                    for (int m = 0; m < fNz; ++m) {
+                        const double z = (m - fNz / 2) * fdz;
+                        const double env =
+                            std::exp(-(y * y + z * z) / (2.0 * sigma * sigma));
+                        const double ph = kyCarrier * y;
+                        fine[static_cast<size_t>(j) * fNz + m] =
+                            env * Complex(std::cos(ph), std::sin(ph));
+                    }
+                }
+                std::vector<Complex> coarse;
+                detail::resampleGridField(fine, fNy, fNz, coarse, cNy, cNz, 1, k0, dy, dz);
+                double peak = 0.0;
+                for (const Complex& v : coarse)
+                    peak = std::max(peak, std::abs(v));
+                const int jc = cNy / 2;
+                const int mc = cNz / 2;
+                double periph = 0.0;
+                for (int m = 0; m < cNz; ++m)
+                    if (std::abs(m - mc) >= 12)
+                        periph = std::max(
+                            periph, std::abs(coarse[static_cast<size_t>(jc) * cNz + m]));
+                for (int j = 0; j < cNy; ++j)
+                    if (std::abs(j - jc) >= 12)
+                        periph = std::max(
+                            periph, std::abs(coarse[static_cast<size_t>(j) * cNz + mc]));
+                const double ratio = peak > 0.0 ? periph / peak : 1.0;
+                const double db = 20.0 * std::log10(std::max(ratio, 1.0e-30));
+                check(db < -70.0,
+                      "Объект: радиальный срез подавляет осевой «крест» при понижении сетки",
+                      "фон " + std::to_string(db) + " дБ от пика");
+            }
+
+            // Многопоточный перенос поля должен совпадать с однопоточным.
+            {
+                const int fNy = 128;
+                const int fNz = 128;
+                const int cNy = 32;
+                const int cNz = 32;
+                const double fdy = 0.1;
+                const double fdz = 0.1;
+                const double dy = 0.4;
+                const double dz = 0.4;
+                std::vector<Complex> fine(static_cast<size_t>(fNy) * fNz);
+                for (int j = 0; j < fNy; ++j) {
+                    const double y = (j - fNy / 2) * fdy;
+                    for (int m = 0; m < fNz; ++m) {
+                        const double z = m * fdz;
+                        const double env = std::exp(-(y * y + z * z) / (2.0 * 0.8 * 0.8));
+                        const double ph = 2.0 * y + z;
+                        fine[static_cast<size_t>(j) * fNz + m] =
+                            env * Complex(std::cos(ph), std::sin(ph));
+                    }
+                }
+                std::vector<Complex> down1;
+                std::vector<Complex> down4;
+                detail::resampleGridField(fine, fNy, fNz, down1, cNy, cNz, 1, 3.0, dy, dz);
+                detail::resampleGridField(fine, fNy, fNz, down4, cNy, cNz, 4, 3.0, dy, dz);
+                double diffDown = 0.0;
+                for (size_t i = 0; i < down1.size(); ++i)
+                    diffDown = std::max(diffDown, std::abs(down1[i] - down4[i]));
+                check(diffDown < 1.0e-12,
+                      "Объект: понижение сетки не зависит от числа потоков",
+                      "макс разность " + std::to_string(diffDown));
+
+                std::vector<Complex> up1;
+                std::vector<Complex> up4;
+                detail::resampleGridField(fine, fNy, fNz, up1, 2 * fNy, 2 * fNz, 1);
+                detail::resampleGridField(fine, fNy, fNz, up4, 2 * fNy, 2 * fNz, 4);
+                double diffUp = 0.0;
+                for (size_t i = 0; i < up1.size(); ++i)
+                    diffUp = std::max(diffUp, std::abs(up1[i] - up4[i]));
+                check(diffUp < 1.0e-12,
+                      "Объект: повышение сетки не зависит от числа потоков",
+                      "макс разность " + std::to_string(diffUp));
             }
         }
 
@@ -3906,6 +4115,108 @@ void runWideAngleAndSlope()
                   "среднеквадр. вторая разность " + std::to_string(rough) +
                       " дБ (до гашения ≈ 18.5 дБ)");
         }
+    }
+
+    // ------------------------------------------------------------------
+    // 4г. Широкоугольная фазовая поправка к источнику отражённого прохода
+    // ------------------------------------------------------------------
+    {
+        // Спектральный перенос на расстояние dist должен умножать
+        // поперечную гармонику κ на exp(i·Δkx·dist), Δkx = √(k0²−κ²)−k0,
+        // и чистить внешние края сетки.
+        SolverConfig wc = baseConfig();
+        wc.frequencyHz = 1.0e9;
+        wc.grid.ny = 64;
+        wc.grid.nz = 64;
+        wc.grid.dy = 0.1;
+        wc.grid.dz = 0.1;
+        wc.wideAngle = true;
+        wc.pmlWidth = 8;
+        const double k0 = 2.0 * kPi * wc.frequencyHz / kSpeedOfLight;
+        detail::GridBlock blk;
+        blk.setup(wc, 1, false, false, k0);
+        const int ny = blk.ny;
+        const int nz = blk.nz;
+        const double dy = blk.dy;
+        const double dz = blk.dz;
+        const int jMode = 3;
+        const double ky = 2.0 * kPi * static_cast<double>(jMode) / (static_cast<double>(ny) * dy);
+        const double dist = 0.5;
+        const double expectedPhase = dist * (std::sqrt(k0 * k0 - ky * ky) - k0);
+        const double zCenter = 0.5 * static_cast<double>(nz) * dz;
+        const double width = 0.7;
+        std::vector<Complex> field(static_cast<size_t>(ny) * static_cast<size_t>(nz),
+                                   Complex(0.0, 0.0));
+        for (int j = 0; j < ny; ++j) {
+            const double y = (j - ny / 2) * dy;
+            const Complex carrier(std::cos(ky * y), std::sin(ky * y));
+            for (int m = 0; m < nz; ++m) {
+                const double z = m * dz;
+                const double w = std::exp(-std::pow((z - zCenter) / width, 2.0));
+                field[static_cast<size_t>(j) * nz + m] = carrier * w;
+            }
+        }
+        const std::vector<Complex> before = field;
+        blk.applyWideAngleSourceShift(field, dist, 2);
+        bool edgesZero = true;
+        for (int m = 0; m < nz; ++m)
+            edgesZero = edgesZero && std::norm(field[static_cast<size_t>(m)]) == 0.0 &&
+                        std::norm(field[static_cast<size_t>(ny - 1) * nz + m]) == 0.0;
+        for (int j = 0; j < ny; ++j)
+            edgesZero = edgesZero && std::norm(field[static_cast<size_t>(j) * nz + (nz - 1)]) == 0.0;
+        check(edgesZero, "Широкоугольный перенос источника: внешние края обнулены");
+        const int jc = ny / 2;
+        const int mc = nz / 2;
+        const Complex ratio = field[static_cast<size_t>(jc) * nz + mc] /
+                              before[static_cast<size_t>(jc) * nz + mc];
+        double phaseDiff = std::arg(ratio) - expectedPhase;
+        while (phaseDiff > kPi)
+            phaseDiff -= 2.0 * kPi;
+        while (phaseDiff < -kPi)
+            phaseDiff += 2.0 * kPi;
+        check(std::abs(phaseDiff) < 0.05 && std::abs(std::abs(ratio) - 1.0) < 0.05,
+              "Широкоугольный перенос источника: фаза гармоники совпадает с Δkx·d",
+              "фаза " + std::to_string(phaseDiff) + " рад, |ratio|=" +
+                  std::to_string(std::abs(ratio)));
+
+        // Конечный сценарий: наклонённый непрозрачный параллелепипед и
+        // наклонное падение с широкоугольной коррекцией.
+        SolverConfig rc = baseConfig();
+        rc.frequencyHz = 1.0e8;
+        rc.grid.ny = 64;
+        rc.grid.nz = 64;
+        rc.grid.dy = 0.4;
+        rc.grid.dz = 0.4;
+        rc.terrain.kind = TerrainKind::Flat;
+        rc.pmlWidth = 8;
+        rc.xMax = 20.0;
+        rc.dx = 2.0;
+        rc.antenna.height = 6.0;
+        rc.antenna.elevationDeg = 25.0;
+        rc.antenna.beamWidthYDeg = 20.0;
+        rc.antenna.beamWidthZDeg = 20.0;
+        rc.sliceRanges = {3.0};
+        rc.wideAngle = true;
+        rc.maxCells = static_cast<long long>(rc.grid.ny) * rc.grid.nz;
+        rc.object.enabled = true;
+        rc.object.shape = ObjectShape::Box;
+        rc.object.centerX = 12.0;
+        rc.object.centerY = 0.0;
+        rc.object.baseZ = 0.0;
+        rc.object.sizeX = 1.0;
+        rc.object.sizeY = 18.0;
+        rc.object.sizeZ = 18.0;
+        rc.object.yawDeg = 20.0;
+        rc.object.opaque = true;
+        rc.object.reflectionPasses = 2;
+        const SolverResult rr = PweSolver().run(rc);
+        bool finite = rr.ok && rr.slices.size() == 1;
+        if (finite) {
+            for (double v : rr.slices[0].values)
+                finite = finite && std::isfinite(v);
+        }
+        check(finite, "Отражения: широкоугольная поправка на наклонной грани устойчива",
+              rr.error);
     }
 }
 

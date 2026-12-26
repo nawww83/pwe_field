@@ -162,8 +162,8 @@ void validate(const SolverConfig& cfg)
         throw std::invalid_argument("Частота должна быть положительной");
     if (!(std::isfinite(cfg.x0) && std::isfinite(cfg.xMax) && cfg.xMax > cfg.x0))
         throw std::invalid_argument("Конец трассы должен быть дальше начала");
-    if (!(std::isfinite(cfg.epsR) && cfg.epsR > 1.0))
-        throw std::invalid_argument("Относительная проницаемость почвы должна быть > 1");
+    if (!(std::isfinite(cfg.epsR) && cfg.epsR >= 1.0))
+        throw std::invalid_argument("Относительная проницаемость почвы должна быть не меньше 1");
     if (!(std::isfinite(cfg.sigma) && cfg.sigma >= 0.0))
         throw std::invalid_argument("Проводимость почвы не может быть отрицательной");
     auto validateObject = [](const ObjectConfig& o) {

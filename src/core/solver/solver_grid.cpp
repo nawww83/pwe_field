@@ -337,11 +337,77 @@ void GridBlock::applyWideAngle(std::vector<Complex>& field, double step, Profile
     prof.wide += since(tWide);
 }
 
+void GridBlock::applyWideAngleSourceShift(std::vector<Complex>& field, double distance,
+                                          int workers)
+{
+    if (!(distance > 0.0) || ny <= 0 || nz <= 0 ||
+        static_cast<size_t>(ny) * static_cast<size_t>(nz) != field.size())
+        return;
+    workers = std::max(1, workers);
+    if (!wideFft) {
+        const int padNeeded = std::max(16, nz / 8 + 8);
+        int nzp = 16;
+        while (nzp < nz + 2 * padNeeded)
+            nzp <<= 1;
+        wideNz = nzp;
+        widePad = (wideNz - nz) / 2;
+        wideFft = std::make_unique<Fft2D>(std::max(ny, wideNz), workers);
+        wideBuf.assign(static_cast<size_t>(ny) * wideNz, Complex(0.0, 0.0));
+    }
+    wideFft->setThreads(workers);
+
+#pragma omp parallel for schedule(static) num_threads(workers) if (workers > 1)
+    for (int j = 0; j < ny; ++j) {
+        const size_t row = static_cast<size_t>(j) * nz;
+        const size_t prow = static_cast<size_t>(j) * wideNz;
+        for (int k = 0; k < widePad; ++k)
+            wideBuf[prow + static_cast<size_t>(k)] = Complex(0.0, 0.0);
+        for (int m = 0; m < nz; ++m)
+            wideBuf[prow + static_cast<size_t>(widePad + m)] = field[row + m];
+        for (int k = widePad + nz; k < wideNz; ++k)
+            wideBuf[prow + static_cast<size_t>(k)] = Complex(0.0, 0.0);
+    }
+    wideFft->forward(wideBuf, ny, wideNz);
+    const double dky = 2.0 * kPi / (static_cast<double>(ny) * dy);
+    const double dkzWide = 2.0 * kPi / (static_cast<double>(wideNz) * dz);
+    const double k0sq = k0Block * k0Block;
+#pragma omp parallel for schedule(static) num_threads(workers) if (workers > 1)
+    for (int j = 0; j < ny; ++j) {
+        const int jj = (j < ny / 2) ? j : j - ny;
+        const double ky = jj * dky;
+        const size_t prow = static_cast<size_t>(j) * wideNz;
+        for (int m = 0; m < wideNz; ++m) {
+            const int mm = (m < wideNz / 2) ? m : m - wideNz;
+            const double kz = mm * dkzWide;
+            const double kp2 = ky * ky + kz * kz;
+            Complex& v = wideBuf[prow + static_cast<size_t>(m)];
+            if (kp2 >= k0sq) {
+                v *= std::exp(-distance * std::sqrt(kp2 - k0sq));
+                continue;
+            }
+            const double phase = distance * (std::sqrt(k0sq - kp2) - k0Block);
+            v *= Complex(std::cos(phase), std::sin(phase));
+        }
+    }
+    wideFft->inverse(wideBuf, ny, wideNz);
+#pragma omp parallel for schedule(static) num_threads(workers) if (workers > 1)
+    for (int j = 0; j < ny; ++j) {
+        const size_t row = static_cast<size_t>(j) * nz;
+        const size_t prow = static_cast<size_t>(j) * wideNz;
+        for (int m = 0; m < nz; ++m)
+            field[row + static_cast<size_t>(m)] = wideBuf[prow + static_cast<size_t>(widePad + m)];
+    }
+    // Как и в рабочем шаге марша, не оставляем периодический след на внешних
+    // краях: нижняя строка m = 0 (земля) сохраняется, верх и боковины чистятся.
+    zeroFieldEdges(field, ny, nz);
+}
+
 // Перенос поля между сетками одной физической области (обе — степени
 // двойки) через спектр: повышение — дополнение спектра нулями (с делением
-// найквистовской моды), понижение — отбрасывание частот выше новой
-// найквистовой с плавным спадом у края полосы (см. resampleGridField).
-// Такой перенос точен для полей, разрешённых базовой сеткой.
+// найквистовской моды), понижение — мягкое 1D-окно по краям полосы и
+// изотропный радиальный срез по κ (см. resampleGridField). По оси Z
+// используется чётное продолжение, чтобы земля m = 0 не образовывала разрыв
+// с верхней границей при периодическом БПФ.
 struct FreqBins {
     int dst[2] = {0, 0};
     double w[2] = {0.0, 0.0};
@@ -389,73 +455,237 @@ std::vector<FreqBins> freqBinMap(int srcN, int dstN)
     return map;
 }
 
+namespace {
+
+int signedFreqIndex(int idx, int n)
+{
+    return (idx <= n / 2) ? idx : idx - n;
+}
+
+// Мягкое 1D-окно при понижении сетки: до 0.55 новой частоты Найквиста
+// спектр переносится без искажений, дальше плавно гасится косинусом до нуля
+// на самой частоте Найквиста. При повышении сетки окно не нужно.
+std::vector<double> makeTaperTable(int srcN, int dstN)
+{
+    std::vector<double> table;
+    if (dstN >= srcN)
+        return table;
+    constexpr double kKeep = 0.55;
+    table.resize(static_cast<size_t>(srcN));
+    for (int a = 0; a < srcN; ++a) {
+        const int fa = signedFreqIndex(a, srcN);
+        const double norm = std::abs(static_cast<double>(fa)) / (0.5 * dstN);
+        if (norm <= kKeep)
+            table[static_cast<size_t>(a)] = 1.0;
+        else if (norm >= 1.0)
+            table[static_cast<size_t>(a)] = 0.0;
+        else {
+            const double t = (norm - kKeep) / (1.0 - kKeep);
+            table[static_cast<size_t>(a)] = 0.5 * (1.0 + std::cos(kPi * t));
+        }
+    }
+    return table;
+}
+
+// Блочное транспонирование row-major матрицы ny × nz в матрицу nz × ny.
+void transposeField(const std::vector<Complex>& src, std::vector<Complex>& dst, int ny, int nz,
+                    int threads)
+{
+    dst.resize(static_cast<size_t>(ny) * static_cast<size_t>(nz));
+    constexpr int kTile = 16;
+    const int tilesY = (ny + kTile - 1) / kTile;
+    const int tilesZ = (nz + kTile - 1) / kTile;
+#pragma omp parallel for collapse(2) schedule(static) num_threads(threads) if (threads > 1)
+    for (int ty = 0; ty < tilesY; ++ty) {
+        for (int tz = 0; tz < tilesZ; ++tz) {
+            const int j0 = ty * kTile;
+            const int m0 = tz * kTile;
+            const int jEnd = std::min(j0 + kTile, ny);
+            const int mEnd = std::min(m0 + kTile, nz);
+            for (int j = j0; j < jEnd; ++j) {
+                const Complex* srow = src.data() + static_cast<size_t>(j) * nz;
+                for (int m = m0; m < mEnd; ++m)
+                    dst[static_cast<size_t>(m) * ny + j] = srow[m];
+            }
+        }
+    }
+}
+
+} // namespace
+
 void resampleGridField(const std::vector<Complex>& src, int sNy, int sNz, std::vector<Complex>& dst,
-                       int dNy, int dNz, int threads)
+                       int dNy, int dNz, int threads, double k0, double dDy, double dDz)
 {
     dst.assign(static_cast<size_t>(dNy) * static_cast<size_t>(dNz), Complex(0.0, 0.0));
     if (sNy == dNy && sNz == dNz) {
         dst = src;
         return;
     }
-    std::vector<Complex> spec = src;
-    Fft2D fft(std::max(std::max(sNy, sNz), std::max(dNy, dNz)), std::max(1, threads));
-    fft.forward(spec, sNy, sNz);
-    const std::vector<FreqBins> jm = freqBinMap(sNy, dNy);
-    const std::vector<FreqBins> mm = freqBinMap(sNz, dNz);
-    const double scale = (static_cast<double>(dNy) * dNz) / (static_cast<double>(sNy) * sNz);
+    threads = std::max(1, threads);
+    const int srcExt = 2 * sNz;
+    const int dstExt = 2 * dNz;
+    Fft2D fft(std::max({sNy, dNy, srcExt, dstExt}), threads);
 
-    // При понижении сетки резкое обрезание спектра на новой частоте
-    // Найквиста даёт звон Гиббса от мелкомасштабной структуры поля (например,
-    // осцилляций внутри диэлектрического объекта) по всей поперечной
-    // плоскости: на срезе видны лучи-«крест» вдоль осей Y и Z на уровне
-    // −50…−60 дБ. Поэтому высокочастотный край полосы гасим плавно до нуля;
-    // основная часть спектра (до 0.7 новой частоты Найквиста) переносится
-    // без искажений. При повышении сетки окно не нужно.
-    auto taperTable = [](int srcN, int dstN) {
-        std::vector<double> table;
-        if (dstN >= srcN)
-            return table;
-        constexpr double kKeep = 0.7;
-        table.resize(static_cast<size_t>(srcN));
-        for (int a = 0; a < srcN; ++a) {
-            const int fa = (a < srcN / 2) ? a : a - srcN;
-            const double norm = std::abs(static_cast<double>(fa)) / (0.5 * dstN);
-            if (norm <= kKeep)
-                table[static_cast<size_t>(a)] = 1.0;
-            else if (norm >= 1.0)
-                table[static_cast<size_t>(a)] = 0.0;
-            else {
-                const double t = (norm - kKeep) / (1.0 - kKeep);
-                table[static_cast<size_t>(a)] = 0.5 * (1.0 + std::cos(kPi * t));
-            }
-        }
-        return table;
-    };
-    const std::vector<double> jTaper = taperTable(sNy, dNy);
-    const std::vector<double> mTaper = taperTable(sNz, dNz);
+    const bool downsampling = (dNy < sNy) || (dNz < sNz);
+    const bool radialFilter = downsampling && k0 > 0.0 && dDy > 0.0 && dDz > 0.0;
+    const bool needYTransform = (sNy != dNy) || radialFilter;
 
+    // Этап 1: чётное продолжение вдоль Z, БПФ, перенос спектра и (без
+    // радиального фильтра) обратное БПФ с извлечением первых dNz отсчётов.
+    //
+    // Фаза полушага уже содержится в спектре чётного продолжения:
+    // X[k] = 2·exp(iπk/(2N))·C[k]. Поэтому перенос X[k] с масштабом dNz/sNz
+    // без дополнительного фазового множителя точно сохраняет физические узлы
+    // z_fine(S·m) = z_coarse(m) (включая m = 0); дополнительный множитель
+    // exp(iπk(1/(2·sNz)−1/(2·dNz))) сдвинул бы их на полшага новой сетки.
+    std::vector<Complex> zSrc(static_cast<size_t>(sNy) * static_cast<size_t>(srcExt));
+#pragma omp parallel for schedule(static) num_threads(threads) if (threads > 1)
     for (int j = 0; j < sNy; ++j) {
-        const FreqBins& jb = jm[static_cast<size_t>(j)];
-        if (jb.count == 0)
-            continue;
-        const double wj = jTaper.empty() ? 1.0 : jTaper[static_cast<size_t>(j)];
-        if (wj == 0.0)
-            continue;
+        const Complex* srow = src.data() + static_cast<size_t>(j) * sNz;
+        Complex* vrow = zSrc.data() + static_cast<size_t>(j) * srcExt;
         for (int m = 0; m < sNz; ++m) {
-            const FreqBins& mb = mm[static_cast<size_t>(m)];
-            if (mb.count == 0)
-                continue;
-            const double wm = mTaper.empty() ? 1.0 : mTaper[static_cast<size_t>(m)];
-            if (wm == 0.0)
-                continue;
-            const Complex v = spec[static_cast<size_t>(j) * sNz + m] * (scale * wj * wm);
-            for (int ij = 0; ij < jb.count; ++ij)
-                for (int im = 0; im < mb.count; ++im)
-                    dst[static_cast<size_t>(jb.dst[ij]) * dNz + mb.dst[im]] +=
-                        v * (jb.w[ij] * mb.w[im]);
+            vrow[m] = srow[m];
+            vrow[srcExt - 1 - m] = srow[m];
         }
     }
-    fft.inverse(dst, dNy, dNz);
+    fft.forwardAlongZ(zSrc, sNy, srcExt);
+
+    const std::vector<FreqBins> mm = freqBinMap(srcExt, dstExt);
+    const std::vector<double> mTaper = makeTaperTable(srcExt, dstExt);
+    const double zScale = static_cast<double>(dNz) / static_cast<double>(sNz);
+    std::vector<Complex> zDst(static_cast<size_t>(sNy) * static_cast<size_t>(dstExt),
+                              Complex(0.0, 0.0));
+#pragma omp parallel for schedule(static) num_threads(threads) if (threads > 1)
+    for (int j = 0; j < sNy; ++j) {
+        const Complex* srow = zSrc.data() + static_cast<size_t>(j) * srcExt;
+        Complex* drow = zDst.data() + static_cast<size_t>(j) * dstExt;
+        for (int a = 0; a < srcExt; ++a) {
+            const FreqBins& b = mm[static_cast<size_t>(a)];
+            if (b.count == 0)
+                continue;
+            const double w = mTaper.empty() ? 1.0 : mTaper[static_cast<size_t>(a)];
+            if (w == 0.0)
+                continue;
+            const Complex v = srow[a] * (zScale * w);
+            for (int i = 0; i < b.count; ++i)
+                drow[b.dst[i]] += v * b.w[i];
+        }
+    }
+    std::vector<Complex>().swap(zSrc);
+
+    const std::vector<FreqBins> jm = freqBinMap(sNy, dNy);
+    const std::vector<double> jTaper = makeTaperTable(sNy, dNy);
+    const double yScale = static_cast<double>(dNy) / static_cast<double>(sNy);
+
+    if (!radialFilter) {
+        fft.inverseAlongZ(zDst, sNy, dstExt);
+        std::vector<Complex> mid(static_cast<size_t>(sNy) * static_cast<size_t>(dNz));
+#pragma omp parallel for schedule(static) num_threads(threads) if (threads > 1)
+        for (int j = 0; j < sNy; ++j) {
+            const Complex* srow = zDst.data() + static_cast<size_t>(j) * dstExt;
+            Complex* drow = mid.data() + static_cast<size_t>(j) * dNz;
+            for (int m = 0; m < dNz; ++m)
+                drow[m] = srow[m];
+        }
+        std::vector<Complex>().swap(zDst);
+        if (!needYTransform) {
+            dst.swap(mid);
+            return;
+        }
+        // Этап 2: перенос вдоль Y (транспонирование → БПФ по строкам).
+        std::vector<Complex> transposed;
+        transposeField(mid, transposed, sNy, dNz, threads);
+        std::vector<Complex>().swap(mid);
+        fft.forwardAlongZ(transposed, dNz, sNy);
+        std::vector<Complex> yDst(static_cast<size_t>(dNz) * static_cast<size_t>(dNy),
+                                  Complex(0.0, 0.0));
+#pragma omp parallel for schedule(static) num_threads(threads) if (threads > 1)
+        for (int m = 0; m < dNz; ++m) {
+            const Complex* srow = transposed.data() + static_cast<size_t>(m) * sNy;
+            Complex* drow = yDst.data() + static_cast<size_t>(m) * dNy;
+            for (int a = 0; a < sNy; ++a) {
+                const FreqBins& b = jm[static_cast<size_t>(a)];
+                if (b.count == 0)
+                    continue;
+                const double w = jTaper.empty() ? 1.0 : jTaper[static_cast<size_t>(a)];
+                if (w == 0.0)
+                    continue;
+                const Complex v = srow[a] * (yScale * w);
+                for (int i = 0; i < b.count; ++i)
+                    drow[b.dst[i]] += v * b.w[i];
+            }
+        }
+        std::vector<Complex>().swap(transposed);
+        fft.inverseAlongZ(yDst, dNz, dNy);
+        transposeField(yDst, dst, dNz, dNy, threads);
+        return;
+    }
+
+    // Понижение сетки с физическими параметрами: оставляем спектр по Z,
+    // переводим в спектр по Y, применяем изотропный радиальный срез по κ и
+    // только затем выполняем обратные БПФ по обеим осям.
+    std::vector<Complex> transposed;
+    transposeField(zDst, transposed, sNy, dstExt, threads);
+    std::vector<Complex>().swap(zDst);
+    fft.forwardAlongZ(transposed, dstExt, sNy);
+    std::vector<Complex> spec(static_cast<size_t>(dstExt) * static_cast<size_t>(dNy),
+                              Complex(0.0, 0.0));
+#pragma omp parallel for schedule(static) num_threads(threads) if (threads > 1)
+    for (int r = 0; r < dstExt; ++r) {
+        const Complex* srow = transposed.data() + static_cast<size_t>(r) * sNy;
+        Complex* drow = spec.data() + static_cast<size_t>(r) * dNy;
+        for (int a = 0; a < sNy; ++a) {
+            const FreqBins& b = jm[static_cast<size_t>(a)];
+            if (b.count == 0)
+                continue;
+            const double w = jTaper.empty() ? 1.0 : jTaper[static_cast<size_t>(a)];
+            if (w == 0.0)
+                continue;
+            const Complex v = srow[a] * (yScale * w);
+            for (int i = 0; i < b.count; ++i)
+                drow[b.dst[i]] += v * b.w[i];
+        }
+    }
+    std::vector<Complex>().swap(transposed);
+
+    const double dky = 2.0 * kPi / (static_cast<double>(dNy) * dDy);
+    const double dkz = 2.0 * kPi / (static_cast<double>(dstExt) * dDz);
+    const double kLo = 0.85 * k0;
+    const double kHi = 1.05 * k0;
+    const double kBand = kHi - kLo;
+#pragma omp parallel for schedule(static) num_threads(threads) if (threads > 1)
+    for (int r = 0; r < dstExt; ++r) {
+        const int mf = signedFreqIndex(r, dstExt);
+        const double kz = static_cast<double>(mf) * dkz;
+        Complex* row = spec.data() + static_cast<size_t>(r) * dNy;
+        for (int c = 0; c < dNy; ++c) {
+            const int jf = signedFreqIndex(c, dNy);
+            const double ky = static_cast<double>(jf) * dky;
+            const double kappa = std::sqrt(ky * ky + kz * kz);
+            double w = 1.0;
+            if (kappa >= kHi) {
+                w = 0.0;
+            } else if (kappa > kLo) {
+                const double t = (kappa - kLo) / kBand;
+                w = 0.5 * (1.0 + std::cos(kPi * t));
+            }
+            if (w != 1.0)
+                row[c] *= w;
+        }
+    }
+
+    fft.inverseAlongZ(spec, dstExt, dNy);
+    std::vector<Complex> spatialY;
+    transposeField(spec, spatialY, dstExt, dNy, threads);
+    std::vector<Complex>().swap(spec);
+    fft.inverseAlongZ(spatialY, dNy, dstExt);
+#pragma omp parallel for schedule(static) num_threads(threads) if (threads > 1)
+    for (int j = 0; j < dNy; ++j) {
+        const Complex* srow = spatialY.data() + static_cast<size_t>(j) * dstExt;
+        Complex* drow = dst.data() + static_cast<size_t>(j) * dNz;
+        for (int m = 0; m < dNz; ++m)
+            drow[m] = srow[m];
+    }
 }
 
 void zeroFieldEdges(std::vector<Complex>& f, int ny, int nz)

@@ -345,6 +345,12 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                 requestedPasses = std::min(object.reflectionPasses, 3);
         }
         const bool multiPass = requestedPasses > 1;
+        // Широкоугольная фазовая поправка к источникам отражённых проходов
+        // (§ 9.1): поле в точке границы внутри шага берётся не в узле шага, а
+        // переносится на расстояние от узла до подслоя. При выключенной
+        // широкоугольной коррекции (или для отладки) расчёт остаётся прежним.
+        const bool wideReflectCorr =
+            cfg.wideAngle && std::getenv("PWE_NO_WIDE_REFLECT_CORR") == nullptr;
 
         // Есть ли тройной проход: у одиночной выпуклой фигуры обратная волна
         // встречает грань с n_x > 0 только у повёрнутого параллелепипеда.
@@ -587,6 +593,15 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
             resampleGridField(u, baseBlock.ny, baseBlock.nz, fine, fineBlock.ny, fineBlock.nz,
                               workers);
             zeroFieldEdges(fine, fineBlock.ny, fineBlock.nz);
+            // Нижняя строка m = 0 после интерполяции на новую сетку должна
+            // удовлетворять дискретному условию Леонтовича с шагом fineBlock.dz.
+            fineBlock.sampleStepTerrain(passPhysX(x), prof);
+            if (passBackward) {
+                for (double& hxv : fineBlock.hx)
+                    hxv = -hxv;
+            }
+            detail::applyGroundBoundary(fineBlock.cfg, k0, fineBlock.pml, eta, fineBlock.hx,
+                                        fineBlock.hy, fine);
             u.swap(fine);
             un = u;
             basePrev = baseCurr;
@@ -606,7 +621,7 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
             const int workers = std::max(1, liveWorkers());
             if (!baseCurrValid) {
                 resampleGridField(u, fineBlock.ny, fineBlock.nz, baseCurr, baseBlock.ny,
-                                  baseBlock.nz, workers);
+                                  baseBlock.nz, workers, k0, baseBlock.dy, baseBlock.dz);
                 zeroFieldEdges(baseCurr, baseBlock.ny, baseBlock.nz);
                 baseCurrValid = true;
             }
@@ -875,7 +890,8 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                 if (fineActive) {
                     std::vector<Complex> base;
                     resampleGridField(u, fineBlock.ny, fineBlock.nz, base, baseBlock.ny,
-                                      baseBlock.nz, std::max(1, liveWorkers()));
+                                      baseBlock.nz, std::max(1, liveWorkers()), k0, baseBlock.dy,
+                                      baseBlock.dz);
                     zeroFieldEdges(base, baseBlock.ny, baseBlock.nz);
                     baseCurr.swap(base);
                     basePrev = baseCurr;
@@ -1103,9 +1119,10 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                                     const double hGeom = hGeomSub[iy];
                                     for (int iz = 0; iz < 2; ++iz) {
                                         const double zs = z + (iz == 0 ? -oz : oz);
-                                        const std::vector<ObjectXInterval> intervals =
+                                        const ObjectXIntervals intervals =
                                             objectXIntervals(obj, ys, zs, hGeom);
-                                        for (const ObjectXInterval& iv : intervals) {
+                                        for (int ii = 0; ii < intervals.count; ++ii) {
+                                            const ObjectXInterval& iv = intervals.items[ii];
                                             double xHit = 0.0;
                                             if (!passBackward) {
                                                 // Шаг идёт по +X: вход — левая
@@ -1133,11 +1150,12 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                                                 for (int it = 0; it < 2; ++it) {
                                                     const double hRef =
                                                         sampleTerrain(cfg.terrain, xRef, ys).h;
-                                                    const std::vector<ObjectXInterval> refined =
+                                                    const ObjectXIntervals refined =
                                                         objectXIntervals(obj, ys, zs, hRef);
                                                     double bestBound = xRef;
                                                     double bestDist = 1.0e30;
-                                                    for (const ObjectXInterval& riv : refined) {
+                                                    for (int ri = 0; ri < refined.count; ++ri) {
+                                                        const ObjectXInterval& riv = refined.items[ri];
                                                         const double bound =
                                                             passBackward ? riv.x1 : riv.x0;
                                                         const double d = std::abs(bound - xRef);
@@ -1179,8 +1197,14 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                                                                                        xHit)
                                                     : reflectionPhaseBackwardToForward(k0, cfg.xMax,
                                                                                        xHit);
+                                            const Complex coef =
+                                                wideReflectCorr
+                                                    ? (0.25 * refl * phaseFactor)
+                                                    : Complex(0.0, 0.0);
                                             const Complex val =
-                                                (0.25 * refl * u[idx]) * phaseFactor;
+                                                wideReflectCorr
+                                                    ? coef * u[idx]
+                                                    : (0.25 * refl * u[idx]) * phaseFactor;
                                             if (std::norm(val) > 0.0) {
                                                 const int b = std::clamp(
                                                     static_cast<int>((xHit - stepLo) / stepWidth *
@@ -1188,7 +1212,12 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                                                     0, subCount - 1);
                                                 if (srcSub[b].empty())
                                                     srcSub[b].assign(cells, Complex(0.0, 0.0));
-                                                srcSub[b][idx] += val;
+                                                // При широкоугольной поправке
+                                                // храним коэффициент при
+                                                // поле узла: сам перенос
+                                                // поля делается спектрально
+                                                // после раскладки по подслоям.
+                                                srcSub[b][idx] += wideReflectCorr ? coef : val;
                                                 binUsed[b] = true;
                                                 const double w = std::abs(val);
                                                 binWeight[b] += w;
@@ -1208,7 +1237,36 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                         const double xLayerPhys =
                             binWeight[b] > 0.0 ? binXWeight[b] / binWeight[b] : middle;
                         layer.injectS = passBackward ? xLayerPhys : (cfg.xMax - xLayerPhys);
-                        if (stepOnFine) {
+                        if (wideReflectCorr) {
+                            // Поле в точке границы внутри шага получаем
+                            // широкоугольным переносом поля узла на расстояние
+                            // от узла марша до плоскости подслоя. Сам источник
+                            // при этом остаётся раскладочным коэффициентом:
+                            // так поправка действует на гладкое поле падающей
+                            // волны, а не на несущую фазу наклонной грани.
+                            const double sNode = x;
+                            const double sLayer =
+                                passBackward ? (cfg.xMax - xLayerPhys) : xLayerPhys;
+                            const double dist = sLayer - sNode;
+                            const std::vector<Complex>* inc = &u;
+                            std::vector<Complex> shifted;
+                            if (dist > 0.0) {
+                                shifted = u;
+                                blk.applyWideAngleSourceShift(shifted, dist,
+                                                              std::max(1, liveWorkers()));
+                                inc = &shifted;
+                            }
+                            std::vector<Complex> srcField(cells);
+                            for (size_t i = 0; i < cells; ++i)
+                                srcField[i] = (*inc)[i] * srcSub[b][i];
+                            if (stepOnFine) {
+                                downsampleSourceConservative(srcField, fineBlock.ny,
+                                                             fineBlock.nz, layer.field,
+                                                             baseBlock.ny, baseBlock.nz);
+                            } else {
+                                layer.field = std::move(srcField);
+                            }
+                        } else if (stepOnFine) {
                             // Источник с тонкой границы объекта переносим
                             // на базовую сетку консервативным усреднением:
                             // спектральное обрезание давало звон Гиббса по
@@ -1324,11 +1382,13 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                             basePrev = baseCurr;
                         } else {
                             resampleGridField(un, fineBlock.ny, fineBlock.nz, basePrev,
-                                              baseBlock.ny, baseBlock.nz, workers);
+                                              baseBlock.ny, baseBlock.nz, workers, k0,
+                                              baseBlock.dy, baseBlock.dz);
                             zeroFieldEdges(basePrev, baseBlock.ny, baseBlock.nz);
                         }
                         resampleGridField(u, fineBlock.ny, fineBlock.nz, baseCurr,
-                                          baseBlock.ny, baseBlock.nz, workers);
+                                          baseBlock.ny, baseBlock.nz, workers, k0, baseBlock.dy,
+                                          baseBlock.dz);
                         zeroFieldEdges(baseCurr, baseBlock.ny, baseBlock.nz);
                         baseCurrValid = true;
                     } else {
@@ -1690,8 +1750,11 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
         res.ok = !res.canceled;
 
         // Итоговые срезы многопроходного расчёта: поле уже просуммировано
-        // по всем проходам с нужными фазовыми множителями.
-        if (multiPass && !res.canceled) {
+        // по пройденным проходам с нужными фазовыми множителями. При остановке
+        // (как и при расходимости) отдаём срезы, до которых марш успел дойти:
+        // иначе пользователь после долгого счёта получал бы только последний
+        // живой кадр, хотя поля на пройденных дальностях уже накоплены.
+        if (multiPass) {
             for (size_t k = 0; k < targets.size(); ++k) {
                 if (targetContrib[k] == 0)
                     continue;

@@ -3,6 +3,7 @@
 #include "common.hpp"
 #include "terrain.hpp"
 
+#include <algorithm>
 #include <complex>
 #include <cstddef>
 #include <vector>
@@ -178,8 +179,37 @@ struct ObjectXInterval {
     double x1 = 0.0;
 };
 
-std::vector<ObjectXInterval> objectXIntervals(const ObjectGeometry& g, double y, double z,
-                                              double terrainH);
+// Результат пересечения луча с объектом хранится на стеке: аналитические
+// ветви сферы, параллелепипеда и тоннеля дают не более двух интервалов, а
+// численная страховка для новых форм укладывается в запас 8 элементов.
+struct ObjectXIntervals {
+    static constexpr int kCapacity = 8;
+    ObjectXInterval items[kCapacity];
+    int count = 0;
+
+    bool empty() const { return count == 0; }
+    int size() const { return count; }
+    const ObjectXInterval& operator[](int i) const { return items[i]; }
+    ObjectXInterval& operator[](int i) { return items[i]; }
+    const ObjectXInterval* begin() const { return items; }
+    const ObjectXInterval* end() const { return items + count; }
+    ObjectXInterval* begin() { return items; }
+    ObjectXInterval* end() { return items + count; }
+
+    void push(const ObjectXInterval& iv)
+    {
+        if (count < kCapacity) {
+            items[count++] = iv;
+            return;
+        }
+        // Переполнение возможно только в численном фолбэке для формы без
+        // аналитической ветки: расширяем последний интервал, не выходя за
+        // границы буфера.
+        items[count - 1].x1 = std::max(items[count - 1].x1, iv.x1);
+    }
+};
+
+ObjectXIntervals objectXIntervals(const ObjectGeometry& g, double y, double z, double terrainH);
 
 // Максимальный поперечный шаг сетки, при котором объект разрешён без
 // внутреннего автоуточнения: min(λ/(k·n) для диэлектрика, minExt/6 для

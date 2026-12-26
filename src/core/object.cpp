@@ -465,10 +465,9 @@ ObjectRefinement planObjectRefinement(const SolverConfig& cfg,
     return out;
 }
 
-std::vector<ObjectXInterval> objectXIntervals(const ObjectGeometry& g, double y, double z,
-                                              double terrainH)
+ObjectXIntervals objectXIntervals(const ObjectGeometry& g, double y, double z, double terrainH)
 {
-    std::vector<ObjectXInterval> out;
+    ObjectXIntervals out;
     if (!g.enabled)
         return out;
 
@@ -494,7 +493,7 @@ std::vector<ObjectXInterval> objectXIntervals(const ObjectGeometry& g, double y,
         if (rr < -eps * std::max(1.0, g.radius * g.radius))
             return out;
         const double half = std::sqrt(std::max(0.0, rr));
-        out.push_back(ObjectXInterval{g.centerX - half, g.centerX + half});
+        out.push(ObjectXInterval{g.centerX - half, g.centerX + half});
         return out;
     }
 
@@ -523,7 +522,7 @@ std::vector<ObjectXInterval> objectXIntervals(const ObjectGeometry& g, double y,
         x0 = std::max(x0, g.minX);
         x1 = std::min(x1, g.maxX);
         if (x1 >= x0 - eps)
-            out.push_back(ObjectXInterval{std::min(x0, x1), std::max(x0, x1)});
+            out.push(ObjectXInterval{std::min(x0, x1), std::max(x0, x1)});
         return out;
     }
 
@@ -566,14 +565,15 @@ std::vector<ObjectXInterval> objectXIntervals(const ObjectGeometry& g, double y,
         if (vMax < vMin - eps)
             return out;
 
-        std::vector<std::pair<double, double>> vSpans;
+        std::pair<double, double> vSpans[2];
+        int vSpanCount = 0;
         if (vMin <= eps) {
-            vSpans.push_back({-vMax, vMax});
+            vSpans[vSpanCount++] = {-vMax, vMax};
         } else if (vMax > vMin + eps) {
-            vSpans.push_back({-vMax, -vMin});
-            vSpans.push_back({vMin, vMax});
+            vSpans[vSpanCount++] = {-vMax, -vMin};
+            vSpans[vSpanCount++] = {vMin, vMax};
         }
-        if (vSpans.empty())
+        if (vSpanCount == 0)
             return out;
 
         // Ограничение по длине тоннеля: |u| <= halfX.
@@ -586,7 +586,8 @@ std::vector<ObjectXInterval> objectXIntervals(const ObjectGeometry& g, double y,
         // В поперечном сечении v = −sinYaw·t + cosYaw·dv.
         const double c = -g.sinYaw;
         const double d = g.cosYaw * dv;
-        for (const auto& span : vSpans) {
+        for (int si = 0; si < vSpanCount; ++si) {
+            const std::pair<double, double>& span = vSpans[si];
             double lo = tLo;
             double hi = tHi;
             if (std::abs(c) > 1.0e-14) {
@@ -604,19 +605,22 @@ std::vector<ObjectXInterval> objectXIntervals(const ObjectGeometry& g, double y,
             double x0 = std::max(g.minX, g.centerX + lo);
             double x1 = std::min(g.maxX, g.centerX + hi);
             if (x1 >= x0 - eps)
-                out.push_back(ObjectXInterval{std::min(x0, x1), std::max(x0, x1)});
+                out.push(ObjectXInterval{std::min(x0, x1), std::max(x0, x1)});
         }
 
-        std::sort(out.begin(), out.end(),
+        std::sort(out.items, out.items + out.count,
                   [](const ObjectXInterval& a, const ObjectXInterval& b) { return a.x0 < b.x0; });
-        std::vector<ObjectXInterval> merged;
-        for (const ObjectXInterval& iv : out) {
-            if (!merged.empty() && iv.x0 <= merged.back().x1 + 1.0e-9)
-                merged.back().x1 = std::max(merged.back().x1, iv.x1);
+        int mergedCount = 0;
+        for (int i = 0; i < out.count; ++i) {
+            const ObjectXInterval iv = out.items[i];
+            if (mergedCount > 0 && iv.x0 <= out.items[mergedCount - 1].x1 + 1.0e-9)
+                out.items[mergedCount - 1].x1 =
+                    std::max(out.items[mergedCount - 1].x1, iv.x1);
             else
-                merged.push_back(iv);
+                out.items[mergedCount++] = iv;
         }
-        return merged;
+        out.count = mergedCount;
+        return out;
     }
 
     // Форма без аналитической ветки: численная страховка по objectContains.
@@ -657,14 +661,14 @@ std::vector<ObjectXInterval> objectXIntervals(const ObjectGeometry& g, double y,
                     b = mid;
             }
             if (open)
-                out.push_back(ObjectXInterval{enterOpen, b});
+                out.push(ObjectXInterval{enterOpen, b});
             open = false;
         }
         xPrev = xCurr;
         inPrev = inCurr;
     }
     if (open)
-        out.push_back(ObjectXInterval{enterOpen, g.maxX});
+        out.push(ObjectXInterval{enterOpen, g.maxX});
     return out;
 }
 
