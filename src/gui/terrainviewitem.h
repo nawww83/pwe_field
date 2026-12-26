@@ -18,6 +18,9 @@ class TerrainViewItem : public QQuickPaintedItem {
     Q_PROPERTY(QVariantMap params READ params WRITE setParams NOTIFY paramsChanged)
     Q_PROPERTY(bool equalPlanScale READ equalPlanScale WRITE setEqualPlanScale NOTIFY
                    equalPlanScaleChanged)
+    // Текущая дальность расчёта для индикатора прогресса вдоль трассы (м).
+    // Отрицательное значение — индикатор скрыт (расчёт не идёт).
+    Q_PROPERTY(double progressX READ progressX WRITE setProgressX NOTIFY progressXChanged)
 
 public:
     explicit TerrainViewItem(QQuickItem* parent = nullptr);
@@ -28,11 +31,15 @@ public:
     bool equalPlanScale() const { return m_equalPlanScale; }
     void setEqualPlanScale(bool on);
 
+    double progressX() const { return m_progressX; }
+    void setProgressX(double x);
+
     void paint(QPainter* painter) override;
 
 signals:
     void paramsChanged();
     void equalPlanScaleChanged();
+    void progressXChanged();
 
 protected:
     void mousePressEvent(QMouseEvent* event) override;
@@ -55,6 +62,7 @@ private:
     QPointF m_lastPos;
     bool m_drag = false;
     bool m_equalPlanScale = false;
+    double m_progressX = -1.0;
 
     QString m_heightFilePath;
     int m_heightFileRevision = -1;

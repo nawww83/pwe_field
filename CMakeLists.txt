@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.25)
 
-project(pwe_field VERSION 1.5.5 LANGUAGES CXX)
+project(pwe_field VERSION 1.5.6 LANGUAGES CXX)
 
 # ---------------------------------------------------------------------------
 # Номер сборки
@@ -327,6 +327,7 @@ add_test(NAME pwe_backend COMMAND pwe_backend_test)
 # backend_test; в общем прогоне без аргумента они не участвуют, поэтому
 # регистрируем их отдельными тестами.
 add_test(NAME pwe_backend.pause COMMAND pwe_backend_test pause)
+add_test(NAME pwe_backend.cancel COMMAND pwe_backend_test cancel)
 add_test(NAME pwe_backend.nolive COMMAND pwe_backend_test nolive)
 add_test(NAME pwe_session COMMAND pwe_session_test)
 add_test(NAME pwe_zshift COMMAND pwe_zshift_test)
@@ -361,8 +362,8 @@ set_tests_properties(pwe_qml PROPERTIES
     TIMEOUT 180)
 # Расчётные проверки ядра и backend идут секунды-десятки секунд; таймаут
 # страхует CI от зависания на медленной машине.
-set_tests_properties(${_pwe_core_tests} pwe_backend pwe_backend.pause pwe_backend.nolive
-    pwe_session pwe_zshift PROPERTIES TIMEOUT 900)
+set_tests_properties(${_pwe_core_tests} pwe_backend pwe_backend.pause pwe_backend.cancel
+    pwe_backend.nolive pwe_session pwe_zshift PROPERTIES TIMEOUT 900)
 # Две тяжёлые группы при ctest -j идут одновременно и делят машину: на
 # 4 ядрах / 8 потоках одна группа доходила до 900 с и упиралась в общий лимит
 # (замеры: 792 с при спокойном прогоне и таймаут под возросшей нагрузкой).
@@ -385,7 +386,8 @@ set_tests_properties(pwe_core.threading_and_perf PROPERTIES RUN_SERIAL TRUE)
 #
 # Группа threading_and_perf идёт отдельно (RUN_SERIAL) и без ограничения: она
 # сама переключает потоки и меряет относительную производительность.
-set(_pwe_parallel_tests ${_pwe_core_tests} pwe_backend pwe_backend.pause pwe_backend.nolive)
+set(_pwe_parallel_tests ${_pwe_core_tests} pwe_backend pwe_backend.pause pwe_backend.cancel
+    pwe_backend.nolive)
 list(REMOVE_ITEM _pwe_parallel_tests pwe_core.threading_and_perf)
 set_tests_properties(${_pwe_parallel_tests} PROPERTIES
     ENVIRONMENT "OMP_NUM_THREADS=2;OMP_WAIT_POLICY=PASSIVE")

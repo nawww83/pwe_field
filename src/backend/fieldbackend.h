@@ -23,6 +23,10 @@ class FieldBackend : public QObject {
     // Пауза: расчёт идёт, но стоит на месте; результат от неё не зависит.
     Q_PROPERTY(bool paused READ paused NOTIFY pausedChanged)
     Q_PROPERTY(double progress READ progress NOTIFY progressChanged)
+    // Текущая дальность марша вдоль X (м). В отличие от progress (доля работы
+    // с учётом проходов и стоимости объектов) это физическая координата:
+    // по ней в 3D-окне рисуется линия продвижения вдоль трассы.
+    Q_PROPERTY(double currentX READ currentX NOTIFY currentXChanged)
     // Оценка оставшегося времени по текущей доле марша: «Осталось ~2 мин 10 с».
     // Пусто, пока данных мало (первые проценты) или расчёт не идёт.
     Q_PROPERTY(QString etaText READ etaText NOTIFY etaTextChanged)
@@ -97,6 +101,7 @@ public:
     bool running() const { return m_running; }
     bool paused() const { return m_paused; }
     double progress() const { return m_progress; }
+    double currentX() const { return m_currentX.load(std::memory_order_relaxed); }
     QString etaText() const { return m_etaText; }
     QString elapsedText() const { return m_elapsedText; }
     QString status() const { return m_status; }
@@ -233,6 +238,7 @@ signals:
     void runningChanged();
     void pausedChanged();
     void progressChanged();
+    void currentXChanged();
     void etaTextChanged();
     void elapsedTextChanged();
     void statusChanged();
@@ -321,6 +327,10 @@ private:
     bool m_running = false;
     bool m_paused = false;
     double m_progress = 0.0;
+    // Физическая дальность текущего шага марша: пишет решатель, читает
+    // интерфейс; значение уведомления хранится отдельно (в UI-потоке).
+    std::atomic<double> m_currentX{-1.0};
+    double m_currentXNotified = -1.0;
     QString m_status;
     // Таймер всего прогона: стартует в start(), из него считается и
     // прошедшее время, и оценка остатка. Доля прогресса — от решателя.

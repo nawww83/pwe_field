@@ -62,6 +62,17 @@ void TerrainViewItem::setEqualPlanScale(bool on)
     emit equalPlanScaleChanged();
 }
 
+void TerrainViewItem::setProgressX(double x)
+{
+    if (!std::isfinite(x))
+        x = -1.0;
+    if (std::abs(m_progressX - x) < 1.0e-9)
+        return;
+    m_progressX = x;
+    update();
+    emit progressXChanged();
+}
+
 bool TerrainViewItem::attachHeightField(pwe::TerrainConfig& cfg, double xMax, double ySpan,
                                         double y0)
 {
@@ -633,6 +644,63 @@ void TerrainViewItem::paint(QPainter* painter)
          << toScreen(project(halfWorldX, halfWorldY, 0.0))
          << toScreen(project(-halfWorldX, halfWorldY, 0.0));
     painter->drawPolygon(base);
+
+    // Индикатор прогресса расчёта: яркая линия вдоль оси трассы (y = 0) от
+    // источника до текущей дальности марша, повторяющая рельеф. Длина линии
+    // прямо пропорциональна пройденной дальности, а точка на конце показывает,
+    // где решатель находится сейчас. Рисуем после поверхности, чтобы линия не
+    // терялась на фоне рельефа и объектов, но до антенны — её маркер остаётся
+    // сверху.
+    if (m_progressX >= 0.0 && xMax > 0.0) {
+        const double progressMax = std::clamp(m_progressX, 0.0, xMax);
+        if (progressMax > 1.0e-9) {
+            constexpr int kProgressSeg = 72;
+            QPolygonF line;
+            line.reserve(kProgressSeg + 1);
+            for (int i = 0; i <= kProgressSeg; ++i) {
+                const double px = progressMax * static_cast<double>(i) / kProgressSeg;
+                const double h = pwe::sampleTerrain(cfg, px, 0.0).h;
+                const auto w = worldFromPhysical(px, 0.0, h);
+                line << toScreen(project(w[0], w[1], w[2]));
+            }
+
+            painter->save();
+            painter->setBrush(Qt::NoBrush);
+            painter->setPen(QPen(QColor(16, 18, 22, 220), 5.0, Qt::SolidLine, Qt::RoundCap,
+                                 Qt::RoundJoin));
+            painter->drawPolyline(line);
+            painter->setPen(QPen(QColor(255, 232, 140), 2.4, Qt::SolidLine, Qt::RoundCap,
+                                 Qt::RoundJoin));
+            painter->drawPolyline(line);
+
+            const QPointF end = line.back();
+            painter->setPen(QPen(QColor(16, 18, 22), 1.0));
+            painter->setBrush(QColor(255, 232, 140));
+            painter->drawEllipse(end, 4.5, 4.5);
+
+            QFont progressFont = painter->font();
+            progressFont.setPointSizeF(8.5);
+            progressFont.setFeature("tnum", 1);
+            painter->setFont(progressFont);
+            const QString label =
+                QStringLiteral("x = %1 м").arg(QString::number(progressMax, 'f', 1));
+            const QFontMetricsF fm(progressFont);
+            const double tw = fm.horizontalAdvance(label) + 14.0;
+            const double th = 20.0;
+            QRectF labelRect(end.x() + 10.0, end.y() - th - 8.0, tw, th);
+            if (labelRect.right() > width() - 8.0)
+                labelRect.moveLeft(end.x() - 10.0 - tw);
+            labelRect.moveLeft(std::max(8.0, labelRect.left()));
+            labelRect.moveTop(std::clamp(labelRect.top(), 8.0, std::max(8.0, height() - th - 8.0)));
+            painter->setPen(Qt::NoPen);
+            painter->setBrush(QColor(16, 18, 22, 224));
+            painter->drawRoundedRect(labelRect, 4.0, 4.0);
+            painter->setPen(QColor(255, 232, 140));
+            painter->drawText(labelRect.adjusted(7.0, 0.0, -7.0, 0.0),
+                              Qt::AlignLeft | Qt::AlignVCenter, label);
+            painter->restore();
+        }
+    }
 
     // Источник поля — антенна в точке (x = 0, y = 0). Вертикальная штриховая
     // линия показывает её высоту над поверхностью в том же масштабе, что и

@@ -461,9 +461,13 @@ public:
     // сетку лишний раз между потоками.
     using LiveFn = std::function<void(std::shared_ptr<const FieldSlice>)>;
 
+    // currentX — текущая физическая дальность марша (обновляется после каждого
+    // принятого шага и при смене прохода): по ней интерфейс рисует индикатор
+    // продвижения вдоль трассы, в том числе в обратном проходе отражений.
     SolverResult run(const SolverConfig& cfg, const std::atomic_bool* cancel = nullptr,
                      const ProgressFn& progress = {}, const LiveFn& live = {},
-                     const std::atomic_bool* pause = nullptr) const;
+                     const std::atomic_bool* pause = nullptr,
+                     std::atomic<double>* currentX = nullptr) const;
 };
 
 } // namespace pwe

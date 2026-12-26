@@ -1771,6 +1771,9 @@ ApplicationWindow {
                 return "Пауза — данных для профиля ещё нет"
             return "Пауза — правый клик по карте строит профиль по текущему сечению"
         }
+        if (win.profiles.length > 0 && win.profiles[0].preview)
+            return "Остановлено · предварительный срез x = "
+                   + Number(backend.sliceData.x).toFixed(1) + " м"
         return win.profiles.length > 1
                ? "Кривых: " + win.profiles.length
                  + " · правый клик по карте — добавить ещё"
@@ -2213,6 +2216,7 @@ ApplicationWindow {
                                     font.pixelSize: 12
                                     text: "Сохранить поле…"
                                     enabled: !backend.running && backend.sliceLabels.length > 0
+                                             && backend.sliceData.preview !== true
                                     onClicked: saveFieldDialog.open()
 
                                     HoverHandler {
@@ -2230,6 +2234,7 @@ ApplicationWindow {
                                     font.pixelSize: 12
                                     text: "Сжатое поле…"
                                     enabled: !backend.running && backend.sliceLabels.length > 0
+                                             && backend.sliceData.preview !== true
                                     onClicked: saveFieldCompressedDialog.open()
 
                                     HoverHandler {
@@ -4321,6 +4326,9 @@ ApplicationWindow {
         // в нём заблокированы: марш уже идёт по зафиксированным значениям.
         paramsLocked: backend.running
         calcPaused: backend.paused
+        // Линия прогресса вдоль трассы в 3D-виде: текущая дальность марша,
+        // пока расчёт идёт (на паузе остаётся на месте).
+        progressX: backend.running ? backend.currentX : -1
     }
 
     // ------------------------------------------------------------------

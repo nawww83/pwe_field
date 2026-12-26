@@ -5,7 +5,10 @@
 //   pwe_backend_test            — быстрый тест на сетке 64x64;
 //   pwe_backend_test defaults   — прогон с параметрами интерфейса по умолчанию
 //                                 и сохранение срезов в PNG (для визуальной
-//                                 проверки).
+//                                 проверки);
+//   pwe_backend_test pause      — пауза, профиль на паузе и продолжение;
+//   pwe_backend_test cancel     — остановка на паузе с доступным кадром;
+//   pwe_backend_test nolive     — расчёт без кадров живой карты.
 #include "fieldbackend.h"
 #include "fieldcodec.h"
 #include "terrainfile.h"
@@ -252,6 +255,101 @@ int main(int argc, char* argv[])
                   << "', профиль на паузе=" << (profileOk ? "да" : "нет")
                   << ", переключение на ходу=" << (runSwitchOk ? "да" : "нет")
                   << ", переключение на паузе=" << (pausedSwitchOk ? "да" : "нет") << ")\n";
+        return ok ? 0 : 1;
+    }
+
+    // Остановка на паузе до готовых срезов: последний живой кадр должен
+    // остаться доступным — строка в списке «Срез», профиль и переключение
+    // величины/оси. Сохранить его как полный срез нельзя.
+    if (modeArg == QStringLiteral("cancel")) {
+        QVariantMap pp;
+        pp[QStringLiteral("ny")] = 256;
+        pp[QStringLiteral("nz")] = 128;
+        pp[QStringLiteral("dy")] = 0.15;
+        pp[QStringLiteral("dz")] = 0.15;
+        pp[QStringLiteral("frequencyMHz")] = 1000.0;
+        pp[QStringLiteral("xMax")] = 45.0;
+        pp[QStringLiteral("dx")] = 0.25;
+        pp[QStringLiteral("antennaHeight")] = 5.0;
+        pp[QStringLiteral("beamWidthYDeg")] = 8.0;
+        pp[QStringLiteral("beamWidthZDeg")] = 8.0;
+        pp[QStringLiteral("terrainKind")] = QStringLiteral("flat");
+        pp[QStringLiteral("pmlWidth")] = 8;
+        pp[QStringLiteral("slices")] = QStringLiteral("45");
+        pp[QStringLiteral("mode")] = QStringLiteral("field");
+
+        bool pauseSeen = false;
+        bool pausedOk = false, finished = false;
+        bool labelOk = false, profileOk = false, switchOk = false, saveRejected = false;
+        bool currentXOk = false;
+
+        QObject::connect(&backend, &FieldBackend::sliceDataChanged, &app, [&]() {
+            if (pauseSeen || !backend.running() || backend.paused())
+                return;
+            if (!backend.sliceData().value(QStringLiteral("preview")).toBool())
+                return;
+            pauseSeen = true;
+            backend.pause();
+            QTimer::singleShot(200, &app, [&]() {
+                pausedOk = backend.paused() &&
+                           backend.sliceData().value(QStringLiteral("preview")).toBool();
+                // Индикатор прогресса на 3D-трассе получает физическую
+                // дальность марша, а не долю работы.
+                currentXOk = std::isfinite(backend.currentX()) && backend.currentX() > 0.0 &&
+                             backend.currentX() <= 45.0;
+                backend.cancel();
+            });
+        });
+        QObject::connect(&backend, &FieldBackend::runningChanged, &app, [&]() {
+            if (backend.running() || !pauseSeen)
+                return;
+            finished = true;
+            const QStringList labels = backend.sliceLabels();
+            const QVariantMap data = backend.sliceData();
+            const double x = data.value(QStringLiteral("x")).toDouble();
+            const QImage image = data.value(QStringLiteral("image")).value<QImage>();
+            labelOk = backend.status() == QStringLiteral("Отменено") &&
+                      backend.errorText().isEmpty() && labels.size() == 1 &&
+                      labels.first().contains(QStringLiteral("x =")) &&
+                      labels.first().contains(QStringLiteral("кадр")) &&
+                      data.value(QStringLiteral("preview")).toBool() && std::isfinite(x) &&
+                      !image.isNull();
+            const QVariantMap prof = backend.profile(QStringLiteral("vertical"), 0.0);
+            profileOk = prof.value(QStringLiteral("preview")).toBool() &&
+                        !prof.value(QStringLiteral("values")).toList().isEmpty() &&
+                        prof.value(QStringLiteral("axis")).toList().size() ==
+                            prof.value(QStringLiteral("values")).toList().size();
+            backend.setDisplayMode(QStringLiteral("loss"));
+            backend.setZAbsolute(true);
+            const QVariantMap switched = backend.sliceData();
+            const QVariantMap profSwitched = backend.profile(QStringLiteral("vertical"), 5.0);
+            switchOk = switched.value(QStringLiteral("preview")).toBool() &&
+                       switched.value(QStringLiteral("loss")).toBool() &&
+                       switched.value(QStringLiteral("zAbsolute")).toBool() &&
+                       !switched.value(QStringLiteral("image")).value<QImage>().isNull() &&
+                       profSwitched.value(QStringLiteral("preview")).toBool();
+            const QVariantMap saved = backend.saveField(
+                QDir::temp().filePath(QStringLiteral("pwe_cancel_preview.pwefield")));
+            saveRejected = !saved.value(QStringLiteral("ok")).toBool() &&
+                           saved.value(QStringLiteral("error")).toString().contains(
+                               QStringLiteral("нет посчитанного поля"));
+            app.quit();
+        });
+        QTimer::singleShot(120000, &app, [&]() { app.exit(2); });
+        backend.start(pp);
+        app.exec();
+        const bool ok = pausedOk && finished && labelOk && profileOk && switchOk && saveRejected &&
+                        currentXOk;
+        std::cout << "cancel:  "
+                  << (ok ? "после остановки кадр доступен в списке, профиле и режимах"
+                         : "ОШИБКА ОСТАНОВКИ НА ПАУЗЕ")
+                  << " (пауза=" << (pausedOk ? "да" : "нет")
+                  << ", список/кадр=" << (labelOk ? "да" : "нет")
+                  << ", профиль=" << (profileOk ? "да" : "нет")
+                  << ", переключение=" << (switchOk ? "да" : "нет")
+                  << ", сохранение отклонено=" << (saveRejected ? "да" : "нет")
+                  << ", дальность=" << (currentXOk ? "да" : "нет")
+                  << ", статус='" << backend.status().toStdString() << "')\n";
         return ok ? 0 : 1;
     }
 

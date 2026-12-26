@@ -1270,6 +1270,8 @@ void FieldBackend::start(const QVariantMap& params)
     // заполняем сразу, чтобы во время счёта он не был пустым. После прогона
     // подписи пересобираются по фактическим срезам (см. onFinished).
     m_cancel = false;
+    m_currentX.store(cfg.x0, std::memory_order_relaxed);
+    m_currentXNotified = cfg.x0;
     m_slices.clear();
     m_sliceIndex = 0;
     m_sliceLabels = sliceLabelsFor(cfg.sliceRanges, cfg.x0, cfg.xMax);
@@ -1294,6 +1296,7 @@ void FieldBackend::start(const QVariantMap& params)
     emit summaryChanged();
     emit summaryDetailChanged();
     emit runInfoChanged();
+    emit currentXChanged();
 
     m_pause = false;
     setPaused(false);
@@ -1376,6 +1379,11 @@ void FieldBackend::start(const QVariantMap& params)
                 QMetaObject::invokeMethod(
                     this,
                     [this, fraction, text]() {
+                        const double cx = m_currentX.load(std::memory_order_relaxed);
+                        if (std::abs(cx - m_currentXNotified) > 1.0e-9) {
+                            m_currentXNotified = cx;
+                            emit currentXChanged();
+                        }
                         // На паузе марш стоит: запоздавшее
                         // сообщение прогресса не должно ни
                         // двигать полосу, ни затирать «Пауза».
@@ -1395,7 +1403,7 @@ void FieldBackend::start(const QVariantMap& params)
                     },
                     Qt::QueuedConnection);
             },
-            liveFrame, &m_pause));
+            liveFrame, &m_pause, &m_currentX));
 
         QMetaObject::invokeMethod(
             this, [this, result]() mutable { onFinished(std::move(*result)); },
@@ -3018,38 +3026,58 @@ void FieldBackend::onFinished(pwe::SolverResult&& result)
     }
 
     if (!result.ok && result.slices.empty()) {
-        // Готовых срезов нет: запланированные подписи тоже убираем, иначе
-        // список предлагал бы срезы, которых не будет.
-        if (!m_sliceLabels.isEmpty()) {
-            m_sliceLabels.clear();
-            emit sliceLabelsChanged();
-            emit sliceIndexChanged();
-        }
-        if (!result.canceled) {
-            // Расчёт разошёлся или упал: последний живой кадр — не решение,
-            // его нельзя оставлять на карте как результат.
-            m_previewSlice.reset();
-            m_sliceData.clear();
-            m_sliceExact.clear();
-            m_sliceTerrain.clear();
-            m_sliceObjects.clear();
-            ++m_sliceRevision;
-            m_summary.clear();
-            m_summaryDetail.clear();
-            if (!m_warningText.isEmpty()) {
-                m_warningText.clear();
-                emit warningTextChanged();
+        // Остановили расчёт без готовых срезов, но последний живой кадр
+        // остался на карте. Он должен оставаться доступным: одна строка в
+        // списке «Срез», профили по этому сечению и переключение величины /
+        // оси. Иначе список пуст, пункты меню профилей заблокированы, и
+        // показанный кадр нельзя ни осмотреть, ни профилировать.
+        const bool keepPreview =
+            result.canceled && m_previewSlice && !m_sliceData.isEmpty();
+        if (keepPreview) {
+            const QString label = QStringLiteral("x = %1 м · кадр")
+                                      .arg(numfmt::number(m_previewSlice->x, 1));
+            QStringList labels;
+            labels << label;
+            if (m_sliceLabels != labels) {
+                m_sliceLabels = labels;
+                emit sliceLabelsChanged();
             }
-            emit sliceDataChanged();
-            emit sliceRevisionChanged();
-            emit summaryChanged();
-            emit summaryDetailChanged();
-        } else if (!m_sliceData.isEmpty()) {
-            // Остановили расчёт: последний кадр оставляем на карте, но он
-            // уже не «живой» — снимаем пометку, иначе карта врёт про
-            // продолжающийся счёт.
-            m_sliceData.insert(QStringLiteral("preview"), false);
-            emit sliceDataChanged();
+            if (m_sliceIndex != 0) {
+                m_sliceIndex = 0;
+                emit sliceIndexChanged();
+            }
+            if (!m_sliceData.value(QStringLiteral("preview")).toBool()) {
+                m_sliceData.insert(QStringLiteral("preview"), true);
+                emit sliceDataChanged();
+            }
+        } else {
+            // Готовых срезов и пригодного кадра нет: запланированные подписи
+            // тоже убираем, иначе список предлагал бы срезы, которых не будет.
+            if (!m_sliceLabels.isEmpty()) {
+                m_sliceLabels.clear();
+                emit sliceLabelsChanged();
+                emit sliceIndexChanged();
+            }
+            if (!result.canceled) {
+                // Расчёт разошёлся или упал: последний живой кадр — не решение,
+                // его нельзя оставлять на карте как результат.
+                m_previewSlice.reset();
+                m_sliceData.clear();
+                m_sliceExact.clear();
+                m_sliceTerrain.clear();
+                m_sliceObjects.clear();
+                ++m_sliceRevision;
+                m_summary.clear();
+                m_summaryDetail.clear();
+                if (!m_warningText.isEmpty()) {
+                    m_warningText.clear();
+                    emit warningTextChanged();
+                }
+                emit sliceDataChanged();
+                emit sliceRevisionChanged();
+                emit summaryChanged();
+                emit summaryDetailChanged();
+            }
         }
         setStatus(result.canceled ? QStringLiteral("Отменено") : QStringLiteral("Ошибка"));
         // Отмена — не ошибка: статус уже говорит «Отменено», а красный текст
@@ -3245,7 +3273,10 @@ void FieldBackend::rebuildSlice()
         // величины или оси высоты его нужно пересобрать по тем же данным:
         // опорное поле в кадре уже есть, счёт заново не нужен.
         if (m_previewSlice && !m_sliceData.isEmpty()) {
-            rebuildSliceData(*m_previewSlice, m_running);
+            // Кадр остаётся предварительным и после остановки: по нему
+            // строятся профили с пометкой «предварительный», а не по
+            // готовому срезу.
+            rebuildSliceData(*m_previewSlice, true);
             return;
         }
         m_sliceData.clear();

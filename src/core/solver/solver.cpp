@@ -101,10 +101,14 @@ struct SourceLayer {
 
 SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* cancel,
                             const ProgressFn& progress, const LiveFn& live,
-                            const std::atomic_bool* pause) const
+                            const std::atomic_bool* pause, std::atomic<double>* currentX) const
 {
     SolverResult res;
     const auto tStart = std::chrono::steady_clock::now();
+    const auto publishX = [&](double xPhys) {
+        if (currentX)
+            currentX->store(xPhys, std::memory_order_relaxed);
+    };
 
     Profile prof;
     prof.on = (std::getenv("PWE_PROFILE") != nullptr);
@@ -1337,6 +1341,7 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                 }
 
                 x += step;
+                publishX(passPhysX(x));
                 ++steps;
                 res.minDx = std::min(res.minDx, step);
                 // Слой, пришедшийся ровно на новый узел x, впрыскиваем до
@@ -1532,6 +1537,7 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                 }
             }
             x = passSStart;
+            publishX(passPhysX(x));
             steps = 0;
             totalIterations = 0.0;
             nextTarget = 0;
