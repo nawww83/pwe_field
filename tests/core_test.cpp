@@ -2,6 +2,7 @@
 #include "fft2.hpp"
 #include "logging.hpp"
 #include "solver/solver.hpp"
+#include "solver/solver_grid.hpp"
 #include "solver/solver_internal.hpp"
 
 #include <algorithm>
@@ -2958,6 +2959,76 @@ void runObject()
                       std::abs(imp[11 * cn + 11] - Complex(0.0625, 0.0)) < 1.0e-12 &&
                       std::abs(imp[5 * cn + 5]) == 0.0,
                   "Отражения: сглаживание источника — биномиальное ядро 3×3");
+
+            // Понижение поля с уточнённой сетки на базовую: резкое спектральное
+            // обрезание даёт звон Гиббса от мелкомасштабной структуры в объекте
+            // (на срезе — «крест» вдоль осей Y и Z на уровне −50…−60 дБ).
+            // Плавный спад на краю полосы оставляет поле вне объекта гладким.
+            {
+                const int fn = 64;
+                const int ccn = 32;
+                std::vector<Complex> fine(static_cast<size_t>(fn) * fn, Complex(0.0, 0.0));
+                for (int j = 0; j < fn; ++j) {
+                    for (int m = 0; m < fn; ++m) {
+                        const double y = j - fn / 2;
+                        const double z = m - fn / 2;
+                        double re = std::exp(-(y * y + z * z) / 100.0);
+                        double im = 0.0;
+                        const double r2 = y * y + z * z;
+                        if (r2 <= 16.0) {
+                            const double ph = 20.0 * std::sqrt(std::max(16.0 - r2, 0.0)) / 4.0;
+                            const double c = std::cos(ph);
+                            const double s = std::sin(ph);
+                            const double nr = re * c;
+                            im = re * s;
+                            re = nr;
+                        }
+                        fine[static_cast<size_t>(j) * fn + m] = Complex(re, im);
+                    }
+                }
+                std::vector<Complex> coarse;
+                detail::resampleGridField(fine, fn, fn, coarse, ccn, ccn, 1);
+                double peak = 0.0;
+                for (const Complex& v : coarse)
+                    peak = std::max(peak, std::abs(v));
+                double periph = 0.0;
+                for (int j = 0; j < ccn; ++j) {
+                    for (int m = 0; m < ccn; ++m) {
+                        const double y = j - ccn / 2;
+                        const double z = m - ccn / 2;
+                        if (y * y + z * z >= 12.0 * 12.0)
+                            periph = std::max(
+                                periph, std::abs(coarse[static_cast<size_t>(j) * ccn + m]));
+                    }
+                }
+                const double ratio = (peak > 0.0) ? periph / peak : 1.0;
+                check(ratio < 0.006,
+                      "Объект: понижение сетки не даёт звона Гиббса «крестом»",
+                      "хвост " + std::to_string(20.0 * std::log10(std::max(ratio, 1.0e-30))) +
+                          " дБ");
+
+                // Плавный край полосы не должен искажать гладкое поле,
+                // разрешённое базовой сеткой: результат совпадает с отсчётами
+                // мелкого поля в узлах грубой сетки.
+                for (int j = 0; j < fn; ++j) {
+                    for (int m = 0; m < fn; ++m) {
+                        const double y = j - fn / 2;
+                        const double z = m - fn / 2;
+                        fine[static_cast<size_t>(j) * fn + m] =
+                            Complex(std::exp(-(y * y + z * z) / 100.0), 0.0);
+                    }
+                }
+                detail::resampleGridField(fine, fn, fn, coarse, ccn, ccn, 1);
+                double smoothErr = 0.0;
+                for (int j = 0; j < ccn; ++j)
+                    for (int m = 0; m < ccn; ++m)
+                        smoothErr = std::max(
+                            smoothErr,
+                            std::abs(coarse[static_cast<size_t>(j) * ccn + m] -
+                                     fine[static_cast<size_t>(2 * j) * fn + 2 * m]));
+                check(smoothErr < 1.0e-4, "Объект: понижение сетки сохраняет гладкое поле",
+                      "ошибка " + std::to_string(smoothErr));
+            }
         }
 
         // Диэлектрическая сфера с автоуточнением и двумя проходами:

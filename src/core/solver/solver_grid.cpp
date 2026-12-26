@@ -340,7 +340,8 @@ void GridBlock::applyWideAngle(std::vector<Complex>& field, double step, Profile
 // Перенос поля между сетками одной физической области (обе — степени
 // двойки) через спектр: повышение — дополнение спектра нулями (с делением
 // найквистовской моды), понижение — отбрасывание частот выше новой
-// найквистовой. Такой перенос точен для полей, разрешённых базовой сеткой.
+// найквистовой с плавным спадом у края полосы (см. resampleGridField).
+// Такой перенос точен для полей, разрешённых базовой сеткой.
 struct FreqBins {
     int dst[2] = {0, 0};
     double w[2] = {0.0, 0.0};
@@ -402,15 +403,52 @@ void resampleGridField(const std::vector<Complex>& src, int sNy, int sNz, std::v
     const std::vector<FreqBins> jm = freqBinMap(sNy, dNy);
     const std::vector<FreqBins> mm = freqBinMap(sNz, dNz);
     const double scale = (static_cast<double>(dNy) * dNz) / (static_cast<double>(sNy) * sNz);
+
+    // При понижении сетки резкое обрезание спектра на новой частоте
+    // Найквиста даёт звон Гиббса от мелкомасштабной структуры поля (например,
+    // осцилляций внутри диэлектрического объекта) по всей поперечной
+    // плоскости: на срезе видны лучи-«крест» вдоль осей Y и Z на уровне
+    // −50…−60 дБ. Поэтому высокочастотный край полосы гасим плавно до нуля;
+    // основная часть спектра (до 0.7 новой частоты Найквиста) переносится
+    // без искажений. При повышении сетки окно не нужно.
+    auto taperTable = [](int srcN, int dstN) {
+        std::vector<double> table;
+        if (dstN >= srcN)
+            return table;
+        constexpr double kKeep = 0.7;
+        table.resize(static_cast<size_t>(srcN));
+        for (int a = 0; a < srcN; ++a) {
+            const int fa = (a < srcN / 2) ? a : a - srcN;
+            const double norm = std::abs(static_cast<double>(fa)) / (0.5 * dstN);
+            if (norm <= kKeep)
+                table[static_cast<size_t>(a)] = 1.0;
+            else if (norm >= 1.0)
+                table[static_cast<size_t>(a)] = 0.0;
+            else {
+                const double t = (norm - kKeep) / (1.0 - kKeep);
+                table[static_cast<size_t>(a)] = 0.5 * (1.0 + std::cos(kPi * t));
+            }
+        }
+        return table;
+    };
+    const std::vector<double> jTaper = taperTable(sNy, dNy);
+    const std::vector<double> mTaper = taperTable(sNz, dNz);
+
     for (int j = 0; j < sNy; ++j) {
         const FreqBins& jb = jm[static_cast<size_t>(j)];
         if (jb.count == 0)
+            continue;
+        const double wj = jTaper.empty() ? 1.0 : jTaper[static_cast<size_t>(j)];
+        if (wj == 0.0)
             continue;
         for (int m = 0; m < sNz; ++m) {
             const FreqBins& mb = mm[static_cast<size_t>(m)];
             if (mb.count == 0)
                 continue;
-            const Complex v = spec[static_cast<size_t>(j) * sNz + m] * scale;
+            const double wm = mTaper.empty() ? 1.0 : mTaper[static_cast<size_t>(m)];
+            if (wm == 0.0)
+                continue;
+            const Complex v = spec[static_cast<size_t>(j) * sNz + m] * (scale * wj * wm);
             for (int ij = 0; ij < jb.count; ++ij)
                 for (int im = 0; im < mb.count; ++im)
                     dst[static_cast<size_t>(jb.dst[ij]) * dNz + mb.dst[im]] +=
