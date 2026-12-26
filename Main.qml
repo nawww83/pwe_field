@@ -4326,7 +4326,7 @@ ApplicationWindow {
         // в нём заблокированы: марш уже идёт по зафиксированным значениям.
         paramsLocked: backend.running
         calcPaused: backend.paused
-        // Линия прогресса вдоль трассы в 3D-виде: текущая дальность марша,
+        // Поперечная линия прогресса в 3D-виде: текущая дальность марша,
         // пока расчёт идёт (на паузе остаётся на месте).
         progressX: backend.running ? backend.currentX : -1
     }

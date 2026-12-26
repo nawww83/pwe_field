@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <limits>
 #include <vector>
 
 namespace {
@@ -645,23 +646,32 @@ void TerrainViewItem::paint(QPainter* painter)
          << toScreen(project(-halfWorldX, halfWorldY, 0.0));
     painter->drawPolygon(base);
 
-    // Индикатор прогресса расчёта: яркая линия вдоль оси трассы (y = 0) от
-    // источника до текущей дальности марша, повторяющая рельеф. Длина линии
-    // прямо пропорциональна пройденной дальности, а точка на конце показывает,
-    // где решатель находится сейчас. Рисуем после поверхности, чтобы линия не
-    // терялась на фоне рельефа и объектов, но до антенны — её маркер остаётся
-    // сверху.
+    // Индикатор прогресса расчёта: яркая поперечная линия на текущей
+    // дальности марша x = progressMax, пересекающая трассу по всей ширине Y и
+    // повторяющая рельеф h(x, y). Положение линии прямо показывает, докуда
+    // дошёл решатель; точка и подпись — в центре трассы (y = 0). Рисуем после
+    // поверхности, чтобы линия не терялась на фоне рельефа и объектов, но до
+    // антенны — её маркер остаётся сверху.
     if (m_progressX >= 0.0 && xMax > 0.0) {
         const double progressMax = std::clamp(m_progressX, 0.0, xMax);
         if (progressMax > 1.0e-9) {
             constexpr int kProgressSeg = 72;
             QPolygonF line;
             line.reserve(kProgressSeg + 1);
+            QPointF centerPoint;
+            // Ближайший к y = 0 узел ломаной (yMin может не быть симметричным).
+            double bestCenterDist = std::numeric_limits<double>::max();
             for (int i = 0; i <= kProgressSeg; ++i) {
-                const double px = progressMax * static_cast<double>(i) / kProgressSeg;
-                const double h = pwe::sampleTerrain(cfg, px, 0.0).h;
-                const auto w = worldFromPhysical(px, 0.0, h);
-                line << toScreen(project(w[0], w[1], w[2]));
+                const double t = static_cast<double>(i) / kProgressSeg;
+                const double py = yMin + ySpan * t;
+                const double h = pwe::sampleTerrain(cfg, progressMax, py).h;
+                const auto w = worldFromPhysical(progressMax, py, h);
+                const QPointF sp = toScreen(project(w[0], w[1], w[2]));
+                line << sp;
+                if (std::abs(py) < bestCenterDist) {
+                    bestCenterDist = std::abs(py);
+                    centerPoint = sp;
+                }
             }
 
             painter->save();
@@ -673,7 +683,7 @@ void TerrainViewItem::paint(QPainter* painter)
                                  Qt::RoundJoin));
             painter->drawPolyline(line);
 
-            const QPointF end = line.back();
+            const QPointF end = centerPoint;
             painter->setPen(QPen(QColor(16, 18, 22), 1.0));
             painter->setBrush(QColor(255, 232, 140));
             painter->drawEllipse(end, 4.5, 4.5);

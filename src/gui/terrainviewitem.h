@@ -18,7 +18,7 @@ class TerrainViewItem : public QQuickPaintedItem {
     Q_PROPERTY(QVariantMap params READ params WRITE setParams NOTIFY paramsChanged)
     Q_PROPERTY(bool equalPlanScale READ equalPlanScale WRITE setEqualPlanScale NOTIFY
                    equalPlanScaleChanged)
-    // Текущая дальность расчёта для индикатора прогресса вдоль трассы (м).
+    // Текущая дальность расчёта для поперечного индикатора прогресса (м).
     // Отрицательное значение — индикатор скрыт (расчёт не идёт).
     Q_PROPERTY(double progressX READ progressX WRITE setProgressX NOTIFY progressXChanged)
 
