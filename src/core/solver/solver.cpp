@@ -480,8 +480,12 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
         // Поле на базовой сетке для срезов и живой карты: после каждого
         // принятого шага синхронизируется с активной сеткой (внутри объекта
         // — понижением уточнённого поля). prev/curr — на xPrev/x.
+        // На уточнённой сетке синхронизация ленивая: baseCurrValid показывает,
+        // что baseCurr соответствует полю на текущей x (иначе его нужно
+        // пересчитать из сохранённого поля предыдущего шага un).
         std::vector<Complex> basePrev = u;
         std::vector<Complex> baseCurr = u;
+        bool baseCurrValid = true;
         prof.setup += since(tSetup);
 
         // Состояние переключения сетки. adaptive — уточнение включено;
@@ -596,13 +600,17 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
         auto switchToBase = [&]() {
             const auto tSwitch = Clock::now();
             const int workers = std::max(1, liveWorkers());
-            std::vector<Complex> base;
-            resampleGridField(u, fineBlock.ny, fineBlock.nz, base, baseBlock.ny, baseBlock.nz,
-                              workers);
-            zeroFieldEdges(base, baseBlock.ny, baseBlock.nz);
+            if (!baseCurrValid) {
+                resampleGridField(u, fineBlock.ny, fineBlock.nz, baseCurr, baseBlock.ny,
+                                  baseBlock.nz, workers);
+                zeroFieldEdges(baseCurr, baseBlock.ny, baseBlock.nz);
+                baseCurrValid = true;
+            }
+            // На шаге выхода из объекта baseCurr уже совпадает с пониженным
+            // полем на текущей x — второй спектральный перенос не нужен.
+            std::vector<Complex> base = baseCurr;
             u.swap(base);
             un = u;
-            baseCurr = u;
             active = &baseBlock;
             fineActive = false;
             {
@@ -867,6 +875,7 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                     zeroFieldEdges(base, baseBlock.ny, baseBlock.nz);
                     baseCurr.swap(base);
                     basePrev = baseCurr;
+                    baseCurrValid = true;
                 }
             }
 
@@ -987,6 +996,14 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                         maxFieldSeen = std::max(maxFieldSeen, maxAbs);
                         failedStep = step;
                         return true;
+                    }
+                    // Пауза могла быть нажата во время длинного шага: не
+                    // начинаем следующую попытку, пока расчёт приостановлен.
+                    // Отмена во время паузы тоже обрабатывается здесь.
+                    if (!waitWhilePaused(pause, cancel)) {
+                        res.canceled = true;
+                        res.error = "Расчёт отменён";
+                        return false;
                     }
                     step *= 0.5;
                     ++subdiv;
@@ -1264,17 +1281,59 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                 }
 
                 // Синхронизация поля базовой сетки для срезов и живой карты.
+                // Внутри объекта шаг по X сильно дробится, а перенос с
+                // уточнённой сетки через БПФ дорог, поэтому на уточнённой
+                // сетке понижаем поле лениво — только когда шаг пересекает
+                // метку среза, кадр живой карты или границу выхода из объекта.
+                const double xNew = x + step;
                 if (stepOnFine) {
-                    basePrev = baseCurr;
-                    std::vector<Complex> base;
-                    resampleGridField(u, fineBlock.ny, fineBlock.nz, base, baseBlock.ny,
-                                      baseBlock.nz, std::max(1, liveWorkers()));
-                    zeroFieldEdges(base, baseBlock.ny, baseBlock.nz);
-                    baseCurr.swap(base);
                     ++objectRefineSteps;
+                    bool needBase = false;
+                    if (!multiPass) {
+                        needBase = nextTarget < targets.size() &&
+                                   xNew >= targets[nextTarget] - epsX;
+                    } else {
+                        const double pPrev = passPhysX(x);
+                        const double pNew = passPhysX(xNew);
+                        const double lo = std::min(pPrev, pNew);
+                        const double hi = std::max(pPrev, pNew);
+                        for (size_t k = 0; k < targets.size(); ++k) {
+                            if (passTargetDone[k])
+                                continue;
+                            const double t = targets[k];
+                            if (t >= lo - epsX && t <= hi + epsX) {
+                                needBase = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!needBase && live && liveStep > 0.0 &&
+                        (!multiPass || (passIndex == 1 && !passBackward)) &&
+                        nextLive < passSEnd - epsX && nextLive <= xNew + epsX)
+                        needBase = true;
+                    if (!needBase && passAdaptive && xNew < passSEnd - epsX &&
+                        !insidePassObject(xNew))
+                        needBase = true;
+                    if (needBase) {
+                        const int workers = std::max(1, liveWorkers());
+                        if (baseCurrValid) {
+                            basePrev = baseCurr;
+                        } else {
+                            resampleGridField(un, fineBlock.ny, fineBlock.nz, basePrev,
+                                              baseBlock.ny, baseBlock.nz, workers);
+                            zeroFieldEdges(basePrev, baseBlock.ny, baseBlock.nz);
+                        }
+                        resampleGridField(u, fineBlock.ny, fineBlock.nz, baseCurr,
+                                          baseBlock.ny, baseBlock.nz, workers);
+                        zeroFieldEdges(baseCurr, baseBlock.ny, baseBlock.nz);
+                        baseCurrValid = true;
+                    } else {
+                        baseCurrValid = false;
+                    }
                 } else {
                     basePrev = un;
                     baseCurr = u;
+                    baseCurrValid = true;
                 }
 
                 x += step;
@@ -1507,6 +1566,7 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
             un = u;
             basePrev = u;
             baseCurr = u;
+            baseCurrValid = true;
             lastFailure = MarchFailure::None;
             lastFailureX = passSStart;
             lastPmlGuardX = passSStart - 1.0e9;

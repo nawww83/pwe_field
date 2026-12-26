@@ -2543,6 +2543,26 @@ void runObject()
             check(finite, "Авто-сетка: поле после выхода с объекта конечно");
         }
 
+        // Ленивая синхронизация базовой сетки внутри объекта (только на шагах
+        // среза, кадра живой карты или выхода из объекта) не меняет поле:
+        // прогон с кадрами обязан дать побитово те же срезы.
+        {
+            std::vector<double> frameX;
+            const SolverResult withLive = PweSolver().run(
+                cfg, nullptr, {}, [&](std::shared_ptr<const FieldSlice> s) {
+                    frameX.push_back(s->x);
+                });
+            bool same = full.ok && withLive.ok && full.steps == withLive.steps &&
+                        full.slices.size() == withLive.slices.size();
+            if (same) {
+                for (size_t i = 0; i < full.slices.size() && same; ++i)
+                    same = full.slices[i].values == withLive.slices[i].values;
+            }
+            check(same && !frameX.empty(),
+                  "Авто-сетка: живая карта на уточнённой сетке не меняет срезы",
+                  "кадров " + std::to_string(frameX.size()));
+        }
+
         // Предел памяти не вмещает ×2: фактор урезан до ×1, предупреждение
         // (objectRefineLimited) выставлено.
         SolverConfig cap = cfg;
@@ -3073,15 +3093,35 @@ void runObject()
             gc.object.epsR = 4.0;
             gc.object.sigma = 0.0;
             gc.object.reflectionPasses = 2;
-            gc.sliceRanges = {8.0};
+            gc.sliceRanges = {8.0, 15.0};
             const SolverResult gr = PweSolver().run(gc);
-            bool finiteVals = gr.ok && gr.objectRefineFactor >= 2 && gr.slices.size() == 1;
+            bool finiteVals = gr.ok && gr.objectRefineFactor >= 2 && gr.slices.size() == 2;
             if (finiteVals) {
-                for (double v : gr.slices[0].values)
-                    finiteVals = finiteVals && std::isfinite(v);
+                for (const FieldSlice& sl : gr.slices)
+                    for (double v : sl.values)
+                        finiteVals = finiteVals && std::isfinite(v);
             }
             check(finiteVals, "Отражения: сфера с автоуточнением и двумя проходами завершена",
                   gr.error + ", фактор=" + std::to_string(gr.objectRefineFactor));
+            if (finiteVals) {
+                // Срез 15 м лежит внутри сферы, а кадры живой карты приходятся
+                // на уточнённый участок: ленивая синхронизация базовой сетки
+                // должна дать те же срезы, что и прогон без кадров.
+                std::vector<double> frameX;
+                const SolverResult withLive = PweSolver().run(
+                    gc, nullptr, {}, [&](std::shared_ptr<const FieldSlice> s) {
+                        frameX.push_back(s->x);
+                    });
+                bool same = withLive.ok && withLive.steps == gr.steps &&
+                            withLive.slices.size() == gr.slices.size();
+                if (same) {
+                    for (size_t i = 0; i < gr.slices.size() && same; ++i)
+                        same = gr.slices[i].values == withLive.slices[i].values;
+                }
+                check(same && !frameX.empty(),
+                      "Отражения: живая карта на уточнённой сетке сферы не меняет срезы",
+                      "кадров " + std::to_string(frameX.size()));
+            }
         }
 
         // Три прохода: расчёт устойчив, срезы конечны. На обратном проходе
