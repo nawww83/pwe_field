@@ -377,6 +377,176 @@ void runFftAndSource()
     }
 
     // ------------------------------------------------------------------
+    // 1б. Смешанные размеры 2^k · 3^l (l <= 3): разложение Кули–Тьюки
+    // ------------------------------------------------------------------
+    {
+        const int smoothSizes[] = {24, 48, 96, 144, 192, 288, 384, 432, 576, 768, 1152, 1536, 27};
+        const bool sizesOk =
+            isSmoothFftSize(27) && isSmoothFftSize(24) && isSmoothFftSize(48) &&
+            isSmoothFftSize(144) && isSmoothFftSize(432) && isSmoothFftSize(1536) &&
+            !isSmoothFftSize(81) && !isSmoothFftSize(100) && isSmoothGridSize(144) &&
+            isSmoothGridSize(192) && isSmoothGridSize(432) && isSmoothGridSize(768) &&
+            !isSmoothGridSize(24) && !isSmoothGridSize(27) &&
+            nextSmoothGridSize(400, 16, 8192) == 432 &&
+            nextSmoothGridSize(384, 16, 8192) == 384 &&
+            nextSmoothGridSize(16, 16, 8192) == 16 &&
+            nextSmoothGridSize(10000, 16, 8192) == 8192;
+        check(sizesOk, "FFT2: допустимые размеры 2^k · 3^l и подбор сетки");
+
+        bool rejected81 = false;
+        try {
+            Fft2D bad(81);
+        } catch (const std::invalid_argument&) {
+            rejected81 = true;
+        }
+        check(rejected81, "FFT2: размер 81 (3^4) отвергается при l ≤ 3");
+
+        // 1D: сравнение с эталонным ДПФ и обратное преобразование.
+        double maxRefErr = 0.0;
+        double maxRt1 = 0.0;
+        double maxRt4 = 0.0;
+        int worstSize = 0;
+        for (int n : smoothSizes) {
+            std::vector<Complex> x(static_cast<size_t>(n));
+            for (int j = 0; j < n; ++j)
+                x[static_cast<size_t>(j)] =
+                    Complex(std::sin(0.37 * j + 0.1), std::cos(0.23 * j - 0.07));
+            std::vector<Complex> roots(static_cast<size_t>(n));
+            for (int k = 0; k < n; ++k)
+                roots[static_cast<size_t>(k)] =
+                    std::polar(1.0, -2.0 * kPi * static_cast<double>(k) / n);
+
+            Fft2D fft(n);
+            std::vector<Complex> y = x;
+            fft.forwardAlongZ(y, 1, n);
+            for (int q = 0; q < n; ++q) {
+                Complex sum(0.0, 0.0);
+                for (int j = 0; j < n; ++j) {
+                    const long long idx = static_cast<long long>(j) * q % n;
+                    sum += x[static_cast<size_t>(j)] * roots[static_cast<size_t>(idx)];
+                }
+                const double e = std::abs(y[static_cast<size_t>(q)] - sum);
+                if (e > maxRefErr) {
+                    maxRefErr = e;
+                    worstSize = n;
+                }
+            }
+            std::vector<Complex> z = y;
+            fft.inverseAlongZ(z, 1, n);
+            for (int j = 0; j < n; ++j)
+                maxRt1 = std::max(maxRt1, std::abs(z[static_cast<size_t>(j)] -
+                                                   x[static_cast<size_t>(j)]));
+
+            // Параллельные строки: тот же размер, threads = 4.
+            Fft2D fft4(n, 4);
+            std::vector<Complex> rows(static_cast<size_t>(4) * n);
+            for (int r = 0; r < 4; ++r)
+                for (int j = 0; j < n; ++j)
+                    rows[static_cast<size_t>(r) * n + j] =
+                        x[static_cast<size_t>(j)] * Complex(1.0, 0.1 * r);
+            const std::vector<Complex> rows0 = rows;
+            fft4.forwardAlongZ(rows, 4, n);
+            fft4.inverseAlongZ(rows, 4, n);
+            for (size_t i = 0; i < rows.size(); ++i)
+                maxRt4 = std::max(maxRt4, std::abs(rows[i] - rows0[i]));
+        }
+        check(maxRefErr < 1.0e-9, "FFT2 1D смешанные размеры: совпадение с эталонным ДПФ",
+              "макс ошибка " + std::to_string(maxRefErr) + " при N = " +
+                  std::to_string(worstSize));
+        check(maxRt1 < 1.0e-13 && maxRt4 < 1.0e-13,
+              "FFT2 1D смешанные размеры: inverse(forward(x)) при 1 и 4 потоках",
+              "ошибки " + std::to_string(maxRt1) + " / " + std::to_string(maxRt4));
+
+        // 2D: эталонное сепарабельное ДПФ на небольших смешанных сетках.
+        struct Pair {
+            int ny;
+            int nz;
+        };
+        auto fill2d = [](int ny, int nz) {
+            std::vector<Complex> a(static_cast<size_t>(ny) * nz);
+            for (int j = 0; j < ny; ++j)
+                for (int m = 0; m < nz; ++m)
+                    a[static_cast<size_t>(j) * nz + m] =
+                        Complex(std::sin(0.31 * j + 0.17 * m) + 0.25 * std::cos(0.07 * j * m),
+                                0.5 * std::cos(0.23 * j - 0.11 * m));
+            return a;
+        };
+        const Pair refPairs[] = {
+            {24, 48}, {48, 96}, {96, 144}, {144, 192}, {27, 27}, {24, 27}};
+        double max2dRef = 0.0;
+        for (const Pair& p : refPairs) {
+            const std::vector<Complex> src = fill2d(p.ny, p.nz);
+            Fft2D fft(std::max(p.ny, p.nz));
+            std::vector<Complex> got = src;
+            fft.forward(got, p.ny, p.nz);
+
+            std::vector<Complex> rootsY(static_cast<size_t>(p.ny));
+            std::vector<Complex> rootsZ(static_cast<size_t>(p.nz));
+            for (int k = 0; k < p.ny; ++k)
+                rootsY[static_cast<size_t>(k)] =
+                    std::polar(1.0, -2.0 * kPi * static_cast<double>(k) / p.ny);
+            for (int k = 0; k < p.nz; ++k)
+                rootsZ[static_cast<size_t>(k)] =
+                    std::polar(1.0, -2.0 * kPi * static_cast<double>(k) / p.nz);
+
+            std::vector<Complex> rowsRef(src.size());
+            for (int j = 0; j < p.ny; ++j) {
+                for (int qz = 0; qz < p.nz; ++qz) {
+                    Complex sum(0.0, 0.0);
+                    for (int m = 0; m < p.nz; ++m) {
+                        const long long idx = static_cast<long long>(m) * qz % p.nz;
+                        sum += src[static_cast<size_t>(j) * p.nz + m] *
+                               rootsZ[static_cast<size_t>(idx)];
+                    }
+                    rowsRef[static_cast<size_t>(j) * p.nz + qz] = sum;
+                }
+            }
+            for (int qy = 0; qy < p.ny; ++qy) {
+                for (int qz = 0; qz < p.nz; ++qz) {
+                    Complex sum(0.0, 0.0);
+                    for (int j = 0; j < p.ny; ++j) {
+                        const long long idx = static_cast<long long>(j) * qy % p.ny;
+                        sum += rowsRef[static_cast<size_t>(j) * p.nz + qz] *
+                               rootsY[static_cast<size_t>(idx)];
+                    }
+                    max2dRef = std::max(
+                        max2dRef,
+                        std::abs(got[static_cast<size_t>(qy) * p.nz + qz] - sum));
+                }
+            }
+        }
+        check(max2dRef < 1.0e-9, "FFT2 2D смешанные размеры: совпадение с эталонным ДПФ",
+              "макс ошибка " + std::to_string(max2dRef));
+
+        // 2D: круговой обход на всех смешанных размерах, 1 и 4 потока.
+        const Pair rtPairs[] = {{24, 48},   {48, 96},   {96, 144},   {144, 192},
+                                {192, 256}, {192, 288}, {288, 384},  {384, 432},
+                                {432, 576}, {576, 768}, {768, 1152}, {1152, 1536},
+                                {27, 27},   {24, 27}};
+        double max2dRt1 = 0.0;
+        double max2dRt4 = 0.0;
+        for (const Pair& p : rtPairs) {
+            const std::vector<Complex> src = fill2d(p.ny, p.nz);
+            for (int threads : {1, 4}) {
+                Fft2D fft(std::max(p.ny, p.nz), threads);
+                std::vector<Complex> work = src;
+                fft.forward(work, p.ny, p.nz);
+                fft.inverse(work, p.ny, p.nz);
+                double err = 0.0;
+                for (size_t i = 0; i < src.size(); ++i)
+                    err = std::max(err, std::abs(work[i] - src[i]));
+                if (threads == 1)
+                    max2dRt1 = std::max(max2dRt1, err);
+                else
+                    max2dRt4 = std::max(max2dRt4, err);
+            }
+        }
+        check(max2dRt1 < 1.0e-13 && max2dRt4 < 1.0e-13,
+              "FFT2 2D смешанные размеры: inverse(forward(x)) при 1 и 4 потоках",
+              "ошибки " + std::to_string(max2dRt1) + " / " + std::to_string(max2dRt4));
+    }
+
+    // ------------------------------------------------------------------
     // 2. Формирование источника через БПФ
     // ------------------------------------------------------------------
     {
@@ -634,7 +804,7 @@ void runFftAndSource()
     }
 
     // ------------------------------------------------------------------
-    // 1в. Валидация: размеры сетки должны быть степенями двойки
+    // 1в. Валидация: размеры сетки должны быть вида 2^k · 3^l
     // ------------------------------------------------------------------
     {
         SolverConfig badGrid = baseConfig();
@@ -645,7 +815,7 @@ void runFftAndSource()
         } catch (const std::invalid_argument&) {
             nonPow2Rejected = true;
         }
-        check(nonPow2Rejected, "Валидация: размер сетки не степень двойки отвергается");
+        check(nonPow2Rejected, "Валидация: недопустимый размер сетки отвергается");
 
         // PweSolver::run не пробрасывает исключение наружу, а возвращает
         // неуспешный результат с тем же текстом ошибки.
@@ -675,6 +845,96 @@ void runFftAndSource()
             losslessEps1Rejected = true;
         }
         check(losslessEps1Rejected, "Валидация: почва εr=1 без потерь отвергается");
+    }
+
+    // ------------------------------------------------------------------
+    // 1г. Решатель на смешанных сетках 2^k · 3^l:
+    //     широкая коррекция (192 × 144) и диэлектрик через Multigrid
+    //     (384 × 288).
+    // ------------------------------------------------------------------
+    {
+        SolverConfig wideCfg = baseConfig();
+        wideCfg.grid.ny = 192;
+        wideCfg.grid.nz = 144;
+        wideCfg.grid.dy = 0.1;
+        wideCfg.grid.dz = 0.1;
+        wideCfg.xMax = 12.0;
+        wideCfg.dx = 1.0;
+        wideCfg.pmlWidth = 12;
+        wideCfg.antenna.height = 6.0;
+        wideCfg.antenna.elevationDeg = 15.0;
+        wideCfg.antenna.beamWidthYDeg = 15.0;
+        wideCfg.antenna.beamWidthZDeg = 15.0;
+        wideCfg.sliceRanges = {12.0};
+        wideCfg.wideAngle = true;
+        wideCfg.sorMaxIter = 60;
+        const SolverResult wideRes = PweSolver().run(wideCfg);
+        bool wideFinite = wideRes.ok && wideRes.slices.size() == 1 &&
+                          wideRes.wideAngleCalls > 0;
+        if (wideFinite) {
+            for (double v : wideRes.slices[0].values)
+                wideFinite = wideFinite && std::isfinite(v);
+        }
+        check(wideFinite, "Решатель: широкая коррекция на сетке 192 × 144 (2^k · 3^l)",
+              wideRes.error + ", вызовов коррекции=" + std::to_string(wideRes.wideAngleCalls));
+
+        SolverConfig dielCfg = baseConfig();
+        dielCfg.frequencyHz = 3.0e8; // λ = 1 м
+        dielCfg.grid.ny = 384;
+        dielCfg.grid.nz = 288;
+        dielCfg.grid.dy = 0.1;
+        dielCfg.grid.dz = 0.1;
+        dielCfg.xMax = 3.0;
+        dielCfg.dx = 1.0;
+        dielCfg.pmlWidth = 16;
+        dielCfg.antenna.height = 8.0;
+        dielCfg.antenna.elevationDeg = 0.0;
+        dielCfg.antenna.beamWidthYDeg = 12.0;
+        dielCfg.antenna.beamWidthZDeg = 12.0;
+        dielCfg.sliceRanges = {3.0};
+        dielCfg.sorMaxIter = 60;
+        dielCfg.sorTol = 1.0e-3;
+        // Отключаем авто-уточнение сетки внутри объекта, чтобы шаг шёл по
+        // базовой смешанной сетке 384 × 288 и диэлектрик считался MgWorkspace.
+        dielCfg.maxCells = static_cast<long long>(dielCfg.grid.ny) * dielCfg.grid.nz;
+        dielCfg.object.enabled = true;
+        dielCfg.object.shape = ObjectShape::Box;
+        dielCfg.object.centerX = 1.5;
+        dielCfg.object.centerY = 0.0;
+        dielCfg.object.baseZ = 6.0;
+        dielCfg.object.sizeX = 0.4;
+        dielCfg.object.sizeY = 4.0;
+        dielCfg.object.sizeZ = 4.0;
+        dielCfg.object.opaque = false;
+        dielCfg.object.epsR = 1.5;
+        dielCfg.object.sigma = 0.001;
+        dielCfg.object.reflectionPasses = 1;
+        const SolverResult dielRes = PweSolver().run(dielCfg);
+        bool dielFinite = dielRes.ok && dielRes.slices.size() == 1;
+        if (dielFinite) {
+            for (double v : dielRes.slices[0].values)
+                dielFinite = dielFinite && std::isfinite(v);
+        }
+        check(dielFinite, "Решатель: диэлектрик (Multigrid) на сетке 384 × 288 (2^k · 3^l)",
+              dielRes.error);
+
+        // Спектральный перенос поля между смешанными сетками (база и
+        // автоуточнение ×2) должен сохранять постоянное поле.
+        std::vector<Complex> baseField(static_cast<size_t>(192) * 144, Complex(1.0, -0.5));
+        std::vector<Complex> upField;
+        std::vector<Complex> backField;
+        detail::resampleGridField(baseField, 192, 144, upField, 384, 288, 2);
+        detail::resampleGridField(upField, 384, 288, backField, 192, 144, 2);
+        double resampleErr = 0.0;
+        if (backField.size() == baseField.size()) {
+            for (size_t i = 0; i < baseField.size(); ++i)
+                resampleErr = std::max(resampleErr, std::abs(backField[i] - baseField[i]));
+        } else {
+            resampleErr = 1.0e30;
+        }
+        check(upField.size() == static_cast<size_t>(384) * 288 && resampleErr < 1.0e-9,
+              "Перенос поля между смешанными сетками 192×144 и 384×288",
+              "макс ошибка " + std::to_string(resampleErr));
     }
 }
 

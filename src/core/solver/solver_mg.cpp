@@ -718,7 +718,7 @@ void buildGeometry(MgImpl& im, const SolverConfig& cfg, double k0, double dx, Co
     double prevDz = cfg.grid.dz;
     int prevPml = cfg.pmlWidth;
     for (int l = 1; l < kMgMaxLevels; ++l) {
-        if (prevNy / 2 < 16 || prevNz / 2 < 16)
+        if ((prevNy % 2) != 0 || (prevNz % 2) != 0 || prevNy / 2 < 8 || prevNz / 2 < 8)
             break;
         MgLevel C;
         C.level = l;

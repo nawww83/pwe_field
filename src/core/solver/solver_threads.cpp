@@ -150,8 +150,9 @@ int workerCount(int requestedThreads, int ny, int nz)
 void validate(const SolverConfig& cfg)
 {
     const GridConfig& g = cfg.grid;
-    if (!isPowerOfTwo(g.ny) || !isPowerOfTwo(g.nz))
-        throw std::invalid_argument("Размеры сетки Ny и Nz должны быть степенями двойки");
+    if (!isSmoothGridSize(g.ny) || !isSmoothGridSize(g.nz))
+        throw std::invalid_argument(
+            "Размеры сетки Ny и Nz должны быть вида 2^k · 3^l (l ≤ 3, минимум 16 × 16)");
     if (g.ny < 16 || g.nz < 16)
         throw std::invalid_argument("Слишком маленькая сетка (минимум 16 x 16)");
     if (!(std::isfinite(g.dy) && g.dy > 0.0) || !(std::isfinite(g.dz) && g.dz > 0.0))

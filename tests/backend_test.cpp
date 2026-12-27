@@ -1158,10 +1158,11 @@ int main(int argc, char* argv[])
             ++failures;
         }
 
-        // Ручной режим: цель 40 м при dy = 0.1 → Ny = 512, ширина 51.2 м.
-        // Округление узлов вверх гарантирует «не меньше целевой».
+        // Ручной режим: цель 40 м при dy = 0.1 требует 400 узлов; ближайший
+        // допустимый размер 2^k · 3^l — 432 (ширина 43.1 м). Округление
+        // вверх гарантирует «не меньше целевой» и не перескакивает на 512.
         const QVariantMap manual = backend.gridInfo(40.0, 25.6, 0.1, 0.1, 16, false);
-        const bool manualOk = manual.value(QStringLiteral("ny")).toInt() == 512 &&
+        const bool manualOk = manual.value(QStringLiteral("ny")).toInt() == 432 &&
                               manual.value(QStringLiteral("nz")).toInt() == 256 &&
                               manual.value(QStringLiteral("spanY")).toDouble() > 40.0 &&
                               manual.value(QStringLiteral("warning")).toString().isEmpty();
@@ -1205,16 +1206,14 @@ int main(int argc, char* argv[])
             ++failures;
         }
 
-        // Пределы сетки по памяти: степени двойки, не меньше 16 и не выше
-        // аппаратных 8192/4096; gridInfo их не превышает.
-        auto isPow2 = [](int v) {
-            return v > 0 && (v & (v - 1)) == 0;
-        };
+        // Пределы сетки по памяти: допустимые размеры 2^k · 3^l, не меньше 16
+        // и не выше аппаратных 8192/4096; gridInfo их не превышает.
         const int mny = backend.maxNy();
         const int mnz = backend.maxNz();
         const QVariantMap atCap = backend.gridInfo(1.0e6, 1.0e6, 1.0e-4, 1.0e-4, 16, false);
-        const bool limitsOk = isPow2(mny) && isPow2(mnz) && mny >= 16 && mnz >= 16 && mny <= 8192 &&
-                              mnz <= 4096 && gi.value(QStringLiteral("maxNy")).toInt() == mny &&
+        const bool limitsOk = pwe::isSmoothGridSize(mny) && pwe::isSmoothGridSize(mnz) &&
+                              mny >= 16 && mnz >= 16 && mny <= 8192 && mnz <= 4096 &&
+                              gi.value(QStringLiteral("maxNy")).toInt() == mny &&
                               gi.value(QStringLiteral("maxNz")).toInt() == mnz &&
                               atCap.value(QStringLiteral("ny")).toInt() == mny &&
                               atCap.value(QStringLiteral("nz")).toInt() == mnz &&

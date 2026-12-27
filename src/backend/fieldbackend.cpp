@@ -620,16 +620,19 @@ QString formatEta(double seconds)
                         : QStringLiteral("%1 ч %2 мин").arg(hours).arg(restMin);
 }
 
-// Наибольшая степень двойки, не превосходящая сторону квадрата из
-// maxCells ячеек. Это ограничивает произведение Ny·Nz, а не каждую ось
-// по отдельности, поэтому память не зависит от соотношения Ny/Nz.
+// Наибольший допустимый размер сетки (2^k · 3^l, l <= 3), не превосходящий
+// сторону квадрата из maxCells ячеек. Это ограничивает произведение Ny·Nz,
+// а не каждую ось по отдельности, поэтому память не зависит от соотношения
+// Ny/Nz.
 int axisCapFromBudget(double maxCells, int hardCap)
 {
     const double side = std::sqrt(std::max(maxCells, 1.0));
-    int cap = 1;
-    while (cap * 2 <= hardCap && static_cast<double>(cap * 2) <= side)
-        cap *= 2;
-    return std::max(16, std::min(cap, hardCap));
+    const int limit = std::min(hardCap, static_cast<int>(std::floor(side + 1.0e-9)));
+    for (int cap = limit; cap >= 16; --cap) {
+        if (pwe::isSmoothGridSize(cap))
+            return cap;
+    }
+    return std::min(hardCap, 16);
 }
 
 // Диапазон высот всей 2D-поверхности h(x, y), а не одного среза. Нужен для
@@ -943,13 +946,12 @@ bool FieldBackend::configFromParams(const QVariantMap& params, pwe::SolverConfig
     cfg = pwe::SolverConfig();
     cfg.grid.ny = paramInt(params, "ny", 256);
     cfg.grid.nz = paramInt(params, "nz", 256);
-    auto powerOfTwo = [](int v) {
-        return v > 0 && (v & (v - 1)) == 0;
-    };
-    if (!powerOfTwo(cfg.grid.ny) || !powerOfTwo(cfg.grid.nz) || cfg.grid.ny < 16 ||
-        cfg.grid.nz < 16) {
+    if (!pwe::isSmoothGridSize(cfg.grid.ny) || !pwe::isSmoothGridSize(cfg.grid.nz) ||
+        cfg.grid.ny < 16 || cfg.grid.nz < 16) {
         if (error != nullptr)
-            *error = QStringLiteral("Сетка Ny и Nz должна быть степенями двойки (минимум 16 × 16)");
+            *error = QStringLiteral(
+                "Сетка Ny и Nz должна иметь допустимый размер 2^k · 3^l "
+                "(l ≤ 3, минимум 16 × 16)");
         return false;
     }
     cfg.grid.dy = paramDouble(params, "dy", 0.10);
@@ -1782,15 +1784,6 @@ double FieldBackend::valueAt(double y, double z) const
 
 namespace {
 
-// Ближайшая степень двойки не меньше n (для БПФ).
-int nextPow2(int n)
-{
-    int p = 1;
-    while (p < n)
-        p <<= 1;
-    return p;
-}
-
 // Шаг сетки в долях длины волны: чем мельче, тем точнее и дольше.
 struct GridQuality {
     double gridDiv;   // dy = dz = λ / gridDiv
@@ -1829,8 +1822,8 @@ QVariantMap FieldBackend::suggestGrid(const QVariantMap& params) const
     const double antennaH = std::max(paramDouble(params, "antennaHeight", 10.0), 0.0);
     const pwe::TerrainConfig terrainCfg = terrainparams::config(params);
     // У плоского рельефа амплитуда не используется: не завышаем из-за неё
-    // верхнюю границу области (иначе 5 м запаса перескакивают через степень
-    // двойки по Z и удваивают сетку).
+    // верхнюю границу области (иначе 5 м запаса перескакивают через
+    // очередную ступень сетки по Z и удваивают область).
     const double terrainAmp = (terrainCfg.kind == pwe::TerrainKind::Flat)
                                   ? 0.0
                                   : std::max(paramDouble(params, "terrainAmplitude", 0.0), 0.0);
@@ -1845,8 +1838,8 @@ QVariantMap FieldBackend::suggestGrid(const QVariantMap& params) const
     // Отражения от крупного объекта: на рабочих пресетах («Обычная» λ/6 и
     // «Точная» λ/10) поперечный шаг и так не крупнее λ/5. «Черновик» (λ/4)
     // дополнительно не уплотняем: при области 64×32 м переход с λ/4 на λ/5
-    // переводит сетку через границу степени двойки (1024×512 → 2048×1024),
-    // то есть вчетверо увеличивает число ячеек и время расчёта. Звон от
+    // переводит сетку на следующую ступень (1024×512 → 1152×576 или выше),
+    // то есть заметно увеличивает число ячеек и время расчёта. Звон от
     // источника отражения снят консервативным переносом (см. solver.cpp), а
     // не мелким шагом. Переменные нужны и ниже — для оценки времени.
     const std::vector<pwe::ObjectConfig> sgObjects =
@@ -1971,29 +1964,19 @@ QVariantMap FieldBackend::suggestGrid(const QVariantMap& params) const
     const double targetY = std::max(paramDouble(params, "targetSpanY", 0.0), 0.0);
     const double targetZ = std::max(paramDouble(params, "targetHeightZ", 0.0), 0.0);
 
-    // Размеры сетки: степень двойки не меньше желаемого числа узлов.
-    //
-    // Если до следующей степени двойки не хватает нескольких процентов,
-    // оставляем предыдущую: шаг станет чуть крупнее целевого (в пределах
-    // допуска), зато число ячеек не удвоится. Это важно для авто-PML:
-    // после удвоения сетки шаг уменьшается, требуемая ширина слоя в узлах
-    // растёт, и сетка может «залипнуть» в удвоенном размере из-за
-    // превышения цели на 1–4 % (например, 1024 → 2048 и время в разы).
+    // Размеры сетки: ближайший допустимый размер 2^k · 3^l (l <= 3) не
+    // меньше желаемого числа узлов. Плотная лестница 3-smooth размеров
+    // (16, 32, 48, 64, 96, 128, 144, 192, 256, 288, 384, 432, 512, 576,
+    // 768, 864, 1024, 1152, 1536, ...) не даёт шагу превысить целевой и не
+    // удваивает сетку из-за нескольких процентов, как это было со строгими
+    // степенями двойки.
     auto countFor = [](double span, double step, int maxCount) {
         const double raw = std::ceil(span / step - 1.0e-9);
         const int lo = std::min(16, maxCount);
         const double upper = static_cast<double>(std::max(maxCount, 16));
         const int wanted =
             static_cast<int>(std::clamp(std::isfinite(raw) ? raw : upper, 16.0, upper));
-        int n = nextPow2(wanted);
-        if (n > lo) {
-            const int prev = n / 2;
-            constexpr double kRoundDownSlack = 0.05;
-            if (prev >= lo &&
-                static_cast<double>(wanted) <= static_cast<double>(prev) * (1.0 + kRoundDownSlack))
-                n = prev;
-        }
-        return std::clamp(n, lo, maxCount);
+        return std::clamp(pwe::nextSmoothGridSize(wanted, lo, maxCount), lo, maxCount);
     };
 
     // План сетки по целевым шагам. Нужен дважды: базовый — по геометрии
@@ -2100,8 +2083,8 @@ QVariantMap FieldBackend::suggestGrid(const QVariantMap& params) const
     // Подбираем её настоящим tunePml на текущем плане и, если слой не влез в
     // заложенное место, план пересчитываем. Так физическая толщина слоя
     // резервируется целиком, и рабочая область не уменьшается относительно
-    // геометрии луча — ни после округления до степени двойки, ни после
-    // уплотнения под наклон рельефа.
+    // геометрии луча — ни после округления до допустимого размера 2^k · 3^l,
+    // ни после уплотнения под наклон рельефа.
     if (paramInt(params, "autoPml", 0) != 0) {
         pwe::SolverConfig probe;
         probe.frequencyHz = frequencyMHz * 1.0e6;
@@ -2123,7 +2106,7 @@ QVariantMap FieldBackend::suggestGrid(const QVariantMap& params) const
         // Ширина PML в узлах зависит от фактического шага сетки, а шаг —
         // от зарезервированной ширины: это самосогласованная задача. Раньше
         // цикл только увеличивал pml, поэтому после скачка сетки вверх
-        // (из-за округления до степени двойки) лишний запас уже не
+        // (из-за округления размера) лишний запас уже не
         // пересматривался и сетка оставалась раздутой. Сходимся в обе
         // стороны; запас итераций — чтобы успеть вернуться вниз.
         for (int iter = 0; iter < 12; ++iter) {
@@ -2768,7 +2751,7 @@ QVariantMap FieldBackend::gridInfo(double targetSpanY, double targetHeightZ, dou
         const double upper = static_cast<double>(std::max(maxCount, 16));
         const int wanted =
             static_cast<int>(std::clamp(std::isfinite(raw) ? raw : upper, 16.0, upper));
-        return std::clamp(nextPow2(wanted), lo, maxCount);
+        return std::clamp(pwe::nextSmoothGridSize(wanted, lo, maxCount), lo, maxCount);
     };
 
     const int ny = countFor(spanYTarget, dy, kMaxNy);
@@ -4347,8 +4330,8 @@ QVariantMap FieldBackend::loadField(const QString& path)
         slice.fieldExcessDb = s.value(QStringLiteral("fieldExcessDb")).toDouble(-1.0e300);
 
         // В FieldSlice хранится уже обрезанная по cropMargin область (cny = ny - 2*crop,
-        // cnz = nz - crop), поэтому при ненулевой обрезке slice.ny/nz могут не быть
-        // степенями двойки. Проверяем только положительные размеры и жёсткие пределы.
+        // cnz = nz - crop), поэтому при ненулевой обрезке slice.ny/nz не обязаны быть
+        // допустимыми размерами БПФ. Проверяем только положительные размеры и жёсткие пределы.
         if (slice.ny <= 0 || slice.nz <= 0 || slice.ny > kHardMaxNy || slice.nz > kHardMaxNz ||
             !(std::isfinite(slice.dy) && slice.dy > 0.0) ||
             !(std::isfinite(slice.dz) && slice.dz > 0.0) || !std::isfinite(slice.x) ||

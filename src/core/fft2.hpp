@@ -16,7 +16,9 @@ namespace pwe {
  *
  * Используется движок из проекта fft (ручные AVX2/FMA-ядра), но
  * обёртка не зависит от его внутренней раскладки. Размеры ny и nz
- * должны быть степенями двойки.
+ * должны быть вида 2^k · 3^l (l <= 3): чистая степень двойки идёт
+ * напрямую в движок, а множитель 3^l (3, 9 или 27) раскладывается по
+ * схеме Кули–Тьюки поверх того же radix-2/4 движка.
  */
 class Fft2D {
 public:
@@ -46,11 +48,18 @@ public:
 private:
     void transformRows(std::vector<Complex>& data, int ny, int nz, bool inverse);
     void transformColumns(std::vector<Complex>& data, int ny, int nz, bool inverse);
+    // Одномерное преобразование длины n = K · M (K = 2^k, M = 3^l).
+    // Таблицы поворотов и scratch только читаются/используются локально,
+    // поэтому вызовы из параллельных строк и столбцов потокобезопасны.
+    void transform1D(Complex* row, int n, bool inverse, std::vector<Complex>& scratch) const;
 
     int m_maxN = 0;
     int m_threads = 1;
     std::unique_ptr<FFTFactory> m_factory;
     std::unique_ptr<FFTBase> m_fft;
+    // Таблицы W_N^{r·p} = exp(-i·2π·r·p/N) для всех допустимых N <= m_maxN
+    // с M = 3^l > 1. Для чистых степеней двойки таблица пуста.
+    std::vector<std::vector<Complex>> m_twiddles;
 };
 
 } // namespace pwe
