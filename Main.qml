@@ -1035,7 +1035,7 @@ ApplicationWindow {
         backend.setDisplayMode(p.mode)
         backend.setDisplayRange(-40, 10)
         backend.setAutoRange(true)
-        backend.setZAbsolute(false)
+        backend.setZAbsolute(true)
         fieldMap.equalAspect = false
         // Сброс меняет входные параметры, но оставляет прежнюю карту; старые
         // предупреждения к ней больше не относятся.
@@ -1322,7 +1322,9 @@ ApplicationWindow {
             "rangeMin": sessionNumber(view.rangeMin, backend.rangeMin, -120, 300),
             "rangeMax": sessionNumber(view.rangeMax, backend.rangeMax, -120, 300),
             "sliceIndex": sessionInteger(view.sliceIndex, 0, 0, 1000),
-            "zAbsolute": view.zAbsolute === true,
+            // В старых сеансах без ключа zAbsolute оставляем принятый
+            // по умолчанию режим Z.
+            "zAbsolute": view.zAbsolute !== false,
             "equalAspect": view.equalAspect === true
         }
         applyPendingView(true)
@@ -1652,7 +1654,7 @@ ApplicationWindow {
             backend.setAutoRange(v.autoRange)
             if (!v.autoRange)
                 backend.setDisplayRange(v.rangeMin, v.rangeMax)
-            backend.setZAbsolute(v.zAbsolute === true)
+            backend.setZAbsolute(v.zAbsolute !== false)
             fieldMap.equalAspect = v.equalAspect === true
             pendingView = { "sliceIndex": v.sliceIndex }
             syncViewControls()
@@ -1782,15 +1784,13 @@ ApplicationWindow {
             if (!backend.paused)
                 return "Идёт расчёт — график обновится после завершения"
             if (win.profiles.length > 0 && win.profiles[0].preview)
-                return "Пауза · предварительный срез x = "
-                       + Number(backend.sliceData.x).toFixed(1) + " м"
+                return "Пауза — график по текущему сечению"
             if (!window.profileAvailable)
                 return "Пауза — данных для профиля ещё нет"
             return "Пауза — правый клик по карте строит профиль по текущему сечению"
         }
         if (win.profiles.length > 0 && win.profiles[0].preview)
-            return "Остановлено · предварительный срез x = "
-                   + Number(backend.sliceData.x).toFixed(1) + " м"
+            return "Остановлено — график по последнему кадру"
         return win.profiles.length > 1
                ? "Кривых: " + win.profiles.length
                  + " · правый клик по карте — добавить ещё"
@@ -3840,7 +3840,7 @@ ApplicationWindow {
                                 }
                                 ToolTip.visible: mapHeightHover.hovered
                                 ToolTip.delay: 400
-                                ToolTip.text: "Вертикальная координата карты и профилей:\n«Z′» — высота над местным рельефом: поле стоит на земле, а рельеф показан полосой под картой;\n«Z» — абсолютная высота от самой низкой точки рельефа: поле поднято вместе с землёй, рельеф закрашен внизу карты, а верх подрезан по минимальной высоте, чтобы не было пустых участков."
+                                ToolTip.text: "Вертикальная координата карты и профилей (по умолчанию — Z):\n«Z′» — высота над местным рельефом: поле стоит на земле, а рельеф показан полосой под картой;\n«Z» — абсолютная высота от самой низкой точки рельефа: поле поднято вместе с землёй, рельеф закрашен внизу карты, а верх подрезан по минимальной высоте, чтобы не было пустых участков."
                             }
 
                             RowLayout {
@@ -3883,7 +3883,7 @@ ApplicationWindow {
                                     }
                                     ToolTip.visible: mapZabsHover.hovered
                                     ToolTip.delay: 400
-                                    ToolTip.text: "Абсолютная высота Z от минимума рельефа всей поверхности. Поле поднято вместе с землёй, рельеф закрашен внизу карты; верх подрезан по минимальной высоте, поэтому поле есть во всех столбцах."
+                                    ToolTip.text: "Абсолютная высота Z от минимума рельефа всей поверхности (режим по умолчанию). Поле поднято вместе с землёй, рельеф закрашен внизу карты; верх подрезан по минимальной высоте, поэтому поле есть во всех столбцах."
                                 }
                             }
 

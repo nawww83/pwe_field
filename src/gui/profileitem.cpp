@@ -503,8 +503,13 @@ void ProfileItem::paint(QPainter* painter)
     painter->restore();
 
     painter->setPen(kText);
+    // Подпись оси значений зависит от выбранной величины: просто «дБ»
+    // не говорит, что именно отложено — поле, множитель F или потери.
+    const QString valueAxisLabel =
+        attenuation ? QStringLiteral("Множитель ослабления, дБ")
+                    : loss ? QStringLiteral("Потери, дБ") : QStringLiteral("Поле, дБ");
     if (swapped) {
-        // Подпись оси координат — вдоль левого края, единицы — под осью дБ.
+        // Подпись оси координат — вдоль левого края, величины — под осью дБ.
         painter->save();
         painter->translate(plot.left() - 78.0, plot.top() + 10.0);
         painter->rotate(-90.0);
@@ -514,7 +519,7 @@ void ProfileItem::paint(QPainter* painter)
         painter->restore();
 
         painter->drawText(QRectF(plot.left(), plot.bottom() + 26.0, plot.width(), 18.0),
-                          Qt::AlignHCenter | Qt::AlignTop, QStringLiteral("дБ"));
+                          Qt::AlignHCenter | Qt::AlignTop, valueAxisLabel);
     } else {
         painter->drawText(QRectF(plot.left(), plot.bottom() + 28.0, plot.width(), 18.0),
                           Qt::AlignHCenter | Qt::AlignTop,
@@ -524,7 +529,7 @@ void ProfileItem::paint(QPainter* painter)
         painter->translate(plot.left() - 62.0, plot.top() + 10.0);
         painter->rotate(-90.0);
         painter->drawText(QRectF(-plot.height(), 0.0, plot.height(), 18.0),
-                          Qt::AlignLeft | Qt::AlignVCenter, QStringLiteral("дБ"));
+                          Qt::AlignLeft | Qt::AlignVCenter, valueAxisLabel);
         painter->restore();
     }
 
@@ -568,10 +573,8 @@ void ProfileItem::paint(QPainter* painter)
         subtitle += QStringLiteral(" · F — к свободному полю в той же точке");
     else if (loss)
         subtitle += QStringLiteral(" · L — потери, дБ (меньше — лучше)");
-    // Кривая по живому кадру (расчёт на паузе): дальность x — моментальный
-    // снимок марша, а не готовый срез. Это должно быть видно на самом графике.
-    if (first.value(QStringLiteral("preview")).toBool())
-        subtitle += QStringLiteral(" · предварительный кадр");
+    // Дальность x в подзаголовке уже показывает, к какому сечению относится
+    // кривая; отдельную пометку «предварительный кадр» не пишем.
     painter->drawText(QRectF(16.0, 30.0, width() - 32.0, 18.0), Qt::AlignLeft | Qt::AlignVCenter,
                       subtitle);
 

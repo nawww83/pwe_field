@@ -1746,12 +1746,10 @@ QVariantMap FieldBackend::profile(const QString& orientation, double coordinate)
 
     out[QStringLiteral("orientation")] = orientation;
     out[QStringLiteral("x")] = s.x;
-    // Профиль по живому кадру, а не по готовому срезу. Окно профиля пишет
-    // это в подзаголовок, чтобы снимок на паузе не путали с результатом.
+    // Признак профиля по живому кадру остаётся для логики интерфейса
+    // (обновление на паузе, доступность сохранения), но в подписи графика
+    // отдельную пометку «предварительный кадр» не пишем.
     out[QStringLiteral("preview")] = preview;
-    if (preview)
-        out[QStringLiteral("title")] =
-            out.value(QStringLiteral("title")).toString() + QStringLiteral(" · предварительный");
     out[QStringLiteral("axis")] = axis;
     out[QStringLiteral("values")] = values;
 
@@ -3480,9 +3478,8 @@ void FieldBackend::rebuildSlice()
         // величины или оси высоты его нужно пересобрать по тем же данным:
         // опорное поле в кадре уже есть, счёт заново не нужен.
         if (m_previewSlice && !m_sliceData.isEmpty()) {
-            // Кадр остаётся предварительным и после остановки: по нему
-            // строятся профили с пометкой «предварительный», а не по
-            // готовому срезу.
+            // Кадр остаётся живым и после остановки: по нему строятся
+            // профили, а не по готовому срезу.
             rebuildSliceData(*m_previewSlice, true);
             return;
         }
@@ -4716,8 +4713,8 @@ QVariantMap FieldBackend::loadField(const QString& path)
     m_terrainGlobalMax = terrainMax;
     m_autoRange = root.value(QStringLiteral("autoRange")).toBool(true);
     // Режим вертикальной координаты — часть настроек вида; старый файл без
-    // ключа открывается в привычном Z′.
-    m_zAbsolute = root.value(QStringLiteral("zAbsolute")).toBool(false);
+    // ключа открывается в принятом по умолчанию Z.
+    m_zAbsolute = root.value(QStringLiteral("zAbsolute")).toBool(true);
     const double lo = root.value(QStringLiteral("rangeMin")).toDouble(-40.0);
     const double hi = root.value(QStringLiteral("rangeMax")).toDouble(10.0);
     if (std::isfinite(lo) && std::isfinite(hi) && std::isfinite(hi - lo) && hi > lo) {

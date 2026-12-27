@@ -145,6 +145,10 @@ int main(int argc, char* argv[])
 
     FieldBackend backend;
     int failures = 0;
+    if (!backend.zAbsolute()) {
+        std::cout << "z-axis:  FAIL по умолчанию должен быть включён режим Z\n";
+        ++failures;
+    }
     if (!fieldCodecSelfCheck()) {
         std::cout << "fieldcodec: FAIL побитовое кодирование массивов\n";
         ++failures;
@@ -231,6 +235,9 @@ int main(int argc, char* argv[])
                         !switched.value(QStringLiteral("image")).value<QImage>().isNull() &&
                         prof.value(QStringLiteral("preview")).toBool() &&
                         prof.value(QStringLiteral("attenuation")).toBool() &&
+                        !prof.value(QStringLiteral("title"))
+                             .toString()
+                             .contains(QStringLiteral("предварительный")) &&
                         prof.value(QStringLiteral("axis")).toList().size() > 1 &&
                         prof.value(QStringLiteral("axis")).toList().size() == vals.size() && finite;
                     profileOk = pausedSwitchOk;
@@ -258,8 +265,15 @@ int main(int argc, char* argv[])
         });
         backend.start(pp);
         app.exec();
+        // После завершения расчёта профиль строится уже по готовому срезу,
+        // без пометки «предварительный кадр».
+        const QVariantMap finalProfile = backend.profile(QStringLiteral("vertical"), 0.0);
+        const bool finalProfileOk = !finalProfile.value(QStringLiteral("preview")).toBool() &&
+                                    !finalProfile.value(QStringLiteral("title"))
+                                         .toString()
+                                         .contains(QStringLiteral("предварительный"));
         const bool ok = pausedOk && finished && !backend.paused() && profileOk && runSwitchSeen &&
-                        runSwitchOk && pausedSwitchOk &&
+                        runSwitchOk && pausedSwitchOk && finalProfileOk &&
                         std::abs(backend.progress() - 1.0) < 1.0e-9 &&
                         backend.sliceLabels().size() == 1;
         std::cout << "pause:   "
@@ -268,6 +282,7 @@ int main(int argc, char* argv[])
                   << " (progress=" << backend.progress() << ", status='"
                   << backend.status().toStdString()
                   << "', профиль на паузе=" << (profileOk ? "да" : "нет")
+                  << ", итоговый профиль=" << (finalProfileOk ? "да" : "нет")
                   << ", переключение на ходу=" << (runSwitchOk ? "да" : "нет")
                   << ", переключение на паузе=" << (pausedSwitchOk ? "да" : "нет") << ")\n";
         return ok ? 0 : 1;
@@ -331,6 +346,9 @@ int main(int argc, char* argv[])
                       !image.isNull();
             const QVariantMap prof = backend.profile(QStringLiteral("vertical"), 0.0);
             profileOk = prof.value(QStringLiteral("preview")).toBool() &&
+                        !prof.value(QStringLiteral("title"))
+                             .toString()
+                             .contains(QStringLiteral("предварительный")) &&
                         !prof.value(QStringLiteral("values")).toList().isEmpty() &&
                         prof.value(QStringLiteral("axis")).toList().size() ==
                             prof.value(QStringLiteral("values")).toList().size();
@@ -1871,6 +1889,11 @@ int main(int argc, char* argv[])
         const QVariantList hValues = hp.value(QStringLiteral("values")).toList();
         if (hAxis.size() < 2 || hAxis.size() != hValues.size())
             ++failures;
+        if (vp.value(QStringLiteral("preview")).toBool() ||
+            !vp.value(QStringLiteral("axisLabel")).toString().startsWith(QStringLiteral("Z,")) ||
+            hp.value(QStringLiteral("preview")).toBool() ||
+            hp.value(QStringLiteral("fixedLabel")).toString() != QStringLiteral("Z"))
+            ++failures;
 
         if (!defaults) {
             if (labels.size() != 2)
@@ -1961,8 +1984,22 @@ int main(int argc, char* argv[])
             const double minAtZ = sd.value(QStringLiteral("minAtZ")).toDouble();
             const double maxAtY = sd.value(QStringLiteral("maxAtY")).toDouble();
             const double maxAtZ = sd.value(QStringLiteral("maxAtZ")).toDouble();
-            const double atMin = backend.valueAt(minAtY, minAtZ);
-            const double atMax = backend.valueAt(maxAtY, maxAtZ);
+            // minAtZ/maxAtZ хранятся в координате Z′; valueAt ждёт высоту
+            // в текущей оси (по умолчанию Z — абсолютная).
+            const QVariantList terrainList = sd.value(QStringLiteral("terrain")).toList();
+            const double dy = sd.value(QStringLiteral("dy")).toDouble();
+            const double yMin = sd.value(QStringLiteral("yMin")).toDouble();
+            const double datum = sd.value(QStringLiteral("zDatum")).toDouble();
+            auto axisZ = [&](double y, double zp) {
+                if (!backend.zAbsolute())
+                    return zp;
+                const int j = std::clamp(
+                    static_cast<int>(std::lround((y - yMin) / dy)), 0,
+                    std::max(0, static_cast<int>(terrainList.size()) - 1));
+                return zp + terrainList.value(j).toDouble() - datum;
+            };
+            const double atMin = backend.valueAt(minAtY, axisZ(minAtY, minAtZ));
+            const double atMax = backend.valueAt(maxAtY, axisZ(maxAtY, maxAtZ));
             const bool percentileOrder =
                 dataMin <= p001 + 1.0e-9 && p001 <= p999 + 1.0e-9 && p999 <= dataMax + 1.0e-9;
             const bool ok = std::isfinite(atMin) && std::isfinite(atMax) &&
@@ -2103,6 +2140,8 @@ int main(int argc, char* argv[])
                     QStringLiteral("Потери, дБ") &&
                 restored.zAbsolute() &&
                 restored.sliceData().value(QStringLiteral("zAbsolute")).toBool() && sameValues &&
+                !before.value(QStringLiteral("preview")).toBool() &&
+                !after.value(QStringLiteral("preview")).toBool() &&
                 !restoredImage.isNull() && restoredImage.size() == originalImage.size() &&
                 !restored.runInfo().isEmpty() && restored.errorText().isEmpty();
             if (!fieldOk) {
@@ -2516,8 +2555,8 @@ int main(int argc, char* argv[])
                              "(сжатое), .pwefield -> без сжатия\n";
             }
 
-            // Возвращаем привычную ось для дальнейших проверок и перезапуска.
-            backend.setZAbsolute(false);
+            // Возвращаем ось по умолчанию (Z) для дальнейших проверок и перезапуска.
+            backend.setZAbsolute(true);
             QFile::remove(fieldFilePath);
             QFile::remove(compressedFilePath);
             QFile::remove(corruptPath);
