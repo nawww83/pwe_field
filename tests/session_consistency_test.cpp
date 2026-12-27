@@ -197,6 +197,20 @@ int main()
               "applyAutoGrid передаёт wideAngle и pmlTargetDb");
     }
 
+    // Качество выбранной авто-сетки должно явно уходить в advise/start:
+    // иначе backend восстанавливает его из фактического шага, а округление
+    // Ny/Nz до степени двойки завышает качество и даёт лишнее предупреждение
+    // «сетка не разрешает объект» (например, для диэлектрика с εr = 15).
+    const size_t calcAt = text.find("function calcParams");
+    check(calcAt != std::string::npos, "Main.qml: calcParams найдена");
+    if (calcAt != std::string::npos) {
+        const std::string calcBody = functionBody(text, calcAt);
+        check(calcBody.find("params.quality") != std::string::npos &&
+                  calcBody.find("autoGridQuality.currentIndex") != std::string::npos &&
+                  calcBody.find("params.autoGrid") != std::string::npos,
+              "calcParams передаёт качество авто-сетки и признак autoGrid");
+    }
+
     // После загрузки сеанса на карте остаётся прежний результат, но входные
     // параметры уже новые. Предупреждения прошлого прогона (PML и опции)
     // должны сбрасываться, иначе они выглядят как отчёт о сеансе.

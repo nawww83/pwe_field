@@ -609,7 +609,7 @@ ApplicationWindow {
     // Так подсказка о настройках всегда относится к тому, что сейчас будет
     // считаться.
     function calcParams() {
-        return {
+        const params = {
             "ny": p.ny,
             "nz": p.nz,
             "dy": p.dy,
@@ -687,6 +687,16 @@ ApplicationWindow {
             "objectReflectionPasses": p.objectReflectionPasses,
             "objects": window.objectsForParams()
         };
+        // Качество поперечной сетки из авто-сетки передаём явно: иначе
+        // backend восстановит его из фактического шага, а округление Ny/Nz
+        // до степени двойки делает шаг мельче целевого и завышает качество
+        // (обычная λ/6 превращается в точную λ/8, черновик — в обычную).
+        // Для ручной сетки ключ не передаём — там качество по-прежнему
+        // восстанавливается из фактических dy/dz.
+        if (autoGrid.checked)
+            params.quality = ["draft", "normal", "fine"][autoGridQuality.currentIndex];
+        params.autoGrid = autoGrid.checked ? 1 : 0;
+        return params;
     }
 
     function startCalculation() {

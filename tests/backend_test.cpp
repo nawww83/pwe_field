@@ -2542,6 +2542,74 @@ int main(int argc, char* argv[])
                       << '\n';
             ++failures;
         }
+
+        // Явный ключ quality из авто-сетки должен иметь приоритет над
+        // восстановлением из фактического шага: при округлении Ny/Nz до
+        // степени двойки шаг мельче целевого, и «Обычная»/«Черновик» иначе
+        // проверяются по более строгому λ/(8·n) или λ/(6·n).
+        {
+            QVariantMap qp;
+            qp[QStringLiteral("frequencyMHz")] = 1000.0;
+            qp[QStringLiteral("xMax")] = 20.0;
+            qp[QStringLiteral("ny")] = 128;
+            qp[QStringLiteral("nz")] = 128;
+            qp[QStringLiteral("dy")] = 0.03;
+            qp[QStringLiteral("dz")] = 0.03;
+            qp[QStringLiteral("dx")] = 0.5;
+            qp[QStringLiteral("pmlWidth")] = 8;
+            qp[QStringLiteral("autoPml")] = 0;
+            qp[QStringLiteral("terrainKind")] = QStringLiteral("flat");
+            QVariantMap qobj;
+            qobj[QStringLiteral("enabled")] = true;
+            qobj[QStringLiteral("shape")] = QStringLiteral("box");
+            qobj[QStringLiteral("centerX")] = 10.0;
+            qobj[QStringLiteral("centerY")] = 0.0;
+            qobj[QStringLiteral("baseZ")] = 0.0;
+            qobj[QStringLiteral("sizeX")] = 2.0;
+            qobj[QStringLiteral("sizeY")] = 1.0;
+            qobj[QStringLiteral("sizeZ")] = 1.0;
+            qobj[QStringLiteral("epsR")] = 15.0;
+            qobj[QStringLiteral("sigma")] = 0.0;
+            qobj[QStringLiteral("opaque")] = false;
+            qobj[QStringLiteral("reflectionPasses")] = 1;
+            qp[QStringLiteral("objects")] = QVariantList{qobj};
+
+            QVariantMap qDraft = qp;
+            qDraft[QStringLiteral("quality")] = QStringLiteral("draft");
+            const QVariantMap draftAdvice = backend.advise(qDraft);
+            const bool draftOk = !draftAdvice.value(QStringLiteral("objectWarning")).toBool();
+
+            QVariantMap qNormal = qp;
+            qNormal[QStringLiteral("quality")] = QStringLiteral("normal");
+            qNormal[QStringLiteral("autoGrid")] = 1;
+            const QVariantMap normalAdvice = backend.advise(qNormal);
+            const QString normalNote = normalAdvice.value(QStringLiteral("objectNote")).toString();
+            const bool normalOk =
+                normalAdvice.value(QStringLiteral("objectWarning")).toBool() &&
+                normalNote.contains(QStringLiteral("0.013")) &&
+                normalNote.contains(QStringLiteral("Авто-сетка уже включена")) &&
+                !normalNote.contains(QStringLiteral("Включите авто-сетку"));
+
+            QVariantMap qNormalManual = qNormal;
+            qNormalManual[QStringLiteral("autoGrid")] = 0;
+            const QString manualNote =
+                backend.advise(qNormalManual).value(QStringLiteral("objectNote")).toString();
+            const bool manualOk = manualNote.contains(QStringLiteral("Включите авто-сетку"));
+
+            QVariantMap qFine = qp;
+            qFine[QStringLiteral("quality")] = QStringLiteral("fine");
+            const QString fineNote =
+                backend.advise(qFine).value(QStringLiteral("objectNote")).toString();
+            const bool fineOk = fineNote.contains(QStringLiteral("0.010"));
+
+            if (!draftOk || !normalOk || !manualOk || !fineOk) {
+                std::cout << "grid:    FAIL качество авто-сетки не дошло до advise: draftOk="
+                          << draftOk << ", normalOk=" << normalOk << ", manualOk=" << manualOk
+                          << ", fineOk=" << fineOk << ", normalNote="
+                          << normalNote.toStdString() << '\n';
+                ++failures;
+            }
+        }
     }
 
     // Контуры объектов в срезе: тоннель даёт замкнутый контур оболочки

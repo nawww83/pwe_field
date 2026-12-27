@@ -2561,6 +2561,7 @@ QVariantMap FieldBackend::advise(const QVariantMap& params) const
             if (std::isfinite(limit) && limit > 0.0)
                 objectStepLimit = std::min(objectStepLimit, limit);
         }
+        const bool autoGridOn = paramInt(params, "autoGrid", 0) != 0;
         const double effectiveStep =
             std::max(cfg.grid.dy, cfg.grid.dz) / std::max(1, a.objectAutoRefineFactor);
         if (std::isfinite(objectStepLimit) && effectiveStep > objectStepLimit * (1.0 + 1.0e-9)) {
@@ -2571,12 +2572,25 @@ QVariantMap FieldBackend::advise(const QVariantMap& params) const
                     .arg(numfmt::number(cfg.grid.dy, 3), numfmt::number(cfg.grid.dz, 3),
                          numfmt::number(objectStepLimit, 3));
             if (a.objectAutoRefineLimited) {
-                text += QStringLiteral(" Автоуточнение ограничено пределом памяти — включите "
-                                       "авто-сетку или уменьшите шаги dy и dz.");
+                text += QStringLiteral(" Нужное уточнение ×%1 не помещается в предел памяти: "
+                                       "доступно ×%2.")
+                            .arg(a.objectAutoRefineRequired)
+                            .arg(a.objectAutoRefineFactor);
+                if (autoGridOn) {
+                    text += QStringLiteral(" Авто-сетка уже включена — уменьшите целевую "
+                                           "ширину/высоту области, сделайте объект непрозрачным "
+                                           "или снизьте εr/частоту.");
+                } else {
+                    text += QStringLiteral(" Включите авто-сетку, уменьшите шаги dy и dz или "
+                                           "сократите целевую область.");
+                }
             } else if (a.objectAutoRefineFactor > 1) {
                 text += QStringLiteral(" Внутри объекта сетка уточняется автоматически ×%1, но "
                                        "авто-сетка или меньшие шаги точнее.")
                             .arg(a.objectAutoRefineFactor);
+            } else if (autoGridOn) {
+                text += QStringLiteral(" Авто-сетка уже включена, но её шаг упёрся в предел "
+                                       "памяти — уменьшите целевую ширину/высоту области.");
             } else {
                 text += QStringLiteral(" Включите авто-сетку или уменьшите шаги dy и dz.");
             }
