@@ -211,6 +211,13 @@ int main()
               "calcParams передаёт качество авто-сетки и признак autoGrid");
     }
 
+    // Поле сохраняется одной кнопкой, формат выбирается по расширению
+    // (*.pwefield — без сжатия, *.pwefieldz — сжатый без потерь).
+    check(text.find("saveFieldCompressedDialog") == std::string::npos &&
+              text.find("backend.fieldSaveTarget") != std::string::npos &&
+              text.find("backend.saveFieldByExtension") != std::string::npos,
+          "Main.qml: сохранение поля одной кнопкой, формат по расширению");
+
     // После загрузки сеанса на карте остаётся прежний результат, но входные
     // параметры уже новые. Предупреждения прошлого прогона (PML и опции)
     // должны сбрасываться, иначе они выглядят как отчёт о сеансе.

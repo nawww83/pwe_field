@@ -223,10 +223,17 @@ public:
     // карта, срезы и 1D-профили строятся прямо из него.
     // saveField пишет обычный формат *.pwefield, saveFieldCompressed — сжатый
     // *.pwefieldz (оба читаются loadField по версии в заголовке).
+    // saveFieldByExtension выбирает формат по расширению: *.pwefield —
+    // обычный, *.pwefieldz (а также имя без расширения или с другим
+    // расширением) — сжатый; при отсутствии расширения дописывает .pwefieldz.
+    // fieldSaveTarget возвращает те же правила для диалога перезаписи:
+    // {"ok", "path", "exists", "addedSuffix", "suffix", "compressed"}.
     // Возвращают {"ok": bool, "error": QString, ...}; при загрузке поле
     // заменяет текущие срезы, а не дополняет их.
     Q_INVOKABLE QVariantMap saveField(const QString& path);
     Q_INVOKABLE QVariantMap saveFieldCompressed(const QString& path);
+    Q_INVOKABLE QVariantMap saveFieldByExtension(const QString& path);
+    Q_INVOKABLE QVariantMap fieldSaveTarget(const QString& path) const;
     Q_INVOKABLE QVariantMap loadField(const QString& path);
     // Сбросить подсказки, привязанные к последнему расчёту (предупреждение о
     // PML, оценку опций). Нужен после загрузки сеанса: входные параметры уже

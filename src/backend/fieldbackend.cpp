@@ -4014,6 +4014,32 @@ QVariantMap FieldBackend::saveFieldCompressed(const QString& path)
     return saveFieldImpl(path, true);
 }
 
+// Формат единой кнопки «Сохранить поле…»: *.pwefield — обычный (v1),
+// *.pwefieldz — сжатый без потерь (v2). Имя без расширения (и любое
+// нераспознанное расширение) сохраняется сжатым — он меньше и читается той же
+// кнопкой «Открыть поле…»; при отсутствии расширения дописывается .pwefieldz.
+static bool fieldCompressedForPath(const QString& path)
+{
+    return QFileInfo(path.trimmed()).suffix().compare(QStringLiteral("pwefield"),
+                                                      Qt::CaseInsensitive) != 0;
+}
+
+QVariantMap FieldBackend::fieldSaveTarget(const QString& path) const
+{
+    const bool compressed = fieldCompressedForPath(path);
+    const QString suffix =
+        compressed ? QStringLiteral("pwefieldz") : QStringLiteral("pwefield");
+    QVariantMap out = checkSaveTarget(path, suffix);
+    out.insert(QStringLiteral("suffix"), suffix);
+    out.insert(QStringLiteral("compressed"), compressed);
+    return out;
+}
+
+QVariantMap FieldBackend::saveFieldByExtension(const QString& path)
+{
+    return saveFieldImpl(path, fieldCompressedForPath(path));
+}
+
 QVariantMap FieldBackend::saveFieldImpl(const QString& path, bool compressed)
 {
     QVariantMap out;

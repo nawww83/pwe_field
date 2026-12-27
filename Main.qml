@@ -1099,21 +1099,21 @@ ApplicationWindow {
     // определяет способ чтения. После загрузки работают переключение
     // срезов и профили, решатель не запускается.
     // ------------------------------------------------------------------
-    function saveFieldTo(path, confirmed, compressed) {
-        const suffix = compressed ? "pwefieldz" : "pwefield"
-        const target = backend.checkSaveTarget(path, suffix)
+    function saveFieldTo(path, confirmed) {
+        // Формат выбирается по расширению: *.pwefield — без сжатия,
+        // *.pwefieldz (или имя без расширения) — сжатый без потерь.
+        const target = backend.fieldSaveTarget(path)
         if (!confirmed && target.addedSuffix && target.exists) {
-            pendingSave = { kind: "field", path: target.path, compressed: !!compressed }
+            pendingSave = { kind: "field", path: target.path }
             overwriteDialog.informativeText = target.path
             overwriteDialog.open()
             return
         }
-        const res = compressed ? backend.saveFieldCompressed(target.path)
-                               : backend.saveField(target.path)
+        const res = backend.saveFieldByExtension(target.path)
         fieldNoteError = !res.ok
         if (res.ok) {
             const mb = (Number(res.bytes) / 1048576).toFixed(1)
-            fieldNote = (compressed ? "Сжатое поле сохранено: " : "Поле сохранено: ")
+            fieldNote = (res.compressed ? "Сжатое поле сохранено: " : "Поле сохранено: ")
                         + res.path + " (" + mb + " МБ, срезов: "
                         + res.slices + ")"
         } else {
@@ -2241,25 +2241,7 @@ ApplicationWindow {
 
                                     ToolTip.visible: saveFieldHover.hovered
                                     ToolTip.delay: 500
-                                    ToolTip.text: "Записать все посчитанные срезы в один самодостаточный файл: сетка и оси, поле, опорное поле, рельеф, частота и настройки вида. Такой файл открывается без расчёта — по нему строятся карта и 1D-профили."
-                                }
-
-                                Button {
-                                    Layout.fillWidth: true
-                                    implicitHeight: 32
-                                    font.pixelSize: 12
-                                    text: "Сжатое поле…"
-                                    enabled: !backend.running && backend.sliceLabels.length > 0
-                                             && backend.sliceData.preview !== true
-                                    onClicked: saveFieldCompressedDialog.open()
-
-                                    HoverHandler {
-                                        id: saveFieldCompressedHover
-                                    }
-
-                                    ToolTip.visible: saveFieldCompressedHover.hovered
-                                    ToolTip.delay: 500
-                                    ToolTip.text: "Записать все посчитанные срезы в сжатый файл *.pwefieldz без потерь. Он занимает меньше места, чем обычное поле, и открывается той же кнопкой «Открыть поле…»."
+                                    ToolTip.text: "Записать все посчитанные срезы в один самодостаточный файл: сетка и оси, поле, опорное поле, рельеф, частота и настройки вида. Формат выбирается по расширению: *.pwefieldz — сжатый без потерь (по умолчанию), *.pwefield — без сжатия. Файл открывается без расчёта — по нему строятся карта и 1D-профили."
                                 }
 
                                 Button {
@@ -4420,18 +4402,12 @@ ApplicationWindow {
         id: saveFieldDialog
         title: "Сохранить поле"
         fileMode: FileDialog.SaveFile
-        nameFilters: ["Поле PWE Field (*.pwefield)", "Все файлы (*)"]
-        defaultSuffix: "pwefield"
+        nameFilters: ["Сжатое поле PWE Field (*.pwefieldz)",
+                      "Поле PWE Field (*.pwefield)",
+                      "Все файлы (*)"]
+        defaultSuffix: selectedNameFilter.name.indexOf("(*.pwefield)") >= 0
+                       ? "pwefield" : "pwefieldz"
         onAccepted: window.saveFieldTo(window.localPath(selectedFile))
-    }
-
-    FileDialog {
-        id: saveFieldCompressedDialog
-        title: "Сохранить сжатое поле"
-        fileMode: FileDialog.SaveFile
-        nameFilters: ["Сжатое поле PWE Field (*.pwefieldz)", "Все файлы (*)"]
-        defaultSuffix: "pwefieldz"
-        onAccepted: window.saveFieldTo(window.localPath(selectedFile), false, true)
     }
 
     FileDialog {
@@ -4457,7 +4433,7 @@ ApplicationWindow {
             if (!pending)
                 return
             if (pending.kind === "field")
-                window.saveFieldTo(pending.path, true, pending.compressed === true)
+                window.saveFieldTo(pending.path, true)
             else
                 window.saveSessionTo(pending.path, true)
         }

@@ -2199,6 +2199,55 @@ int main(int argc, char* argv[])
                           << " Б, данные совпадают, битые/обрезанные отвергнуты\n";
             }
 
+            // Единая кнопка «Сохранить поле…»: формат выбирается по
+            // расширению. Без расширения — сжатый *.pwefieldz; *.pwefield —
+            // обычный; *.pwefieldz — сжатый. fieldSaveTarget подсказывает
+            // диалогу фактический путь и формат для перезаписи.
+            const QString autoNoExtBase = fieldPath + QStringLiteral("_auto");
+            const QString autoRawPath = fieldPath + QStringLiteral("_auto.pwefield");
+            const QString autoCompPath = fieldPath + QStringLiteral("_auto.pwefieldz");
+            const QVariantMap targetNoExt = backend.fieldSaveTarget(autoNoExtBase);
+            const QVariantMap targetRaw = backend.fieldSaveTarget(autoRawPath);
+            const QVariantMap targetComp = backend.fieldSaveTarget(autoCompPath);
+            const QVariantMap savedAutoNoExt = backend.saveFieldByExtension(autoNoExtBase);
+            const QVariantMap savedAutoRaw = backend.saveFieldByExtension(autoRawPath);
+            const QVariantMap savedAutoComp = backend.saveFieldByExtension(autoCompPath);
+            const bool extensionOk =
+                targetNoExt.value(QStringLiteral("path")).toString() == autoCompPath &&
+                targetNoExt.value(QStringLiteral("compressed")).toBool() &&
+                targetRaw.value(QStringLiteral("path")).toString() == autoRawPath &&
+                !targetRaw.value(QStringLiteral("compressed")).toBool() &&
+                targetComp.value(QStringLiteral("path")).toString() == autoCompPath &&
+                targetComp.value(QStringLiteral("compressed")).toBool() &&
+                savedAutoNoExt.value(QStringLiteral("ok")).toBool() &&
+                savedAutoNoExt.value(QStringLiteral("compressed")).toBool() &&
+                savedAutoNoExt.value(QStringLiteral("path")).toString() == autoCompPath &&
+                QFile::exists(autoCompPath) &&
+                savedAutoRaw.value(QStringLiteral("ok")).toBool() &&
+                !savedAutoRaw.value(QStringLiteral("compressed")).toBool() &&
+                savedAutoRaw.value(QStringLiteral("path")).toString() == autoRawPath &&
+                QFile::exists(autoRawPath) &&
+                savedAutoComp.value(QStringLiteral("ok")).toBool() &&
+                savedAutoComp.value(QStringLiteral("compressed")).toBool() &&
+                savedAutoComp.value(QStringLiteral("path")).toString() == autoCompPath &&
+                savedAutoRaw.value(QStringLiteral("bytes")).toLongLong() >
+                    savedAutoComp.value(QStringLiteral("bytes")).toLongLong();
+            if (!extensionOk) {
+                std::cout << "field:   FAIL формат по расширению: noExt="
+                          << targetNoExt.value(QStringLiteral("path")).toString().toStdString()
+                          << " raw="
+                          << savedAutoRaw.value(QStringLiteral("path")).toString().toStdString()
+                          << "/" << savedAutoRaw.value(QStringLiteral("compressed")).toBool()
+                          << " comp="
+                          << savedAutoComp.value(QStringLiteral("path")).toString().toStdString()
+                          << "/" << savedAutoComp.value(QStringLiteral("compressed")).toBool()
+                          << '\n';
+                ++failures;
+            } else {
+                std::cout << "field:   формат по расширению: без расширения -> .pwefieldz "
+                             "(сжатое), .pwefield -> без сжатия\n";
+            }
+
             // Возвращаем привычную ось для дальнейших проверок и перезапуска.
             backend.setZAbsolute(false);
             QFile::remove(fieldFilePath);
@@ -2206,6 +2255,8 @@ int main(int argc, char* argv[])
             QFile::remove(corruptPath);
             QFile::remove(truncatedPath);
             QFile::remove(alienPath);
+            QFile::remove(autoRawPath);
+            QFile::remove(autoCompPath);
         }
 
         if (!backend.errorText().isEmpty())
