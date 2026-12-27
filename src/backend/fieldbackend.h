@@ -175,10 +175,11 @@ public:
     Q_INVOKABLE QVariantMap advise(const QVariantMap& params) const;
 
     // Проверка строки «Дальности срезов» до запуска: какие значения войдут
-    // в расчёт, какие больше xMax и какие не числа. Возвращает
-    // {validCount, fallback, outOfRange, invalid, warning} для предупреждения
-    // под полем (warning пуст, если всё в порядке).
-    Q_INVOKABLE QVariantMap checkSlices(const QString& text, double xMax) const;
+    // в расчёт, какие больше xMax и какие не числа. ny/nz нужны, чтобы
+    // вычислить автоматический предел числа срезов по бюджету ОЗУ и размеру
+    // сетки. Возвращает {validCount, maxSlices, fallback, outOfRange, invalid,
+    // warning} для предупреждения под полем (warning пуст, если всё в порядке).
+    Q_INVOKABLE QVariantMap checkSlices(const QString& text, double xMax, int ny, int nz) const;
 
     // Число узлов Ny/Nz и фактические размеры области по целевой ширине Y и
     // целевой высоте Z′ при заданных шагах dy, dz. Размеры включают PML и
@@ -267,7 +268,8 @@ signals:
     void objectReflectionPassesChanged();
 
 private:
-    // Общая реализация saveField/saveFieldCompressed: raw v1 или сжатый v2.
+    // Общая реализация saveField/saveFieldCompressed: raw v1 или сжатый v3
+    // (старые сжатые v2 читаются в loadField).
     QVariantMap saveFieldImpl(const QString& path, bool compressed);
     // Преобразует параметры интерфейса в конфиг решателя. Общая часть start()
     // и advise(): ошибка (не читается файл высот) возвращается текстом, а не

@@ -2012,7 +2012,9 @@ void runTerrainAndMarching()
             double maxFDiff = 0.0;
             bool fDefined = false;
             for (size_t i = 0; i < sf.values.size(); ++i) {
-                maxFieldDiff = std::max(maxFieldDiff, std::abs(sf.values[i] - st.values[i]));
+                maxFieldDiff = std::max(
+                    maxFieldDiff,
+                    std::abs(static_cast<double>(sf.values[i]) - st.values[i]));
                 if (sf.refDb[i] > -1.0e29 && st.refDb[i] > -1.0e29) {
                     const double ff = sf.values[i] - sf.refDb[i];
                     const double ft = st.values[i] - st.refDb[i];
@@ -2689,8 +2691,9 @@ void runObject()
                     const double z = ds120.zMin + m * ds120.dz;
                     if (z < 2.0 || z > 14.0)
                         continue;
-                    insideMax =
-                        std::max(insideMax, ds120.values[static_cast<size_t>(j) * ds120.nz + m]);
+                    insideMax = std::max(
+                        insideMax,
+                        static_cast<double>(ds120.values[static_cast<size_t>(j) * ds120.nz + m]));
                 }
             }
             check(insideMax > -100.0, "Объект: диэлектрик не обнуляет поле внутри",
@@ -2706,7 +2709,9 @@ void runObject()
                     if (z < 2.0 || z > 12.0)
                         continue;
                     const size_t idx = static_cast<size_t>(j) * ds180.nz + m;
-                    maxDiff = std::max(maxDiff, std::abs(ds180.values[idx] - fs180.values[idx]));
+                    maxDiff = std::max(
+                        maxDiff,
+                        std::abs(static_cast<double>(ds180.values[idx]) - fs180.values[idx]));
                 }
             }
             check(maxDiff > 0.5, "Объект: диэлектрик меняет поле за собой",
@@ -2966,8 +2971,10 @@ void runObject()
                 worstPeak = std::max(worstPeak, std::abs(maxA - maxB));
                 const double lim = std::max(maxA, maxB) - 30.0;
                 for (size_t k = 0; k < a.values.size() && k < b.values.size(); ++k) {
-                    if (std::max(a.values[k], b.values[k]) >= lim)
-                        worst30 = std::max(worst30, std::abs(a.values[k] - b.values[k]));
+                    if (std::max(static_cast<double>(a.values[k]),
+                                 static_cast<double>(b.values[k])) >= lim)
+                        worst30 = std::max(
+                            worst30, std::abs(static_cast<double>(a.values[k]) - b.values[k]));
                 }
             }
             check(worst30 < 0.1,
@@ -3784,7 +3791,7 @@ void runObject()
                     return 1.0e300;
                 double d = 0.0;
                 for (size_t i = 0; i < a.values.size(); ++i)
-                    d = std::max(d, std::abs(a.values[i] - b.values[i]));
+                    d = std::max(d, std::abs(static_cast<double>(a.values[i]) - b.values[i]));
                 return d;
             };
             const double frontDiff = sliceMaxDiff(three.slices[0], twoCmp.slices[0]);
@@ -3876,7 +3883,8 @@ void runObject()
         if (both.ok && one.ok && both.slices.size() == 1 && one.slices.size() == 1 &&
             both.slices[0].values.size() == one.slices[0].values.size()) {
             for (size_t i = 0; i < both.slices[0].values.size(); ++i)
-                diff = std::max(diff, std::abs(both.slices[0].values[i] - one.slices[0].values[i]));
+                diff = std::max(diff, std::abs(static_cast<double>(both.slices[0].values[i]) -
+                                                one.slices[0].values[i]));
         }
         check(both.ok && one.ok && both.slices.size() == 1 && one.slices.size() == 1 &&
                   diff > 1.0e-6,
@@ -3918,7 +3926,8 @@ void runObject()
             tunRes.slices[0].values.size() == emptyRes.slices[0].values.size()) {
             for (size_t i = 0; i < tunRes.slices[0].values.size(); ++i)
                 tunDiff = std::max(
-                    tunDiff, std::abs(tunRes.slices[0].values[i] - emptyRes.slices[0].values[i]));
+                    tunDiff, std::abs(static_cast<double>(tunRes.slices[0].values[i]) -
+                                      emptyRes.slices[0].values[i]));
         }
         check(tunRes.ok && emptyRes.ok && tunRes.objectRefineFactor >= 2 && tunDiff > 1.0e-6,
               "Объекты: расчёт с тоннелем учитывает оболочку и уточняет сетку",
@@ -4446,7 +4455,9 @@ void runWideAngleAndSlope()
                 for (int m = 0; m < s.nz; ++m) {
                     const double z = s.zMin + m * s.dz;
                     if (z > 31.0)
-                        topMax = std::max(topMax, s.values[static_cast<size_t>(j) * s.nz + m]);
+                        topMax = std::max(
+                            topMax,
+                            static_cast<double>(s.values[static_cast<size_t>(j) * s.nz + m]));
                 }
             const double relTop = topMax - s.maxDb;
             check(relTop < -110.0,
@@ -5052,7 +5063,8 @@ void runThreadingAndPerf()
                     break;
                 }
                 for (size_t k = 0; k < a.values.size(); ++k)
-                    maxDiff = std::max(maxDiff, std::abs(a.values[k] - b.values[k]));
+                    maxDiff = std::max(
+                        maxDiff, std::abs(static_cast<double>(a.values[k]) - b.values[k]));
             }
             // Сравнение по значениям имеет смысл, только если наборы ячеек
             // совпали: иначе maxDiff остался бы нулём и замаскировал разницу.
@@ -5275,8 +5287,10 @@ void runPmlAndAdvice()
                 const int count = std::min(a.ny * a.nz, b.ny * b.nz);
                 double maxDiff = 0.0;
                 for (int i = 0; i < count; ++i)
-                    maxDiff = std::max(maxDiff, std::abs(a.values[static_cast<size_t>(i)] -
-                                                         b.values[static_cast<size_t>(i)]));
+                    maxDiff = std::max(
+                        maxDiff,
+                        std::abs(static_cast<double>(a.values[static_cast<size_t>(i)]) -
+                                 b.values[static_cast<size_t>(i)]));
                 check(maxDiff < 1.0e-9, "M₀ не меняет |u|: карта совпадает с M₀ = 0",
                       "макс. отличие " + std::to_string(maxDiff) + " дБ");
             }
@@ -5354,7 +5368,7 @@ void runPmlAndAdvice()
             const FieldSlice& s = result.slices.back();
             const int m = std::clamp(static_cast<int>(std::lround(10.0 / s.dz)), 0, s.nz - 1);
             const auto fieldAt = [&](int j) {
-                return s.values[static_cast<size_t>(j) * s.nz + m];
+                return static_cast<double>(s.values[static_cast<size_t>(j) * s.nz + m]);
             };
             const int jc =
                 std::clamp(static_cast<int>(std::lround((0.0 - s.yMin) / s.dy)), 0, s.ny - 1);
@@ -5432,7 +5446,9 @@ void runPmlAndAdvice()
             double maxPhysDb = -1.0e300;
             for (int j = jIn; j < jOut; ++j)
                 for (int m = 2; m < mTop; ++m)
-                    maxPhysDb = std::max(maxPhysDb, a.values[static_cast<size_t>(j) * a.nz + m]);
+                    maxPhysDb = std::max(
+                        maxPhysDb,
+                        static_cast<double>(a.values[static_cast<size_t>(j) * a.nz + m]));
 
             const double floorDb = maxPhysDb - 30.0;
             double maxDiff = 0.0;

@@ -234,6 +234,12 @@ quint8 choosePredictor(const T* data, std::size_t count, int ny, int nz, bool te
     return best;
 }
 
+template <typename U> constexpr Element elementForWidth()
+{
+    static_assert(sizeof(U) == sizeof(float) || sizeof(U) == sizeof(double));
+    return (sizeof(U) == sizeof(float)) ? Element::Float32 : Element::Float64;
+}
+
 template <typename T, typename U>
 QByteArray encodeArray(Kind kind, const T* data, std::size_t count, int ny, int nz, bool terrain)
 {
@@ -266,7 +272,7 @@ QByteArray encodeArray(Kind kind, const T* data, std::size_t count, int ny, int 
     appendU8(block, static_cast<quint8>(kind));
     appendU8(block, predictor);
     appendU8(block, codec);
-    appendU8(block, 0);
+    appendU8(block, static_cast<quint8>(elementForWidth<U>()));
     appendU32(block, static_cast<quint32>(rawSize));
     appendU32(block, static_cast<quint32>(packed.size()));
     appendU32(block, crc);
@@ -284,8 +290,10 @@ bool decodePayload(const BlockHeader& header, const QByteArray& payload, Kind ex
     }
     const std::size_t count = static_cast<std::size_t>(ny) * static_cast<std::size_t>(nz);
     const std::size_t expectedSize = count * sizeof(U);
+    const Element expectedElement = elementForWidth<U>();
     if (expectedSize > kMaxBlockBytes || header.kind != expectedKind ||
         header.predictor > kPredictorPlane1Z || header.codec > kCodecDeflate ||
+        (header.element != Element::Legacy && header.element != expectedElement) ||
         header.rawBytes != expectedSize ||
         header.packedBytes != static_cast<quint32>(payload.size()) || payload.isEmpty()) {
         error = QStringLiteral("заголовок блока данных повреждён");
@@ -365,7 +373,7 @@ QByteArray encodeDoubleArray(Kind kind, const double* data, std::size_t count, i
 
 QByteArray encodeFloatArray(Kind kind, const float* data, std::size_t count, int ny, int nz)
 {
-    if (kind != Kind::RefDb)
+    if (kind != Kind::Values && kind != Kind::RefDb)
         return {};
     return encodeArray<float, quint32>(kind, data, count, ny, nz, false);
 }
@@ -380,14 +388,16 @@ bool parseHeader(const QByteArray& bytes, BlockHeader& out, QString& error)
     const quint8 kind = p[0];
     const quint8 predictor = p[1];
     const quint8 codec = p[2];
+    const quint8 element = p[3];
     if (kind > static_cast<quint8>(Kind::Terrain) || predictor > kPredictorPlane1Z ||
-        codec > kCodecDeflate || p[3] != 0) {
+        codec > kCodecDeflate || element > static_cast<quint8>(Element::Float16)) {
         error = QStringLiteral("заголовок блока данных повреждён");
         return false;
     }
     out.kind = static_cast<Kind>(kind);
     out.predictor = predictor;
     out.codec = codec;
+    out.element = static_cast<Element>(element);
     out.rawBytes = readU32(bytes.constData() + 4);
     out.packedBytes = readU32(bytes.constData() + 8);
     out.crc32 = readU32(bytes.constData() + 12);
@@ -410,9 +420,10 @@ bool decodeFloatPayload(const BlockHeader& header, const QByteArray& payload, Ki
     return decodePayload<float, quint32>(header, payload, expectedKind, ny, nz, out, error);
 }
 
-std::size_t expectedRawBytes(Kind kind, std::size_t count)
+std::size_t expectedRawBytes(Kind kind, std::size_t count, bool valuesAsFloat)
 {
-    return count * (kind == Kind::RefDb ? sizeof(float) : sizeof(double));
+    const bool isFloat = (kind == Kind::RefDb) || (kind == Kind::Values && valuesAsFloat);
+    return count * (isFloat ? sizeof(float) : sizeof(double));
 }
 
 } // namespace fieldcodec

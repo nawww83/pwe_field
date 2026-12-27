@@ -15,10 +15,14 @@
 #include "terrainparams.h"
 
 #include <QCoreApplication>
+#include <QDataStream>
 #include <QDir>
 #include <QEventLoop>
 #include <QFile>
 #include <QImage>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QTextStream>
 #include <QTimer>
 #include <QVariantList>
@@ -31,26 +35,45 @@
 #include <limits>
 #include <vector>
 
-// Побитовая проверка сжатого кодека без файла и решателя: double/float
+// Побитовая проверка сжатого кодека без файла и решателя: float/double
 // должны возвращаться без изменения даже для -0.0, денормальных и особых
 // значений, а геометрия срезов (2D-поле и 1D-рельеф) — сохраняться.
+// Отдельно проверяется чтение старого формата v2, где поле было double.
 static bool fieldCodecSelfCheck()
 {
     const int ny = 5;
     const int nz = 7;
-    std::vector<double> values(static_cast<size_t>(ny * nz));
+    std::vector<float> values(static_cast<size_t>(ny * nz));
     for (int y = 0; y < ny; ++y) {
         for (int z = 0; z < nz; ++z) {
             const int i = y * nz + z;
-            values[static_cast<size_t>(i)] = std::sin(0.3 * i) * 1e3 + 0.125 * y - 0.0625 * z;
+            values[static_cast<size_t>(i)] = static_cast<float>(
+                std::sin(0.3 * i) * 1e3 + 0.125 * y - 0.0625 * z);
         }
     }
-    values[3] = -0.0;
-    values[8] = std::numeric_limits<double>::denorm_min();
-    values[11] = std::numeric_limits<double>::quiet_NaN();
-    values[17] = -std::numeric_limits<double>::infinity();
-    values[22] = std::numeric_limits<double>::max();
+    values[3] = -0.0f;
+    values[8] = std::numeric_limits<float>::denorm_min();
+    values[11] = std::numeric_limits<float>::quiet_NaN();
+    values[17] = -std::numeric_limits<float>::infinity();
+    values[22] = std::numeric_limits<float>::max();
 
+    auto decodeFloat = [&](fieldcodec::Kind kind, const std::vector<float>& source, int rows,
+                           int cols) -> bool {
+        const QByteArray block =
+            fieldcodec::encodeFloatArray(kind, source.data(), source.size(), rows, cols);
+        if (block.size() <= fieldcodec::kHeaderSize)
+            return false;
+        fieldcodec::BlockHeader header;
+        QString error;
+        if (!fieldcodec::parseHeader(block.left(fieldcodec::kHeaderSize), header, error))
+            return false;
+        std::vector<float> decoded;
+        if (!fieldcodec::decodeFloatPayload(header, block.mid(fieldcodec::kHeaderSize), kind, rows,
+                                            cols, decoded, error))
+            return false;
+        return decoded.size() == source.size() &&
+               std::memcmp(decoded.data(), source.data(), source.size() * sizeof(float)) == 0;
+    };
     auto decodeDouble = [&](fieldcodec::Kind kind, const std::vector<double>& source, int rows,
                             int cols) -> bool {
         const QByteArray block =
@@ -69,9 +92,14 @@ static bool fieldCodecSelfCheck()
                std::memcmp(decoded.data(), source.data(), source.size() * sizeof(double)) == 0;
     };
 
-    if (!decodeDouble(fieldcodec::Kind::Values, values, ny, nz))
+    if (!decodeFloat(fieldcodec::Kind::Values, values, ny, nz))
         return false;
-    std::vector<double> terrain(values.begin(), values.begin() + ny);
+    // Совместимость со старым v2: поле там кодировалось как double.
+    std::vector<double> legacyValues(values.begin(), values.end());
+    if (!decodeDouble(fieldcodec::Kind::Values, legacyValues, ny, nz))
+        return false;
+
+    std::vector<double> terrain(legacyValues.begin(), legacyValues.begin() + ny);
     terrain[0] = -0.0;
     terrain[2] = std::numeric_limits<double>::infinity();
     if (!decodeDouble(fieldcodec::Kind::Terrain, terrain, ny, 1))
@@ -87,20 +115,7 @@ static bool fieldCodecSelfCheck()
     refs[7] = std::numeric_limits<float>::quiet_NaN();
     refs[12] = -std::numeric_limits<float>::infinity();
     refs[19] = std::numeric_limits<float>::max();
-    const QByteArray refBlock =
-        fieldcodec::encodeFloatArray(fieldcodec::Kind::RefDb, refs.data(), refs.size(), fny, fnz);
-    if (refBlock.size() <= fieldcodec::kHeaderSize)
-        return false;
-    fieldcodec::BlockHeader refHeader;
-    QString error;
-    if (!fieldcodec::parseHeader(refBlock.left(fieldcodec::kHeaderSize), refHeader, error))
-        return false;
-    std::vector<float> decodedRefs;
-    if (!fieldcodec::decodeFloatPayload(refHeader, refBlock.mid(fieldcodec::kHeaderSize),
-                                        fieldcodec::Kind::RefDb, fny, fnz, decodedRefs, error))
-        return false;
-    return decodedRefs.size() == refs.size() &&
-           std::memcmp(decodedRefs.data(), refs.data(), refs.size() * sizeof(float)) == 0;
+    return decodeFloat(fieldcodec::Kind::RefDb, refs, fny, fnz);
 }
 
 // Синхронный прогон маленькой конфигурации: нужен проверкам, которые должны
@@ -705,10 +720,13 @@ int main(int argc, char* argv[])
     // Проверка строки срезов: значения за концом трассы и мусор должны быть
     // видны до запуска, а не пропадать молча после уменьшения дальности.
     {
-        const QVariantMap part = backend.checkSlices(QStringLiteral("40, 90, 180"), 100.0);
-        const QVariantMap onlyFar = backend.checkSlices(QStringLiteral("180"), 100.0);
-        const QVariantMap empty = backend.checkSlices(QString(), 100.0);
-        const QVariantMap bad = backend.checkSlices(QStringLiteral("40, abc, 90"), 100.0);
+        const QVariantMap part =
+            backend.checkSlices(QStringLiteral("40, 90, 180"), 100.0, 256, 256);
+        const QVariantMap onlyFar =
+            backend.checkSlices(QStringLiteral("180"), 100.0, 256, 256);
+        const QVariantMap empty = backend.checkSlices(QString(), 100.0, 256, 256);
+        const QVariantMap bad =
+            backend.checkSlices(QStringLiteral("40, abc, 90"), 100.0, 256, 256);
 
         const bool ok =
             part.value(QStringLiteral("validCount")).toInt() == 2 &&
@@ -731,29 +749,91 @@ int main(int argc, char* argv[])
                   << '\n';
     }
 
-    // Повторы и слишком длинный список не должны раздувать память: каждый
-    // срез — копия поля, поэтому дубликаты схлопываются, а число срезов
-    // ограничено.
+    // Повторы схлопываются, а предел числа срезов вычисляется по бюджету
+    // ОЗУ и размеру сетки: при 64 МБ и сетке 256×256 он заметно больше 32,
+    // но длинный список всё равно усекается.
     {
-        const QVariantMap dup = backend.checkSlices(QStringLiteral("40, 40, 90"), 100.0);
-        QStringList many;
-        for (int i = 1; i <= 40; ++i)
-            many << QString::number(i);
-        const QVariantMap capped = backend.checkSlices(many.join(QStringLiteral(", ")), 100.0);
+        qputenv("PWE_MEMORY_BUDGET_MB", "64");
+        FieldBackend limited;
+        qunsetenv("PWE_MEMORY_BUDGET_MB");
 
+        const QVariantMap dup =
+            limited.checkSlices(QStringLiteral("40, 40, 90"), 100.0, 256, 256);
+        QStringList many;
+        for (int i = 1; i <= 150; ++i)
+            many << QString::number(i);
+        const QVariantMap capped =
+            limited.checkSlices(many.join(QStringLiteral(", ")), 100.0, 256, 256);
+        const int limit = capped.value(QStringLiteral("maxSlices")).toInt();
         const bool ok = dup.value(QStringLiteral("validCount")).toInt() == 2 &&
                         dup.value(QStringLiteral("warning"))
                             .toString()
                             .contains(QStringLiteral("Повторяющиеся")) &&
-                        capped.value(QStringLiteral("validCount")).toInt() == 32 &&
+                        limit > 32 && limit < 150 &&
+                        capped.value(QStringLiteral("validCount")).toInt() == limit &&
                         capped.value(QStringLiteral("warning"))
                             .toString()
-                            .contains(QStringLiteral("больше 32"));
+                            .contains(QStringLiteral("больше %1").arg(limit));
         if (!ok)
             ++failures;
         std::cout << "slices:  "
-                  << (ok ? "повторы схлопываются, длина ограничена"
+                  << (ok ? "повторы схлопываются, предел по памяти вычисляется"
                          : "ОШИБКА ПРОВЕРКИ ДУБЛИКАТОВ И ПРЕДЕЛА СРЕЗОВ")
+                  << " (лимит " << limit << ")\n";
+    }
+
+    // Диапазоны срезов [начало, конец, шаг] раскладываются в перечень
+    // дальностей и смешиваются с обычными значениями.
+    {
+        qputenv("PWE_MEMORY_BUDGET_MB", "64");
+        FieldBackend limited;
+        qunsetenv("PWE_MEMORY_BUDGET_MB");
+
+        const QVariantMap range =
+            limited.checkSlices(QStringLiteral("[90, 95, 0.5]"), 100.0, 256, 256);
+        const QVariantMap mixed =
+            limited.checkSlices(QStringLiteral("45, [70, 75, 0.5], 90"), 100.0, 256, 256);
+        const QVariantMap nondiv =
+            limited.checkSlices(QStringLiteral("[70, 71, 0.3]"), 100.0, 256, 256);
+        const QVariantMap partial =
+            limited.checkSlices(QStringLiteral("[90, 95, 0.5]"), 92.0, 256, 256);
+        const QVariantMap dup =
+            limited.checkSlices(QStringLiteral("[90, 95, 0.5], 90.5"), 100.0, 256, 256);
+        const QVariantMap capped =
+            limited.checkSlices(QStringLiteral("[1, 200, 1]"), 100.0, 256, 256);
+        const QVariantMap bad = limited.checkSlices(
+            QStringLiteral("[90, 95], [90, 95, 0], [95, 90, 0.5], [90, abc, 0.5]"), 100.0, 256,
+            256);
+        const int limit = capped.value(QStringLiteral("maxSlices")).toInt();
+
+        const bool ok =
+            range.value(QStringLiteral("validCount")).toInt() == 11 &&
+            range.value(QStringLiteral("warning")).toString().isEmpty() &&
+            mixed.value(QStringLiteral("validCount")).toInt() == 13 &&
+            nondiv.value(QStringLiteral("validCount")).toInt() == 4 &&
+            partial.value(QStringLiteral("validCount")).toInt() == 5 &&
+            partial.value(QStringLiteral("outOfRange")).toList().size() == 6 &&
+            partial.value(QStringLiteral("warning")).toString().contains(QStringLiteral("95")) &&
+            dup.value(QStringLiteral("validCount")).toInt() == 11 &&
+            dup.value(QStringLiteral("warning"))
+                .toString()
+                .contains(QStringLiteral("Повторяющиеся")) &&
+            limit > 32 && limit < 200 &&
+            capped.value(QStringLiteral("validCount")).toInt() == limit &&
+            capped.value(QStringLiteral("warning"))
+                .toString()
+                .contains(QStringLiteral("больше %1").arg(limit)) &&
+            bad.value(QStringLiteral("validCount")).toInt() == 0 &&
+            bad.value(QStringLiteral("fallback")).toBool() &&
+            bad.value(QStringLiteral("invalid")).toStringList().size() == 4 &&
+            bad.value(QStringLiteral("warning"))
+                .toString()
+                .contains(QStringLiteral("Не удалось разобрать"));
+        if (!ok)
+            ++failures;
+        std::cout << "slices:  "
+                  << (ok ? "диапазоны [a, b, шаг] и смешивание с одиночными"
+                         : "ОШИБКА ПРОВЕРКИ ДИАПАЗОНОВ СРЕЗОВ")
                   << '\n';
     }
 
@@ -1259,11 +1339,12 @@ int main(int argc, char* argv[])
             ++failures;
         }
 
-        // Срезы входят в тот же бюджет: 512×256 помещается в 64 МБ по
-        // ячейкам, но 32 среза по ~12 Б/ячейку уже выводят за бюджет.
+        // Срезы входят в тот же бюджет: 512×512 при бюджете 64 МБ уже
+        // занимает его целиком под сетку, поэтому даже один срез (после
+        // автоматического усечения списка) выводит расчёт за бюджет.
         QVariantMap manySlices;
         manySlices[QStringLiteral("ny")] = 512;
-        manySlices[QStringLiteral("nz")] = 256;
+        manySlices[QStringLiteral("nz")] = 512;
         manySlices[QStringLiteral("xMax")] = 100.0;
         QStringList ranges;
         for (int i = 0; i < 32; ++i)
@@ -2219,6 +2300,165 @@ int main(int argc, char* argv[])
                     << "'\n";
                 ++failures;
             }
+
+            // Старый сжатый формат версии 2: поле в блоках записано как
+            // double, метка типа элементов ещё не использовалась (Legacy=0).
+            // Собираем такой файл из только что сохранённого v3, перекодируя
+            // блок Values в double, и проверяем, что загрузчик его читает и
+            // переводит поле в float без потерь.
+            bool legacyV2Ok = false;
+            QString legacyV2Error;
+            const QString legacyV2Path = fieldPath + QStringLiteral(".legacyv2.pwefieldz");
+            if (compressedReadOk && compressedBytes.size() > 16) {
+                const quint32 headerSize =
+                    static_cast<quint8>(compressedBytes[12]) |
+                    (static_cast<quint32>(static_cast<quint8>(compressedBytes[13])) << 8) |
+                    (static_cast<quint32>(static_cast<quint8>(compressedBytes[14])) << 16) |
+                    (static_cast<quint32>(static_cast<quint8>(compressedBytes[15])) << 24);
+                if (static_cast<qint64>(16 + headerSize) <= compressedBytes.size()) {
+                    const QByteArray headerBytes = compressedBytes.mid(16, headerSize);
+                    QJsonParseError jsonError{};
+                    QJsonDocument doc = QJsonDocument::fromJson(headerBytes, &jsonError);
+                    if (jsonError.error == QJsonParseError::NoError && doc.isObject()) {
+                        QJsonObject root = doc.object();
+                        root.insert(QStringLiteral("version"), 2);
+                        root.remove(QStringLiteral("dataFormat"));
+                        const QByteArray legacyHeader =
+                            QJsonDocument(root).toJson(QJsonDocument::Compact);
+                        QByteArray rebuilt;
+                        QDataStream out(&rebuilt, QIODevice::WriteOnly);
+                        out.setVersion(QDataStream::Qt_6_0);
+                        out.setByteOrder(QDataStream::LittleEndian);
+                        out.writeRawData(compressedBytes.constData(), 8);
+                        out << quint32(2) << quint32(legacyHeader.size());
+                        out.writeRawData(legacyHeader.constData(), legacyHeader.size());
+
+                        qint64 pos = 16 + static_cast<qint64>(headerSize);
+                        bool buildOk = true;
+                        const QJsonArray slicesJson = root.value(QStringLiteral("slices")).toArray();
+                        auto readBlock = [&](QByteArray& block, fieldcodec::BlockHeader& bh) {
+                            if (!buildOk || pos + fieldcodec::kHeaderSize > compressedBytes.size()) {
+                                buildOk = false;
+                                return;
+                            }
+                            const QByteArray hdr = compressedBytes.mid(pos, fieldcodec::kHeaderSize);
+                            QString err;
+                            if (!fieldcodec::parseHeader(hdr, bh, err)) {
+                                buildOk = false;
+                                return;
+                            }
+                            const qint64 total = fieldcodec::kHeaderSize + bh.packedBytes;
+                            if (pos + total > compressedBytes.size()) {
+                                buildOk = false;
+                                return;
+                            }
+                            block = compressedBytes.mid(pos, static_cast<int>(total));
+                            pos += total;
+                        };
+                        for (const QJsonValue& sv : slicesJson) {
+                            const QJsonObject s = sv.toObject();
+                            const int ny = s.value(QStringLiteral("ny")).toInt(0);
+                            const int nz = s.value(QStringLiteral("nz")).toInt(0);
+                            const int valueCount = s.value(QStringLiteral("values")).toInt(0);
+                            const int refCount = s.value(QStringLiteral("refDb")).toInt(0);
+                            const int terrainCount = s.value(QStringLiteral("terrain")).toInt(0);
+                            if (!buildOk || ny <= 0 || nz <= 0 ||
+                                valueCount != ny * nz || refCount < 0 ||
+                                terrainCount < 0) {
+                                buildOk = false;
+                                break;
+                            }
+
+                            QByteArray valuesBlock;
+                            fieldcodec::BlockHeader vh;
+                            readBlock(valuesBlock, vh);
+                            if (!buildOk || vh.kind != fieldcodec::Kind::Values)
+                                break;
+                            std::vector<float> fvalues;
+                            QString codecError;
+                            if (!fieldcodec::decodeFloatPayload(
+                                    vh, valuesBlock.mid(fieldcodec::kHeaderSize),
+                                    fieldcodec::Kind::Values, ny, nz, fvalues, codecError)) {
+                                buildOk = false;
+                                break;
+                            }
+                            std::vector<double> dvalues(fvalues.begin(), fvalues.end());
+                            QByteArray legacyValues = fieldcodec::encodeDoubleArray(
+                                fieldcodec::Kind::Values, dvalues.data(), dvalues.size(), ny, nz);
+                            if (legacyValues.size() <= fieldcodec::kHeaderSize) {
+                                buildOk = false;
+                                break;
+                            }
+                            legacyValues[3] = 0; // Legacy: тип определялся версией
+                            out.writeRawData(legacyValues.constData(), legacyValues.size());
+
+                            if (refCount > 0) {
+                                QByteArray refBlock;
+                                fieldcodec::BlockHeader rh;
+                                readBlock(refBlock, rh);
+                                if (!buildOk || rh.kind != fieldcodec::Kind::RefDb ||
+                                    refCount != ny * nz) {
+                                    buildOk = false;
+                                    break;
+                                }
+                                refBlock[3] = 0;
+                                out.writeRawData(refBlock.constData(), refBlock.size());
+                            }
+                            if (terrainCount > 0) {
+                                QByteArray terrainBlock;
+                                fieldcodec::BlockHeader th;
+                                readBlock(terrainBlock, th);
+                                if (!buildOk || th.kind != fieldcodec::Kind::Terrain ||
+                                    terrainCount != ny) {
+                                    buildOk = false;
+                                    break;
+                                }
+                                terrainBlock[3] = 0;
+                                out.writeRawData(terrainBlock.constData(), terrainBlock.size());
+                            }
+                        }
+                        if (buildOk && out.status() == QDataStream::Ok) {
+                            QFile legacyFile(legacyV2Path);
+                            if (legacyFile.open(QIODevice::WriteOnly | QIODevice::Truncate) &&
+                                legacyFile.write(rebuilt) == rebuilt.size()) {
+                                FieldBackend legacyLoader;
+                                const QVariantMap legacyLoad =
+                                    legacyLoader.loadField(legacyV2Path);
+                                const QVariantMap legacyProfile =
+                                    legacyLoader.profile(QStringLiteral("vertical"), 0.0);
+                                const QVariantList legacyValues =
+                                    legacyProfile.value(QStringLiteral("values")).toList();
+                                bool sameProfile =
+                                    legacyValues.size() == compressedBeforeValues.size();
+                                for (int i = 0; sameProfile && i < legacyValues.size(); ++i) {
+                                    if (legacyValues[i].toDouble() !=
+                                        compressedBeforeValues[i].toDouble())
+                                        sameProfile = false;
+                                }
+                                legacyV2Ok =
+                                    legacyLoad.value(QStringLiteral("ok")).toBool() &&
+                                    legacyLoad.value(QStringLiteral("compressed")).toBool() &&
+                                    legacyLoad.value(QStringLiteral("slices")).toInt() ==
+                                        labels.size() &&
+                                    legacyLoader.sliceLabels() == labels && sameProfile &&
+                                    legacyLoader.errorText().isEmpty();
+                                if (!legacyV2Ok)
+                                    legacyV2Error =
+                                        legacyLoad.value(QStringLiteral("error")).toString();
+                            }
+                        }
+                    }
+                }
+            }
+            if (!legacyV2Ok) {
+                std::cout << "field:   FAIL чтение старого сжатого поля v2: "
+                          << legacyV2Error.toStdString() << '\n';
+                ++failures;
+            } else {
+                std::cout << "field:   старое сжатое поле v2 (double-поле) читается "
+                             "и переводится в float\n";
+            }
+            QFile::remove(legacyV2Path);
 
             if (compressedOk && corruptionRejected && compressedBudgetOk) {
                 std::cout << "field:   сжатое поле: "

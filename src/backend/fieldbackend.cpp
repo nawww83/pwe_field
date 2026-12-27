@@ -51,13 +51,15 @@ namespace {
 // выходит ~240 Б; берём с запасом ~256 Б, чтобы не упереться в предел на
 // машине с малым объёмом свободной памяти.
 constexpr double kBytesPerCell = 256.0;
-// Срез хранит по копии поля: values (double) и refDb (float) — около 12 Б на
+// Срез хранит по копии поля: values (float) и refDb (float) — 8 Б на
 // ячейку. Эти байты не входят в kBytesPerCell, поэтому бюджет сетки и бюджет
-// срезов считаются отдельно.
-constexpr double kBytesPerSliceCell = 12.0;
-// Предел числа срезов: защищает от патологических строк в поле ввода и от
-// того, чтобы копии полей вытеснили память, отведённую под саму сетку.
-constexpr int kMaxSlices = 32;
+// срезов считаются отдельно. Плюс рельеф среза — double на столбец.
+constexpr double kBytesPerSliceCell = 8.0;
+constexpr double kBytesPerSliceColumn = 8.0;
+// Аварийный потолок числа срезов на случай, если объём ОЗУ определить не
+// удалось или бюджет очень велик. Рабочий предел вычисляется по памяти
+// (sliceLimitForGrid), а не задаётся константой.
+constexpr int kHardMaxSlices = 16384;
 constexpr int kHardMaxNy = 8192;
 constexpr int kHardMaxNz = 4096;
 
@@ -68,12 +70,16 @@ constexpr int kSessionVersion = 1;
 
 // Версия двоичного формата сохранённого поля (см. FieldBackend::saveField).
 // Версия 1 — заголовок JSON и подряд идущие массивы double: values, refDb,
-// terrain. Версия 2 — тот же заголовок и магия PWEFIELD, но данные каждого
-// массива лежат отдельными блоками fieldcodec (сжатие с учётом структуры
-// поля). QDataStream и блочные заголовки пишут little-endian независимо от
-// машины, поэтому файл переносим между Windows и Linux.
+// terrain. Версия 2 — тот же заголовок и магия PWEFIELD, данные каждого
+// массива лежат отдельными блоками fieldcodec; values и terrain — double,
+// refDb — float. Версия 3 — то же блочное устройство, но values переведены
+// на float (как и refDb), terrain остаётся double. QDataStream и блочные
+// заголовки пишут little-endian независимо от машины, поэтому файл переносим
+// между Windows и Linux. Версия 2 читается для совместимости со старыми
+// файлами *.pwefieldz.
 constexpr int kFieldVersionRaw = 1;
-constexpr int kFieldVersionCompressed = 2;
+constexpr int kFieldVersionCompressedLegacy = 2;
+constexpr int kFieldVersionCompressed = 3;
 // Максимальная понимаемая версия (сообщения «понимает до N»).
 constexpr int kFieldVersion = kFieldVersionCompressed;
 constexpr char kFieldMagic[8] = {'P', 'W', 'E', 'F', 'I', 'E', 'L', 'D'};
@@ -620,6 +626,27 @@ QString formatEta(double seconds)
                         : QStringLiteral("%1 ч %2 мин").arg(hours).arg(restMin);
 }
 
+// Автоматический предел числа срезов для конкретной сетки и бюджета ОЗУ:
+// сколько полных копий поля (values + refDb + рельеф) ещё помещается после
+// самой сетки. При неизвестном бюджете остаётся только аварийный потолок.
+int sliceLimitForGrid(double budgetBytes, long long cells, int ny)
+{
+    if (cells <= 0 || ny <= 0)
+        return kHardMaxSlices;
+    if (!(budgetBytes > 0.0) || !std::isfinite(budgetBytes))
+        return kHardMaxSlices;
+    const double solverBytes = static_cast<double>(cells) * kBytesPerCell;
+    const double sliceBytes = static_cast<double>(cells) * kBytesPerSliceCell +
+                              static_cast<double>(ny) * kBytesPerSliceColumn;
+    const double remaining = budgetBytes - solverBytes;
+    if (!(sliceBytes > 0.0) || !(remaining > 0.0))
+        return 1;
+    const double fit = std::floor(remaining / sliceBytes);
+    if (!std::isfinite(fit) || fit >= static_cast<double>(kHardMaxSlices))
+        return kHardMaxSlices;
+    return std::max(1, static_cast<int>(fit));
+}
+
 // Наибольший допустимый размер сетки (2^k · 3^l, l <= 3), не превосходящий
 // сторону квадрата из maxCells ячеек. Это ограничивает произведение Ny·Nz,
 // а не каждую ось по отдельности, поэтому память не зависит от соотношения
@@ -704,42 +731,161 @@ QString paramString(const QVariantMap& p, const char* key, const QString& def)
 // чтобы после уменьшения xMax старый список не пропадал молча.
 struct SliceParse {
     std::vector<double> inRange;
-    std::vector<double> outOfRange;
+    std::vector<double> outOfRange; // первые значения для предупреждения
+    long long outOfRangeCount = 0;  // всего значений за концом трассы
     QStringList invalid;
-    int duplicates = 0; // повторяющиеся значения, учтённые один раз
-    int truncated = 0; // значения сверх предела kMaxSlices
+    long long duplicates = 0; // повторяющиеся значения, учтённые один раз
+    long long truncated = 0;  // значения сверх предела maxSlices
 };
 
-SliceParse parseSliceText(const QString& text, double xMax)
+// Разбиение строки срезов по запятым верхнего уровня: запятые внутри
+// квадратных скобок относятся к диапазону [начало, конец, шаг].
+QStringList splitSliceTokens(const QString& text)
+{
+    QStringList tokens;
+    QString current;
+    int bracketDepth = 0;
+    for (const QChar ch : text) {
+        if (ch == QLatin1Char('[')) {
+            ++bracketDepth;
+            current += ch;
+        } else if (ch == QLatin1Char(']')) {
+            if (bracketDepth > 0)
+                --bracketDepth;
+            current += ch;
+        } else if (ch == QLatin1Char(',') && bracketDepth == 0) {
+            tokens << current;
+            current.clear();
+        } else {
+            current += ch;
+        }
+    }
+    tokens << current;
+    return tokens;
+}
+
+SliceParse parseSliceText(const QString& text, double xMax, int maxSlices)
 {
     SliceParse res;
-    const QStringList parts = text.split(QLatin1Char(','), Qt::SkipEmptyParts);
-    for (const QString& part : parts) {
-        const QString s = part.trimmed();
-        if (s.isEmpty())
-            continue;
-        bool ok = false;
-        const double v = s.toDouble(&ok);
-        if (!ok || !std::isfinite(v) || v < 0.0) {
-            res.invalid << s;
-        } else if (v > xMax + 1.0e-9) {
-            res.outOfRange.push_back(v);
-        } else if (std::find(res.inRange.begin(), res.inRange.end(), v) != res.inRange.end()) {
+    maxSlices = std::clamp(maxSlices, 1, kHardMaxSlices);
+    auto sameSlice = [](double a, double b) {
+        return std::abs(a - b) <= 1.0e-9 * std::max({1.0, std::abs(a), std::abs(b)});
+    };
+    auto addValue = [&](double v) {
+        if (v > xMax + 1.0e-9) {
+            ++res.outOfRangeCount;
+            if (res.outOfRange.size() < 8)
+                res.outOfRange.push_back(v);
+            return;
+        }
+        const auto it = std::find_if(res.inRange.begin(), res.inRange.end(),
+                                     [&](double x) { return sameSlice(x, v); });
+        if (it != res.inRange.end()) {
             // Дубликат не считается отдельным срезом: каждый срез — это
             // копия поля размером с сетку, и повтор молча умножал бы память.
             ++res.duplicates;
-        } else if (static_cast<int>(res.inRange.size()) >= kMaxSlices) {
+        } else if (static_cast<int>(res.inRange.size()) >= maxSlices) {
             ++res.truncated;
         } else {
             res.inRange.push_back(v);
         }
+    };
+    auto parseNumber = [](const QString& s, double& out) {
+        bool ok = false;
+        out = s.trimmed().toDouble(&ok);
+        return ok && std::isfinite(out);
+    };
+
+    const QStringList parts = splitSliceTokens(text);
+    for (const QString& part : parts) {
+        const QString s = part.trimmed();
+        if (s.isEmpty())
+            continue;
+        if (s.contains(QLatin1Char('[')) || s.contains(QLatin1Char(']'))) {
+            if (!s.startsWith(QLatin1Char('[')) || !s.endsWith(QLatin1Char(']')) ||
+                s.size() < 2) {
+                res.invalid << s;
+                continue;
+            }
+            const QString inner = s.mid(1, s.size() - 2);
+            if (inner.contains(QLatin1Char('[')) || inner.contains(QLatin1Char(']'))) {
+                res.invalid << s;
+                continue;
+            }
+            const QStringList fields = inner.split(QLatin1Char(','), Qt::KeepEmptyParts);
+            double start = 0.0;
+            double end = 0.0;
+            double step = 0.0;
+            if (fields.size() != 3 || !parseNumber(fields[0], start) ||
+                !parseNumber(fields[1], end) || !parseNumber(fields[2], step) ||
+                start < 0.0 || end < 0.0 || !(step > 0.0) || end < start ||
+                !(start + step > start)) {
+                res.invalid << s;
+                continue;
+            }
+            const double countD = std::floor((end - start) / step + 1.0e-9) + 1.0;
+            if (!std::isfinite(countD) || countD < 1.0 || countD > 1.0e15) {
+                res.invalid << s;
+                continue;
+            }
+            const long long count = static_cast<long long>(countD);
+            auto valueAt = [&](long long i) {
+                double v = start + step * static_cast<double>(i);
+                if (i == count - 1 &&
+                    std::abs(v - end) <= 1.0e-9 * std::max(1.0, std::abs(end)))
+                    v = end;
+                return v;
+            };
+            long long nInRange = 0;
+            if (start <= xMax + 1.0e-9) {
+                const double lastIdx =
+                    std::floor((xMax + 1.0e-9 - start) / step + 1.0e-9);
+                if (lastIdx >= static_cast<double>(count - 1))
+                    nInRange = count;
+                else if (lastIdx >= 0.0)
+                    nInRange = static_cast<long long>(lastIdx) + 1;
+            }
+            long long i = 0;
+            for (; i < nInRange && static_cast<int>(res.inRange.size()) < maxSlices; ++i)
+                addValue(valueAt(i));
+            const long long remainingInRange = nInRange - i;
+            if (remainingInRange > 0) {
+                // Хвост диапазона уже не помещается в предел числа срезов.
+                // Часть его значений может совпадать с уже заданными вручную.
+                long long tailDuplicates = 0;
+                for (double existing : res.inRange) {
+                    const double kD = (existing - start) / step;
+                    if (!std::isfinite(kD) || kD < static_cast<double>(i) ||
+                        kD >= static_cast<double>(nInRange))
+                        continue;
+                    const long long k = static_cast<long long>(std::llround(kD));
+                    if (k >= i && k < nInRange && sameSlice(valueAt(k), existing))
+                        ++tailDuplicates;
+                }
+                res.duplicates += tailDuplicates;
+                res.truncated += remainingInRange - tailDuplicates;
+            }
+            const long long outCount = count - nInRange;
+            if (outCount > 0) {
+                res.outOfRangeCount += outCount;
+                for (long long k = nInRange; k < count && res.outOfRange.size() < 8; ++k)
+                    res.outOfRange.push_back(valueAt(k));
+            }
+            continue;
+        }
+        bool ok = false;
+        const double v = s.toDouble(&ok);
+        if (!ok || !std::isfinite(v) || v < 0.0)
+            res.invalid << s;
+        else
+            addValue(v);
     }
     return res;
 }
 
-std::vector<double> parseSlices(const QString& text, double xMax)
+std::vector<double> parseSlices(const QString& text, double xMax, int maxSlices)
 {
-    std::vector<double> out = parseSliceText(text, xMax).inRange;
+    std::vector<double> out = parseSliceText(text, xMax, maxSlices).inRange;
     // Пустой список (или все значения вне дальности) — один срез на xMax.
     if (out.empty())
         out.push_back(xMax);
@@ -916,7 +1062,8 @@ FieldBackend::FieldBackend(QObject* parent)
         else
             m_memoryNote += QStringLiteral("; объём ОЗУ определить не удалось");
         m_memoryNote += QStringLiteral(")");
-        m_memoryNote += QStringLiteral("; срезы входят в тот же бюджет (~12 Б/ячейку на срез)");
+        m_memoryNote += QStringLiteral("; срезы входят в тот же бюджет (~%1 Б/ячейку на срез)")
+                            .arg(static_cast<int>(kBytesPerSliceCell));
         if (m_memoryOverride)
             m_memoryNote += QStringLiteral(" · бюджет задан вручную");
     } else {
@@ -960,8 +1107,10 @@ bool FieldBackend::configFromParams(const QVariantMap& params, pwe::SolverConfig
     // копия поля размером с сетку, поэтому он входит в тот же бюджет.
     cfg.x0 = 0.0;
     cfg.xMax = paramDouble(params, "xMax", 180.0);
-    cfg.sliceRanges =
-        parseSlices(paramString(params, "slices", QStringLiteral("40, 90, 180")), cfg.xMax);
+    const long long gridCells = static_cast<long long>(cfg.grid.ny) * cfg.grid.nz;
+    const int maxSlices = sliceLimitForGrid(m_budgetBytes, gridCells, cfg.grid.ny);
+    cfg.sliceRanges = parseSlices(paramString(params, "slices", QStringLiteral("40, 90, 180")),
+                                  cfg.xMax, maxSlices);
 
     cfg.frequencyHz = paramDouble(params, "frequencyMHz", 1000.0) * 1.0e6;
     // Качество поперечной сетки нужно ядру, чтобы согласовать требование к
@@ -1157,10 +1306,12 @@ void FieldBackend::start(const QVariantMap& params)
     double objectBytes = 0.0;
     for (const pwe::ObjectConfig& oc : pwe::enabledObjectConfigs(cfg))
         objectBytes += static_cast<double>(cells) * (oc.opaque ? 4.0 : 16.0);
+    const double sliceBytes =
+        static_cast<double>(cells) * kBytesPerSliceCell +
+        static_cast<double>(std::max(cfg.grid.ny, 0)) * kBytesPerSliceColumn;
     const double totalBytes =
-        static_cast<double>(cells) *
-            (kBytesPerCell + kBytesPerSliceCell * static_cast<double>(sliceCount)) +
-        objectBytes;
+        static_cast<double>(cells) * kBytesPerCell +
+        static_cast<double>(sliceCount) * sliceBytes + objectBytes;
     if (cells > m_maxCells) {
         setStatus(QStringLiteral("Расчёт не запущен"));
         setErrorText(QStringLiteral("Сетка %1 × %2 = %3 ячеек превышает предел по памяти "
@@ -2676,12 +2827,16 @@ QVariantMap FieldBackend::advise(const QVariantMap& params) const
     return out;
 }
 
-QVariantMap FieldBackend::checkSlices(const QString& text, double xMax) const
+QVariantMap FieldBackend::checkSlices(const QString& text, double xMax, int ny, int nz) const
 {
-    const SliceParse p = parseSliceText(text, xMax);
+    const long long cells =
+        (ny > 0 && nz > 0) ? static_cast<long long>(ny) * static_cast<long long>(nz) : 0;
+    const int maxSlices = sliceLimitForGrid(m_budgetBytes, cells, ny);
+    const SliceParse p = parseSliceText(text, xMax, maxSlices);
 
     QVariantMap out;
     out.insert(QStringLiteral("validCount"), static_cast<int>(p.inRange.size()));
+    out.insert(QStringLiteral("maxSlices"), maxSlices);
     out.insert(QStringLiteral("fallback"), p.inRange.empty());
 
     QVariantList outOfRange;
@@ -2691,12 +2846,17 @@ QVariantMap FieldBackend::checkSlices(const QString& text, double xMax) const
     out.insert(QStringLiteral("invalid"), p.invalid);
 
     QStringList sentences;
-    if (!p.outOfRange.empty()) {
+    if (p.outOfRangeCount > 0) {
         QStringList list;
         for (double v : p.outOfRange)
             list << numfmt::number(v, 1);
+        const long long extra =
+            p.outOfRangeCount - static_cast<long long>(p.outOfRange.size());
+        QString valuesText = list.join(QStringLiteral(", "));
+        if (extra > 0)
+            valuesText += QStringLiteral(" и ещё %1").arg(extra);
         QString sentence = QStringLiteral("Срезы %1 больше дальности %2 м — будут пропущены.")
-                               .arg(list.join(QStringLiteral(", ")))
+                               .arg(valuesText)
                                .arg(numfmt::number(xMax, 1));
         if (p.inRange.empty()) {
             sentence +=
@@ -2714,7 +2874,7 @@ QVariantMap FieldBackend::checkSlices(const QString& text, double xMax) const
     }
     if (p.truncated > 0) {
         sentences << QStringLiteral("Срезов больше %1 — лишние %2 пропущены.")
-                         .arg(kMaxSlices)
+                         .arg(maxSlices)
                          .arg(p.truncated);
     }
 
@@ -4001,12 +4161,14 @@ QVariantMap FieldBackend::loadSession(const QString& path) const
 //
 // Заголовок — компактный JSON (размеры, оси, единицы, частота, настройки
 // вида). В обычном файле (*.pwefield, версия 1) за ним подряд идут массивы
-// double: поле, опорное поле и рельеф каждого среза. В сжатом файле
-// (*.pwefieldz, версия 2) каждый массив лежит отдельным блоком fieldcodec:
-// упорядоченные ключи IEEE-754, пространственное предсказание, зигзаг,
-// байтовые плоскости и zlib. Оба формата открываются без решателя и дают
-// одинаковые срезы; выбор формата при сохранении — только удобство размера и
-// скорости записи/чтения.
+// double: поле, опорное поле и рельеф каждого среза (формат сохранён для
+// совместимости; в памяти поле уже float). В сжатом файле (*.pwefieldz,
+// версия 3) каждый массив лежит отдельным блоком fieldcodec: упорядоченные
+// ключи IEEE-754, пространственное предсказание, зигзаг, байтовые плоскости
+// и zlib; поле и опорное поле хранятся как float, рельеф — как double.
+// Старые сжатые файлы версии 2 (с полем double) тоже читаются. Оба формата
+// открываются без решателя и дают одинаковые срезы; выбор формата при
+// сохранении — только удобство размера и скорости записи/чтения.
 // ---------------------------------------------------------------------------
 QVariantMap FieldBackend::saveField(const QString& path)
 {
@@ -4019,7 +4181,7 @@ QVariantMap FieldBackend::saveFieldCompressed(const QString& path)
 }
 
 // Формат единой кнопки «Сохранить поле…»: *.pwefield — обычный (v1),
-// *.pwefieldz — сжатый без потерь (v2). Имя без расширения (и любое
+// *.pwefieldz — сжатый без потерь (v3). Имя без расширения (и любое
 // нераспознанное расширение) сохраняется сжатым — он меньше и читается той же
 // кнопкой «Открыть поле…»; при отсутствии расширения дописывается .pwefieldz.
 static bool fieldCompressedForPath(const QString& path)
@@ -4116,6 +4278,9 @@ QVariantMap FieldBackend::saveFieldImpl(const QString& path, bool compressed)
     root.insert(QStringLiteral("sourceTerrainH"), m_sourceTerrainH);
     root.insert(QStringLiteral("terrainGlobalMin"), m_terrainGlobalMin);
     root.insert(QStringLiteral("terrainGlobalMax"), m_terrainGlobalMax);
+    // Явная метка типа данных среза для будущих форматов (float16 и т.п.);
+    // старые читатели её игнорируют, новые могут проверить совместимость.
+    root.insert(QStringLiteral("dataFormat"), QStringLiteral("float32"));
     root.insert(QStringLiteral("mode"), displayModeText(m_config.mode));
     root.insert(QStringLiteral("autoRange"), m_autoRange);
     root.insert(QStringLiteral("zAbsolute"), m_zAbsolute);
@@ -4136,10 +4301,10 @@ QVariantMap FieldBackend::saveFieldImpl(const QString& path, bool compressed)
     QDataStream stream(&file);
     stream.setVersion(QDataStream::Qt_6_0);
     stream.setByteOrder(QDataStream::LittleEndian);
-    // В обычном формате все массивы пишутся как double: так чтение не зависит
-    // от разрядности float на платформе, а refDb всё равно приходит из float и
-    // округляется без потерь. В сжатом refDb хранится как float32 — ровно тот
-    // тип, который лежит в FieldSlice.
+    // В обычном формате все массивы по-прежнему пишутся как double: так
+    // старые файлы v1 читаются без изменений, а значения из float
+    // переписываются без потерь. В сжатом v3 поле и refDb хранятся как float32
+    // — ровно те типы, которые лежат в FieldSlice.
     stream.setFloatingPointPrecision(QDataStream::DoublePrecision);
 
     const QByteArray header = QJsonDocument(root).toJson(QJsonDocument::Compact);
@@ -4150,8 +4315,8 @@ QVariantMap FieldBackend::saveFieldImpl(const QString& path, bool compressed)
 
     if (!compressed) {
         for (const pwe::FieldSlice& slice : m_slices) {
-            for (double v : slice.values)
-                stream << v;
+            for (float v : slice.values)
+                stream << static_cast<double>(v);
             for (float v : slice.refDb)
                 stream << static_cast<double>(v);
             for (double h : slice.terrain)
@@ -4174,8 +4339,8 @@ QVariantMap FieldBackend::saveFieldImpl(const QString& path, bool compressed)
             };
 
             const QByteArray valuesBlock =
-                fieldcodec::encodeDoubleArray(fieldcodec::Kind::Values, slice.values.data(),
-                                              slice.values.size(), slice.ny, slice.nz);
+                fieldcodec::encodeFloatArray(fieldcodec::Kind::Values, slice.values.data(),
+                                             slice.values.size(), slice.ny, slice.nz);
             if (!writeBlock(valuesBlock))
                 break;
             if (!slice.refDb.empty()) {
@@ -4259,7 +4424,10 @@ QVariantMap FieldBackend::loadField(const QString& path)
         return fail(QStringLiteral("версия файла %1 не поддерживается (программа понимает до %2)")
                         .arg(version)
                         .arg(kFieldVersion));
-    const bool compressed = (version == static_cast<quint32>(kFieldVersionCompressed));
+    const bool compressed =
+        (version == static_cast<quint32>(kFieldVersionCompressedLegacy) ||
+         version == static_cast<quint32>(kFieldVersionCompressed));
+    const bool valuesAsFloat = (version >= static_cast<quint32>(kFieldVersionCompressed));
 
     quint32 headerSize = 0;
     stream >> headerSize;
@@ -4288,8 +4456,9 @@ QVariantMap FieldBackend::loadField(const QString& path)
     const QJsonArray sliceArray = root.value(QStringLiteral("slices")).toArray();
     if (sliceArray.isEmpty())
         return fail(QStringLiteral("в файле нет срезов"));
-    if (sliceArray.size() > kMaxSlices)
-        return fail(QStringLiteral("срезов больше %1 — файл не от этой программы").arg(kMaxSlices));
+    if (sliceArray.size() > kHardMaxSlices)
+        return fail(QStringLiteral("срезов больше %1 — файл не от этой программы")
+                        .arg(kHardMaxSlices));
 
     std::vector<pwe::FieldSlice> slices;
     slices.reserve(static_cast<size_t>(sliceArray.size()));
@@ -4298,7 +4467,7 @@ QVariantMap FieldBackend::loadField(const QString& path)
 
     // Суммарный объём массивов всех срезов. Считается до выделения памяти:
     // бюджет тот же, что у расчёта (см. FieldBackend::start), иначе файл
-    // с 32 срезами может занять больше ОЗУ, чем разрешено сетке.
+    // с большим числом срезов может занять больше ОЗУ, чем разрешено сетке.
     qint64 totalPayload = 0;
 
     for (const QJsonValue& value : sliceArray) {
@@ -4370,11 +4539,10 @@ QVariantMap FieldBackend::loadField(const QString& path)
 
         // Бюджет проверяется по накопленному объёму: до текущего среза память
         // уже занята, и именно суммарная величина, а не размер одного среза,
-        // определяет, влезет ли поле целиком. Оценка та же, что для обычного
-        // файла (все массивы как double), поэтому сжатый файл не позволяет
-        // обойти ограничение за счёт меньшего размера refDb на диске.
-        const qint64 payload = 8 * (valueCount + refCount + terrainCount);
-        totalPayload += payload;
+        // определяет, влезет ли поле целиком. Считаем фактическую память
+        // среза: values и refDb — float (4 Б), рельеф — double (8 Б).
+        const qint64 memoryPayload = 4 * (valueCount + refCount) + 8 * terrainCount;
+        totalPayload += memoryPayload;
         if (m_budgetBytes > 0.0 && static_cast<double>(totalPayload) > m_budgetBytes)
             return fail(QStringLiteral("поле целиком требует ≈ %1 памяти, а бюджет — %2. "
                                        "Уменьшите число срезов или размер сетки в файле.")
@@ -4382,15 +4550,20 @@ QVariantMap FieldBackend::loadField(const QString& path)
                                  formatBytes(m_budgetBytes)));
 
         if (!compressed) {
+            // В обычном формате v1 все массивы на диске — double.
+            const qint64 rawPayload = 8 * (valueCount + refCount + terrainCount);
             // Проверяем длину файла до выделения памяти: битый заголовок не
             // должен приводить к попытке выделить гигабайты.
-            if (file.pos() + payload > fileSize)
+            if (file.pos() + rawPayload > fileSize)
                 return fail(QStringLiteral("файл обрывается в данных среза x = %1 м")
                                 .arg(numfmt::number(slice.x, 1)));
 
             slice.values.resize(static_cast<size_t>(valueCount));
-            for (double& v : slice.values)
-                stream >> v;
+            for (float& v : slice.values) {
+                double d = 0.0;
+                stream >> d;
+                v = static_cast<float>(d);
+            }
             slice.refDb.resize(static_cast<size_t>(refCount));
             for (float& v : slice.refDb) {
                 double d = 0.0;
@@ -4402,7 +4575,7 @@ QVariantMap FieldBackend::loadField(const QString& path)
                 stream >> h;
         } else {
             auto readBlock = [&](fieldcodec::Kind expectedKind, qint64 count, int ny, int nz,
-                                 auto& target) -> QString {
+                                 auto& target, bool asFloat) -> QString {
                 QByteArray headerBytes;
                 headerBytes.resize(fieldcodec::kHeaderSize);
                 if (stream.readRawData(headerBytes.data(), fieldcodec::kHeaderSize) !=
@@ -4415,8 +4588,8 @@ QVariantMap FieldBackend::loadField(const QString& path)
                 if (!fieldcodec::parseHeader(headerBytes, blockHeader, codecError))
                     return QStringLiteral("блок данных среза x = %1 м повреждён: %2")
                         .arg(numfmt::number(slice.x, 1), codecError);
-                const quint64 expectedBytes =
-                    fieldcodec::expectedRawBytes(expectedKind, static_cast<std::size_t>(count));
+                const quint64 expectedBytes = fieldcodec::expectedRawBytes(
+                    expectedKind, static_cast<std::size_t>(count), asFloat);
                 if (blockHeader.kind != expectedKind || blockHeader.rawBytes != expectedBytes)
                     return QStringLiteral(
                                "блок данных среза x = %1 м повреждён: не совпадает размер")
@@ -4437,9 +4610,19 @@ QVariantMap FieldBackend::loadField(const QString& path)
                 using Value = typename std::decay_t<decltype(target)>::value_type;
                 bool ok = false;
                 if constexpr (std::is_same_v<Value, float>) {
+                    if (!asFloat) {
+                        codecError = QStringLiteral("неожиданный тип массива");
+                        return QStringLiteral("срез x = %1 м: %2")
+                            .arg(numfmt::number(slice.x, 1), codecError);
+                    }
                     ok = fieldcodec::decodeFloatPayload(blockHeader, blockPayload, expectedKind, ny,
                                                         nz, target, codecError);
                 } else {
+                    if (asFloat) {
+                        codecError = QStringLiteral("неожиданный тип массива");
+                        return QStringLiteral("срез x = %1 м: %2")
+                            .arg(numfmt::number(slice.x, 1), codecError);
+                    }
                     ok = fieldcodec::decodeDoublePayload(blockHeader, blockPayload, expectedKind,
                                                          ny, nz, target, codecError);
                 }
@@ -4450,15 +4633,28 @@ QVariantMap FieldBackend::loadField(const QString& path)
                 return {};
             };
 
-            QString blockError =
-                readBlock(fieldcodec::Kind::Values, valueCount, slice.ny, slice.nz, slice.values);
+            QString blockError;
+            if (valuesAsFloat) {
+                blockError = readBlock(fieldcodec::Kind::Values, valueCount, slice.ny, slice.nz,
+                                       slice.values, true);
+            } else {
+                // Старый сжатый формат v2: поле на диске записано как double.
+                std::vector<double> legacyValues;
+                blockError = readBlock(fieldcodec::Kind::Values, valueCount, slice.ny, slice.nz,
+                                       legacyValues, false);
+                if (blockError.isEmpty()) {
+                    slice.values.resize(legacyValues.size());
+                    for (size_t i = 0; i < legacyValues.size(); ++i)
+                        slice.values[i] = static_cast<float>(legacyValues[i]);
+                }
+            }
             if (blockError.isEmpty() && refCount > 0) {
-                blockError =
-                    readBlock(fieldcodec::Kind::RefDb, refCount, slice.ny, slice.nz, slice.refDb);
+                blockError = readBlock(fieldcodec::Kind::RefDb, refCount, slice.ny, slice.nz,
+                                       slice.refDb, true);
             }
             if (blockError.isEmpty() && terrainCount > 0) {
                 blockError = readBlock(fieldcodec::Kind::Terrain, terrainCount,
-                                       static_cast<int>(terrainCount), 1, slice.terrain);
+                                       static_cast<int>(terrainCount), 1, slice.terrain, false);
             }
             if (!blockError.isEmpty())
                 return fail(blockError);
@@ -4467,7 +4663,7 @@ QVariantMap FieldBackend::loadField(const QString& path)
         if (stream.status() != QDataStream::Ok)
             return fail(QStringLiteral("файл повреждён: не удалось прочитать срез x = %1 м")
                             .arg(numfmt::number(slice.x, 1)));
-        for (const double v : slice.values) {
+        for (const float v : slice.values) {
             if (!std::isfinite(v))
                 return fail(QStringLiteral("в срезе x = %1 м есть нечисловые значения")
                                 .arg(numfmt::number(slice.x, 1)));

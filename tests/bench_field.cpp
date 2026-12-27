@@ -1092,16 +1092,23 @@ void runWideCompare(const pwe::SolverConfig& base)
                 peak = i;
             }
         }
-        worstPeak = std::max(worstPeak, std::abs(x.values[peak] - y.values[peak]));
+        worstPeak = std::max(
+            worstPeak,
+            std::abs(static_cast<double>(x.values[peak]) - y.values[peak]));
         for (size_t i = 0; i < x.values.size(); ++i) {
-            const double d = std::abs(x.values[i] - y.values[i]);
+            const double d =
+                std::abs(static_cast<double>(x.values[i]) - y.values[i]);
             worstField = std::max(worstField, d);
             // Вне луча и в нулях ДН разница может быть сколь угодно большой:
             // там одно и то же поле просто попадает в разные численные нули.
             if (x.values[i] >= sliceMax - 20.0 && y.values[i] >= sliceMax - 20.0)
                 worstLit = std::max(worstLit, d);
-            const double fx = (x.refDb[i] > -1.0e29) ? x.values[i] - x.refDb[i] : -120.0;
-            const double fy = (y.refDb[i] > -1.0e29) ? y.values[i] - y.refDb[i] : -120.0;
+            const double fx = (x.refDb[i] > -1.0e29)
+                                  ? static_cast<double>(x.values[i]) - x.refDb[i]
+                                  : -120.0;
+            const double fy = (y.refDb[i] > -1.0e29)
+                                  ? static_cast<double>(y.values[i]) - y.refDb[i]
+                                  : -120.0;
             worstF = std::max(worstF, std::abs(fx - fy));
         }
     }
@@ -1148,7 +1155,8 @@ void runTolStudy(const pwe::SolverConfig& base)
             double worst = 0.0, worstLit = 0.0;
             size_t worstIdx = 0, worstLitIdx = 0;
             for (size_t i = 0; i < a.values.size(); ++i) {
-                const double d = std::abs(a.values[i] - b.values[i]);
+                const double d =
+                    std::abs(static_cast<double>(a.values[i]) - b.values[i]);
                 if (d > worst) {
                     worst = d;
                     worstIdx = i;

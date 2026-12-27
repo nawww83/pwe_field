@@ -168,7 +168,7 @@ FieldSlice SliceBuilder::build(double xAt, double w, bool withStats, bool needRe
             // поэтому переключение режима в интерфейсе не требует
             // повторного счёта. У кадра без опорного поля refDb пуст.
             const double fieldDb = 20.0 * std::log10(std::max(amp, 1.0e-30));
-            slice.values[idx] = fieldDb;
+            slice.values[idx] = static_cast<float>(fieldDb);
 
             if (needReference) {
                 // Сдвиг приёмника на h(x,y)/dz. Интерполяция нужна,
