@@ -860,7 +860,10 @@ int main(int argc, char* argv[])
 
         // «Черновик» на типовом холме остаётся черновым: под наклон рельефа
         // не уплотняется, целевые поперечные шаги — λ/4 (фактические могут
-        // оказаться мельче из-за округления до степени двойки), шаг по X — 2λ.
+        // отличаться из-за округления до степени двойки: мельче или, при
+        // небольшом превышении, до 5 % крупнее — чтобы не удваивать сетку),
+        // шаг по X — 2λ.
+        constexpr double kGridSlack = 1.05;
         QVariantMap draft;
         draft[QStringLiteral("frequencyMHz")] = 1000.0;
         draft[QStringLiteral("xMax")] = 180.0;
@@ -885,8 +888,9 @@ int main(int argc, char* argv[])
         const int dnz = dg.value(QStringLiteral("nz")).toInt();
         const int dsteps = dg.value(QStringLiteral("steps")).toInt();
         const QString dnote = dg.value(QStringLiteral("note")).toString();
-        const bool draftOk = ddy > 0.0 && ddy <= lambda / 4.0 + 1.0e-9 && ddz > 0.0 &&
-                             ddz <= lambda / 4.0 + 1.0e-9 && ddx > 1.9 * lambda &&
+        const bool draftOk = ddy > 0.0 && ddy <= lambda / 4.0 * kGridSlack + 1.0e-9 &&
+                             ddz > 0.0 &&
+                             ddz <= lambda / 4.0 * kGridSlack + 1.0e-9 && ddx > 1.9 * lambda &&
                              ddx <= 2.0 * lambda + 1.0e-9 && dny <= 1024 && dnz <= 1024 &&
                              dsteps <= 320 && !dnote.contains(QStringLiteral("уплотнён")) &&
                              dnote.contains(QStringLiteral("2.0λ"));
@@ -894,6 +898,29 @@ int main(int argc, char* argv[])
             std::cout << "grid:    FAIL «Черновик» не следует целевым шагам: dy=" << ddy
                       << ", dz=" << ddz << ", dx=" << ddx << ", " << dny << "x" << dnz
                       << ", шагов=" << dsteps << ", note=" << dnote.toStdString() << '\n';
+            ++failures;
+        }
+
+        // «Черновик» + широкоугольная коррекция + авто-PML: запас 1.5 по
+        // PML не должен через округление до степени двойки раздувать сетку
+        // до 2048×1024. После нескольких итераций авто-PML шаг остаётся
+        // в пределах λ/4, а размеры — не больше 1024×1024.
+        QVariantMap draftWide = draft;
+        draftWide[QStringLiteral("wideAngle")] = 1;
+        const QVariantMap dwg = backend.suggestGrid(draftWide);
+        const double wdy = dwg.value(QStringLiteral("dy")).toDouble();
+        const double wdz = dwg.value(QStringLiteral("dz")).toDouble();
+        const int wny = dwg.value(QStringLiteral("ny")).toInt();
+        const int wnz = dwg.value(QStringLiteral("nz")).toInt();
+        const bool draftWideOk = wdy > 0.0 && wdz > 0.0 &&
+                                 wdy <= lambda / 4.0 * kGridSlack + 1.0e-9 &&
+                                 wdz <= lambda / 4.0 * kGridSlack + 1.0e-9 &&
+                                 wny <= 1024 && wnz <= 1024;
+        if (!draftWideOk) {
+            std::cout << "grid:    FAIL «Черновик» с широкоугольной коррекцией раздут: dy="
+                      << wdy << ", dz=" << wdz << ", " << wny << "x" << wnz
+                      << ", note=" << dwg.value(QStringLiteral("note")).toString().toStdString()
+                      << '\n';
             ++failures;
         }
 
@@ -914,8 +941,10 @@ int main(int argc, char* argv[])
         const QVariantMap d1g = backend.suggestGrid(draftObj1);
         const double oneDy = d1g.value(QStringLiteral("dy")).toDouble();
         const double oneDz = d1g.value(QStringLiteral("dz")).toDouble();
-        const bool reflCapOk = rdy > 0.0 && rdz > 0.0 && rdy <= lambda / 4.0 + 1.0e-9 &&
-                               rdz <= lambda / 4.0 + 1.0e-9 && std::abs(rdy - oneDy) < 1.0e-12 &&
+        const bool reflCapOk = rdy > 0.0 && rdz > 0.0 &&
+                               rdy <= lambda / 4.0 * kGridSlack + 1.0e-9 &&
+                               rdz <= lambda / 4.0 * kGridSlack + 1.0e-9 &&
+                               std::abs(rdy - oneDy) < 1.0e-12 &&
                                std::abs(rdz - oneDz) < 1.0e-12 &&
                                rny == d1g.value(QStringLiteral("ny")).toInt() &&
                                rnz == d1g.value(QStringLiteral("nz")).toInt();

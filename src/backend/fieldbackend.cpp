@@ -1972,13 +1972,28 @@ QVariantMap FieldBackend::suggestGrid(const QVariantMap& params) const
     const double targetZ = std::max(paramDouble(params, "targetHeightZ", 0.0), 0.0);
 
     // Размеры сетки: степень двойки не меньше желаемого числа узлов.
+    //
+    // Если до следующей степени двойки не хватает нескольких процентов,
+    // оставляем предыдущую: шаг станет чуть крупнее целевого (в пределах
+    // допуска), зато число ячеек не удвоится. Это важно для авто-PML:
+    // после удвоения сетки шаг уменьшается, требуемая ширина слоя в узлах
+    // растёт, и сетка может «залипнуть» в удвоенном размере из-за
+    // превышения цели на 1–4 % (например, 1024 → 2048 и время в разы).
     auto countFor = [](double span, double step, int maxCount) {
         const double raw = std::ceil(span / step - 1.0e-9);
         const int lo = std::min(16, maxCount);
         const double upper = static_cast<double>(std::max(maxCount, 16));
         const int wanted =
             static_cast<int>(std::clamp(std::isfinite(raw) ? raw : upper, 16.0, upper));
-        return std::clamp(nextPow2(wanted), lo, maxCount);
+        int n = nextPow2(wanted);
+        if (n > lo) {
+            const int prev = n / 2;
+            constexpr double kRoundDownSlack = 0.05;
+            if (prev >= lo &&
+                static_cast<double>(wanted) <= static_cast<double>(prev) * (1.0 + kRoundDownSlack))
+                n = prev;
+        }
+        return std::clamp(n, lo, maxCount);
     };
 
     // План сетки по целевым шагам. Нужен дважды: базовый — по геометрии
@@ -2105,11 +2120,17 @@ QVariantMap FieldBackend::suggestGrid(const QVariantMap& params) const
         probe.wideAngle = paramInt(params, "wideAngle", 0) != 0;
         probe.pmlTargetDb = paramDouble(params, "pmlTargetDb", -60.0);
         probe.autoPml = true;
-        for (int iter = 0; iter < 5; ++iter) {
+        // Ширина PML в узлах зависит от фактического шага сетки, а шаг —
+        // от зарезервированной ширины: это самосогласованная задача. Раньше
+        // цикл только увеличивал pml, поэтому после скачка сетки вверх
+        // (из-за округления до степени двойки) лишний запас уже не
+        // пересматривался и сетка оставалась раздутой. Сходимся в обе
+        // стороны; запас итераций — чтобы успеть вернуться вниз.
+        for (int iter = 0; iter < 12; ++iter) {
             probe.grid = pwe::GridConfig{grid.ny, grid.nz, grid.dy, grid.dz};
             const pwe::PmlAutoResult tuned = pwe::tunePml(probe);
             const int need = std::clamp(tuned.width, 0, pwe::pmlHardMaxWidth());
-            if (need <= pml)
+            if (need == pml)
                 break;
             pml = need;
             grid = planGrid(dyTargetFinal, dzTargetFinal, dxTargetFinal);
