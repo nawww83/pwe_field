@@ -268,6 +268,15 @@ int sorStep(const SolverConfig& cfg, double k0, double dx, const std::vector<dou
     const double tol2 = tol * tol;
     const double omega = cfg.sorOmega;
 
+    // Число потоков может смениться на ходу: перечитываем liveThreads на
+    // каждой итерации и не выходим за заранее выделенное число буферов.
+    // Уменьшение или увеличение действует со следующей итерации, а на паузе —
+    // сразу после продолжения.
+    const auto currentWorkers = [&]() {
+        return std::min(liveWorkerCount(cfg, ny, nz), scratch.maxWorkers);
+    };
+    int workers = currentWorkers();
+
     // Крупный объект: на этом шаге поле в точке (xMid, y_j, h + z') умножает
     // либо объёмный член V = k0²·(n²−1) (диэлектрик), либо доля ячейки,
     // занятая непрозрачным объектом. Буферы общие для всех шагов; при
@@ -291,17 +300,17 @@ int sorStep(const SolverConfig& cfg, double k0, double dx, const std::vector<dou
     if (objectHere) {
         const size_t cells = static_cast<size_t>(ny) * static_cast<size_t>(nz);
         if (objectFrac.size() != cells)
-            objectFrac.assign(cells, 0.0f);
-        else
-            std::fill(objectFrac.begin(), objectFrac.end(), 0.0f);
+            objectFrac.resize(cells);
         if (objectMask.size() != cells)
-            objectMask.assign(cells, 0.0f);
-        else
-            std::fill(objectMask.begin(), objectMask.end(), 0.0f);
+            objectMask.resize(cells);
         if (objectV.size() != cells)
-            objectV.assign(cells, Complex(0.0, 0.0));
-        else
-            std::fill(objectV.begin(), objectV.end(), Complex(0.0, 0.0));
+            objectV.resize(cells);
+#pragma omp parallel for schedule(static) num_threads(workers) if (workers > 1)
+        for (size_t i = 0; i < cells; ++i) {
+            objectFrac[i] = 0.0f;
+            objectMask[i] = 0.0f;
+            objectV[i] = Complex(0.0, 0.0);
+        }
         for (const ObjectGeometry& obj : objects) {
             if (!obj.enabled || xMid < obj.minX || xMid > obj.maxX)
                 continue;
@@ -311,6 +320,7 @@ int sorStep(const SolverConfig& cfg, double k0, double dx, const std::vector<dou
             const int jMin = std::max(1, static_cast<int>(std::ceil(centerJ + yLo / dy)));
             const int jMax = std::min(ny - 2, static_cast<int>(std::floor(centerJ + yHi / dy)));
             const Complex scale = a * (obj.k0 * obj.k0) * obj.n2minus1;
+#pragma omp parallel for schedule(dynamic, 4) num_threads(workers) if (workers > 1)
             for (int j = jMin; j <= jMax; ++j) {
                 const double y = (j - ny / 2) * dy;
                 const double h = hNode ? (*hNode)[static_cast<size_t>(j)] : 0.0;
@@ -348,6 +358,7 @@ int sorStep(const SolverConfig& cfg, double k0, double dx, const std::vector<dou
         // Перекрытие диэлектрика с непрозрачной маской: внутри маски поле
         // равно нулю, объёмный член там не нужен.
         if (hasOpaqueObject) {
+#pragma omp parallel for schedule(static) num_threads(workers) if (workers > 1)
             for (size_t i = 0; i < cells; ++i) {
                 const double f = static_cast<double>(objectMask[i]);
                 if (f > 0.0)
@@ -355,14 +366,6 @@ int sorStep(const SolverConfig& cfg, double k0, double dx, const std::vector<dou
             }
         }
     }
-    // Число потоков может смениться на ходу: перечитываем liveThreads на
-    // каждой итерации и не выходим за заранее выделенное число буферов.
-    // Уменьшение или увеличение действует со следующей итерации, а на паузе —
-    // сразу после продолжения.
-    const auto currentWorkers = [&]() {
-        return std::min(liveWorkerCount(cfg, ny, nz), scratch.maxWorkers);
-    };
-    int workers = currentWorkers();
 
     // Смешанный член ∂²/∂y∂z в комплексно-растянутых координатах получает
     // действительную часть: для половины сеточных мод она даёт рост, и шаг
@@ -374,10 +377,13 @@ int sorStep(const SolverConfig& cfg, double k0, double dx, const std::vector<dou
     // «поправка мала по сравнению с полем» выполняется сам собой — шаг
     // объявлялся сошедшимся, хотя поле уже улетело на сотни дБ.
     double ref2 = 0.0;
-    for (const Complex& v : u) {
-        const double v2 = std::norm(v);
-        if (std::isfinite(v2))
-            ref2 = std::max(ref2, v2);
+    const size_t refCount = u.size();
+#pragma omp parallel for schedule(static) num_threads(workers) reduction(max : ref2) \
+    if (workers > 1)
+    for (size_t i = 0; i < refCount; ++i) {
+        const double v2 = std::norm(u[i]);
+        if (std::isfinite(v2) && v2 > ref2)
+            ref2 = v2;
     }
     const double scale2 = std::max(1.0, ref2);
 

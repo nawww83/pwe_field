@@ -75,6 +75,7 @@ struct Profile {
     double live = 0.0;    // все кадры живой карты
     double capture = 0.0; // все итоговые срезы
     double wide = 0.0;  // спектральная широкоугольная коррекция
+    long wideCalls = 0; // сколько раз применялась широкоугольная коррекция
     double slope = 0.0; // спектральный сдвиг по наклону рельефа
     long sorCalls = 0;
     long iters = 0;

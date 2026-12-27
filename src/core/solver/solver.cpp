@@ -836,12 +836,67 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                 (live && liveSpan > 0.0) ? std::max(1.0, liveSpan / kMaxLiveFrames) : 0.0;
             double nextLive = x + liveStep;
 
+            // Накопленная широкоугольная коррекция. Внутри объекта шаг по X
+            // дробится до микрошагов (и идёт на уточнённой сетке), поэтому
+            // дешевле накапливать пройденное расстояние и применять фазовую
+            // поправку одним БПФ-переносом, сбрасывая её перед событиями,
+            // которым нужно актуальное поле.
+            double wideAccum = 0.0;
+            const double wideBatchMax = std::min(dxStep, 0.5 * res.wavelength);
+            auto flushWideAngle = [&]() {
+                if (cfg.wideAngle && wideAccum > 0.0) {
+                    active->applyWideAngle(u, wideAccum, prof);
+                    wideAccum = 0.0;
+                    // На базовой сетке baseCurr хранит поле на текущем узле x:
+                    // после сброса оно должно совпадать с уже скорректированным u.
+                    if (active == &baseBlock && baseCurrValid && baseCurr.size() == u.size())
+                        baseCurr = u;
+                }
+            };
+            // Пересечение шагом запрошенного среза или метки живой карты:
+            // на таком шаге поле базовой сетки должно быть актуальным.
+            auto targetOrLiveCrossAt = [&](double xEnd) {
+                bool cross = false;
+                if (!multiPass) {
+                    cross = nextTarget < targets.size() && xEnd >= targets[nextTarget] - epsX;
+                } else {
+                    const double pPrev = passPhysX(x);
+                    const double pNew = passPhysX(xEnd);
+                    const double lo = std::min(pPrev, pNew);
+                    const double hi = std::max(pPrev, pNew);
+                    for (size_t k = 0; k < targets.size(); ++k) {
+                        if (passTargetDone[k])
+                            continue;
+                        const double t = targets[k];
+                        if (t >= lo - epsX && t <= hi + epsX) {
+                            cross = true;
+                            break;
+                        }
+                    }
+                }
+                if (!cross && live && liveStep > 0.0 &&
+                    (!multiPass || (passIndex == 1 && !passBackward)) &&
+                    nextLive < passSEnd - epsX && nextLive <= xEnd + epsX)
+                    cross = true;
+                return cross;
+            };
+            auto baseSyncNeededAt = [&](double xEnd, bool onFine) {
+                const bool cross = targetOrLiveCrossAt(xEnd);
+                if (onFine)
+                    return cross ||
+                           (passAdaptive && xEnd < passSEnd - epsX && !insidePassObject(xEnd));
+                return cross;
+            };
+
             // Впрыск источников отражённого прохода в текущей локальной
             // координате: слои приходят с базовой сетки, при активной
             // уточнённой — переносятся на неё спектрально.
             auto injectAtCurrent = [&]() {
                 if (!multiPass || !passInjLayers)
                     return;
+                if (passInjIdx < passInjLayers->size() &&
+                    (*passInjLayers)[passInjIdx].injectS <= x + epsX)
+                    flushWideAngle();
                 while (passInjIdx < passInjLayers->size() &&
                        (*passInjLayers)[passInjIdx].injectS <= x + epsX) {
                     const SourceLayer& layer = (*passInjLayers)[passInjIdx];
@@ -901,11 +956,13 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
 
             while (x < passSEnd - epsX) {
                 if (!waitWhilePaused(pause, cancel)) {
+                    flushWideAngle();
                     res.canceled = true;
                     res.error = "Расчёт отменён";
                     return false;
                 }
                 if (cancel && cancel->load()) {
+                    flushWideAngle();
                     res.canceled = true;
                     res.error = "Расчёт отменён";
                     return false;
@@ -913,11 +970,16 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
 
                 // Переключение сетки на границах x объектов: внутри любого
                 // объекта марш идёт на уточнённом блоке, вне — на базовом.
+                // Накопленную коррекцию сбрасываем до переноса поля на другую
+                // сетку, чтобы она применилась на той сетке, где шли шаги.
                 if (passAdaptive) {
-                    if (!fineActive && insidePassObject(x))
+                    if (!fineActive && insidePassObject(x)) {
+                        flushWideAngle();
                         switchToFine();
-                    else if (fineActive && !insidePassObject(x))
+                    } else if (fineActive && !insidePassObject(x)) {
+                        flushWideAngle();
                         switchToBase();
+                    }
                 }
                 injectAtCurrent();
                 GridBlock& blk = *active;
@@ -947,6 +1009,13 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                         step = std::min(step, nextS - x);
                 }
                 const bool stepOnFine = fineActive;
+                // Если на этом шаге понадобится поле базовой сетки (срез,
+                // живая карта, выход из объекта), сбрасываем накопленную
+                // широкоугольную коррекцию до SOR: тогда предыдущее поле un
+                // (basePrev) тоже окажется уже скорректированным.
+                if (cfg.wideAngle && wideAccum > 0.0 &&
+                    baseSyncNeededAt(x + step, stepOnFine))
+                    flushWideAngle();
                 double maxAbs = 0.0;
                 bool converged = false;
                 int iters = 0;
@@ -969,6 +1038,7 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                     // и дробить его, чтобы потом всё равно остановиться,
                     // незачем.
                     if (cancel && cancel->load()) {
+                        flushWideAngle();
                         res.canceled = true;
                         res.error = "Расчёт отменён";
                         return false;
@@ -990,6 +1060,7 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                                << " м: |u| = " << (20.0 * std::log10(maxAbs)) << " дБ, "
                                << lastPeakDesc << "; счётный разгон, шаг не принят";
                             pwe::logging::warn(os.str());
+                            flushWideAngle();
                             return true;
                         }
                         if (maxAbs > kMaxFieldAbs && (x + step) - lastFieldWarnX >= 10.0) {
@@ -1015,12 +1086,14 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                         lastFailureX = x + step;
                         maxFieldSeen = std::max(maxFieldSeen, maxAbs);
                         failedStep = step;
+                        flushWideAngle();
                         return true;
                     }
                     // Пауза могла быть нажата во время длинного шага: не
                     // начинаем следующую попытку, пока расчёт приостановлен.
                     // Отмена во время паузы тоже обрабатывается здесь.
                     if (!waitWhilePaused(pause, cancel)) {
+                        flushWideAngle();
                         res.canceled = true;
                         res.error = "Расчёт отменён";
                         return false;
@@ -1248,11 +1321,14 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                             const double sLayer =
                                 passBackward ? (cfg.xMax - xLayerPhys) : xLayerPhys;
                             const double dist = sLayer - sNode;
+                            // Если коррекция за предыдущие шаги ещё накоплена и не
+                            // применена к u, перенос к границе включает и её.
+                            const double shiftDist = dist + wideAccum;
                             const std::vector<Complex>* inc = &u;
                             std::vector<Complex> shifted;
-                            if (dist > 0.0) {
+                            if (shiftDist > 0.0) {
                                 shifted = u;
-                                blk.applyWideAngleSourceShift(shifted, dist,
+                                blk.applyWideAngleSourceShift(shifted, shiftDist,
                                                               std::max(1, liveWorkers()));
                                 inc = &shifted;
                             }
@@ -1285,8 +1361,31 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                 u.swap(un);
                 if (cfg.spectralSlope)
                     blk.applySlopeShear(u, step, prof);
-                if (cfg.wideAngle)
-                    blk.applyWideAngle(u, step, prof);
+
+                const double xNew = x + step;
+                const bool targetOrLiveCross = targetOrLiveCrossAt(xNew);
+                const bool needBase =
+                    stepOnFine &&
+                    (targetOrLiveCross ||
+                     (passAdaptive && xNew < passSEnd - epsX && !insidePassObject(xNew)));
+
+                if (cfg.wideAngle) {
+                    wideAccum += step;
+                    bool flushNow =
+                        wideAccum >= wideBatchMax - epsX || xNew >= passSEnd - epsX;
+                    if (!flushNow && (stepOnFine ? needBase : targetOrLiveCross))
+                        flushNow = true;
+                    if (!flushNow && subdiv > 0)
+                        flushNow = true;
+                    if (!flushNow && multiPass && passInjLayers &&
+                        passInjIdx < passInjLayers->size() &&
+                        (*passInjLayers)[passInjIdx].injectS <= xNew + epsX)
+                        flushNow = true;
+                    if (!flushNow && nextObjectBoundary(x) <= step + epsX)
+                        flushNow = true;
+                    if (flushNow)
+                        flushWideAngle();
+                }
                 const int pmlW = std::max(0, blk.pmlWidth);
                 const int pmlTopZ = blk.nz - pmlW;
                 // Сеточная «шахматка» в верхнем PML: короткие моды
@@ -1347,35 +1446,8 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                 // уточнённой сетки через БПФ дорог, поэтому на уточнённой
                 // сетке понижаем поле лениво — только когда шаг пересекает
                 // метку среза, кадр живой карты или границу выхода из объекта.
-                const double xNew = x + step;
                 if (stepOnFine) {
                     ++objectRefineSteps;
-                    bool needBase = false;
-                    if (!multiPass) {
-                        needBase = nextTarget < targets.size() &&
-                                   xNew >= targets[nextTarget] - epsX;
-                    } else {
-                        const double pPrev = passPhysX(x);
-                        const double pNew = passPhysX(xNew);
-                        const double lo = std::min(pPrev, pNew);
-                        const double hi = std::max(pPrev, pNew);
-                        for (size_t k = 0; k < targets.size(); ++k) {
-                            if (passTargetDone[k])
-                                continue;
-                            const double t = targets[k];
-                            if (t >= lo - epsX && t <= hi + epsX) {
-                                needBase = true;
-                                break;
-                            }
-                        }
-                    }
-                    if (!needBase && live && liveStep > 0.0 &&
-                        (!multiPass || (passIndex == 1 && !passBackward)) &&
-                        nextLive < passSEnd - epsX && nextLive <= xNew + epsX)
-                        needBase = true;
-                    if (!needBase && passAdaptive && xNew < passSEnd - epsX &&
-                        !insidePassObject(xNew))
-                        needBase = true;
                     if (needBase) {
                         const int workers = std::max(1, liveWorkers());
                         if (baseCurrValid) {
@@ -1501,6 +1573,7 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                 }
             }
 
+            flushWideAngle();
             if (!multiPass) {
                 while (nextTarget < targets.size()) {
                     sliceBuilder.capture(res, targets[nextTarget], 1.0);
@@ -1742,6 +1815,8 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
         }
 
         res.steps = totalStepsAll;
+        res.wideAngleCalls = prof.wideCalls;
+        res.wideAngleSec = prof.wide;
         res.objectRefineSteps = objectRefineSteps;
         res.avgSorIterations = (totalStepsAll > 0) ? totalIterAll / totalStepsAll : 0.0;
         res.sorFailures = totalSorFailures;

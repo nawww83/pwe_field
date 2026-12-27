@@ -13,7 +13,7 @@ using Clock = std::chrono::steady_clock;
 constexpr double kMgOmega = 0.5;
 constexpr int kMgPreSweeps = 1;
 constexpr int kMgPostSweeps = 1;
-constexpr int kMgCoarseSweeps = 24;
+constexpr int kMgCoarseSweeps = 12;
 constexpr int kMgMaxLevels = 8;
 
 struct MgLevel {
@@ -40,6 +40,18 @@ struct MgLevel {
     std::vector<double> hx;
     std::vector<double> hy;
     std::vector<double> hyy;
+
+    // Предвычисленные коэффициенты оператора A (размер ny×nz). Заполняются
+    // один раз на шаг по X в buildLevelCoefficients; V-цикл и BiCGSTAB читают
+    // их напрямую вместо повторного вызова nodeCoef.
+    std::vector<Complex> coefDiag;
+    std::vector<Complex> coefZsub;
+    std::vector<Complex> coefZsup;
+    std::vector<Complex> coefYsub;
+    std::vector<Complex> coefYsup;
+    std::vector<Complex> coefMix;
+    std::vector<double> coefW;
+    bool hasMixed = false;
 
     // Коэффициенты нижнего ГУ (по строкам j) и исключения земли для линий Z.
     std::vector<Complex> alphaBC;
@@ -139,11 +151,52 @@ inline NodeCoef nodeCoef(const MgLevel& L, int j, int m)
     return c;
 }
 
+void buildLevelCoefficients(MgLevel& L, int workers)
+{
+    const int ny = L.ny;
+    const int nz = L.nz;
+    const size_t N = static_cast<size_t>(ny) * static_cast<size_t>(nz);
+    if (L.coefDiag.size() != N) {
+        L.coefDiag.assign(N, Complex(0.0, 0.0));
+        L.coefZsub.assign(N, Complex(0.0, 0.0));
+        L.coefZsup.assign(N, Complex(0.0, 0.0));
+        L.coefYsub.assign(N, Complex(0.0, 0.0));
+        L.coefYsup.assign(N, Complex(0.0, 0.0));
+        L.coefMix.assign(N, Complex(0.0, 0.0));
+        L.coefW.assign(N, 1.0);
+    }
+    bool hasMixed = false;
+    if (L.cfg.mixedSlope) {
+        for (int j = 0; j < ny; ++j) {
+            if (L.hy[static_cast<size_t>(j)] != 0.0) {
+                hasMixed = true;
+                break;
+            }
+        }
+    }
+    L.hasMixed = hasMixed;
+#pragma omp parallel for schedule(static) num_threads(workers) if (workers > 1)
+    for (int j = 1; j < ny - 1; ++j) {
+        const size_t row = static_cast<size_t>(j) * static_cast<size_t>(nz);
+        for (int m = 1; m < nz - 1; ++m) {
+            const size_t idx = row + static_cast<size_t>(m);
+            const NodeCoef c = nodeCoef(L, j, m);
+            L.coefDiag[idx] = c.diag;
+            L.coefZsub[idx] = c.zsub;
+            L.coefZsup[idx] = c.zsup;
+            L.coefYsub[idx] = c.ysub;
+            L.coefYsup[idx] = c.ysup;
+            L.coefMix[idx] = c.mix;
+            L.coefW[idx] = c.w;
+        }
+    }
+}
+
 void restrictComplex2x(const std::vector<Complex>& src, int sNy, int sNz, std::vector<Complex>& dst,
                        int dNy, int dNz, int workers)
 {
     dst.assign(static_cast<size_t>(dNy) * static_cast<size_t>(dNz), Complex(0.0, 0.0));
-#pragma omp parallel for schedule(static) num_threads(workers)
+#pragma omp parallel for schedule(static) num_threads(workers) if (workers > 1)
     for (int j = 0; j < dNy; ++j) {
         const int cy = 2 * j;
         int iy[3];
@@ -194,7 +247,7 @@ void restrictMask2x(const std::vector<float>& src, int sNy, int sNz, std::vector
                     int dNy, int dNz, int workers)
 {
     dst.assign(static_cast<size_t>(dNy) * static_cast<size_t>(dNz), 0.0f);
-#pragma omp parallel for schedule(static) num_threads(workers)
+#pragma omp parallel for schedule(static) num_threads(workers) if (workers > 1)
     for (int j = 0; j < dNy; ++j) {
         const int cy = 2 * j;
         int iy[3];
@@ -245,7 +298,7 @@ void restrictMask2x(const std::vector<float>& src, int sNy, int sNz, std::vector
 void prolongateAdd2x(const std::vector<Complex>& coarse, int cNy, int cNz,
                      std::vector<Complex>& fine, int fNy, int fNz, int workers)
 {
-#pragma omp parallel for schedule(static) num_threads(workers)
+#pragma omp parallel for schedule(static) num_threads(workers) if (workers > 1)
     for (int iy = 1; iy < fNy - 1; ++iy) {
         const int j0 = iy >> 1;
         const int j1 = (iy & 1) ? (j0 + 1) : j0;
@@ -279,7 +332,7 @@ void applyA(const MgLevel& L, const std::vector<Complex>& x, std::vector<Complex
     const int nz = L.nz;
     const size_t N = static_cast<size_t>(ny) * static_cast<size_t>(nz);
     y.resize(N);
-#pragma omp parallel for schedule(static) num_threads(workers)
+#pragma omp parallel for schedule(static) num_threads(workers) if (workers > 1)
     for (int j = 0; j < ny; ++j) {
         const size_t row = static_cast<size_t>(j) * static_cast<size_t>(nz);
         if (j == 0 || j == ny - 1) {
@@ -296,13 +349,13 @@ void applyA(const MgLevel& L, const std::vector<Complex>& x, std::vector<Complex
                                 gamma * (x[row + nz] - x[row - nz]));
         for (int m = 1; m < nz - 1; ++m) {
             const size_t idx = row + static_cast<size_t>(m);
-            const NodeCoef c = nodeCoef(L, j, m);
-            Complex v = c.diag * x[idx] + c.zsub * x[idx - 1] + c.zsup * x[idx + 1] +
-                        c.ysub * x[idx - nz] + c.ysup * x[idx + nz];
-            if (std::norm(c.mix) > 0.0) {
+            Complex v = L.coefDiag[idx] * x[idx] + L.coefZsub[idx] * x[idx - 1] +
+                        L.coefZsup[idx] * x[idx + 1] + L.coefYsub[idx] * x[idx - nz] +
+                        L.coefYsup[idx] * x[idx + nz];
+            if (L.hasMixed) {
                 const Complex diff =
                     x[idx + nz + 1] - x[idx + nz - 1] - x[idx - nz + 1] + x[idx - nz - 1];
-                v += c.mix * diff;
+                v += L.coefMix[idx] * diff;
             }
             y[idx] = v;
         }
@@ -316,20 +369,20 @@ void buildRhs(const MgLevel& L, const std::vector<Complex>& u, std::vector<Compl
     const int nz = L.nz;
     const size_t N = static_cast<size_t>(ny) * static_cast<size_t>(nz);
     b.assign(N, Complex(0.0, 0.0));
-#pragma omp parallel for schedule(static) num_threads(workers)
+#pragma omp parallel for schedule(static) num_threads(workers) if (workers > 1)
     for (int j = 1; j < ny - 1; ++j) {
         const size_t row = static_cast<size_t>(j) * static_cast<size_t>(nz);
         for (int m = 1; m < nz - 1; ++m) {
             const size_t idx = row + static_cast<size_t>(m);
-            const NodeCoef c = nodeCoef(L, j, m);
-            Complex ax = c.diag * u[idx] + c.zsub * u[idx - 1] + c.zsup * u[idx + 1] +
-                         c.ysub * u[idx - nz] + c.ysup * u[idx + nz];
-            if (std::norm(c.mix) > 0.0) {
+            Complex ax = L.coefDiag[idx] * u[idx] + L.coefZsub[idx] * u[idx - 1] +
+                         L.coefZsup[idx] * u[idx + 1] + L.coefYsub[idx] * u[idx - nz] +
+                         L.coefYsup[idx] * u[idx + nz];
+            if (L.hasMixed) {
                 const Complex diff =
                     u[idx + nz + 1] - u[idx + nz - 1] - u[idx - nz + 1] + u[idx - nz - 1];
-                ax += c.mix * diff;
+                ax += L.coefMix[idx] * diff;
             }
-            b[idx] = (1.0 + c.w) * u[idx] - ax;
+            b[idx] = (1.0 + L.coefW[idx]) * u[idx] - ax;
         }
     }
 }
@@ -353,7 +406,7 @@ void buildCoarseFactors(MgLevel& L, int workers)
     L.ownAySub.assign(static_cast<size_t>(ny), Complex(0.0, 0.0));
     L.ownAySup.assign(static_cast<size_t>(ny), Complex(0.0, 0.0));
 
-#pragma omp parallel for schedule(static) num_threads(workers)
+#pragma omp parallel for schedule(static) num_threads(workers) if (workers > 1)
     for (int j = 1; j < ny - 1; ++j) {
         const BoundaryCoefficients bc =
             boundaryCoefficients(L.cfg, L.k0, L.dz, L.dy, *L.pml, L.eta,
@@ -368,7 +421,7 @@ void buildCoarseFactors(MgLevel& L, int workers)
     }
 
     // Факторы прогонки по Z (с исключением земли через alpha/beta).
-#pragma omp parallel for schedule(static) num_threads(workers)
+#pragma omp parallel for schedule(static) num_threads(workers) if (workers > 1)
     for (int j = 1; j < ny - 1; ++j) {
         const size_t row = static_cast<size_t>(j) * static_cast<size_t>(nz);
         const Complex alpha = L.alphaBC[static_cast<size_t>(j)];
@@ -379,10 +432,9 @@ void buildCoarseFactors(MgLevel& L, int workers)
         L.w0Ground[static_cast<size_t>(j)] = w0;
         for (int m = 1; m <= nz - 2; ++m) {
             const size_t idx = row + static_cast<size_t>(m);
-            const NodeCoef c = nodeCoef(L, j, m);
-            Complex Arow = c.zsub;
-            Complex C = c.zsup;
-            Complex B = c.diag;
+            Complex Arow = L.coefZsub[idx];
+            Complex C = L.coefZsup[idx];
+            Complex B = L.coefDiag[idx];
             if (m == 1) {
                 const Complex Araw = Arow;
                 const Complex Abc = Araw * w0;
@@ -404,16 +456,16 @@ void buildCoarseFactors(MgLevel& L, int workers)
     }
 
     // Факторы прогонки по Y.
-#pragma omp parallel for schedule(static) num_threads(workers)
+#pragma omp parallel for schedule(static) num_threads(workers) if (workers > 1)
     for (int m = 1; m <= nz - 2; ++m) {
         Complex cpPrev(0.0, 0.0);
         for (int j = 1; j < ny - 1; ++j) {
             const size_t idx =
                 static_cast<size_t>(j) * static_cast<size_t>(nz) + static_cast<size_t>(m);
-            const NodeCoef c = nodeCoef(L, j, m);
-            const Complex Asub = L.ownAySub[static_cast<size_t>(j)] * c.w;
-            const Complex Asup = L.ownAySup[static_cast<size_t>(j)] * c.w;
-            const Complex denom = c.diag - Asub * cpPrev;
+            const double w = L.coefW[idx];
+            const Complex Asub = L.ownAySub[static_cast<size_t>(j)] * w;
+            const Complex Asup = L.ownAySup[static_cast<size_t>(j)] * w;
+            const Complex denom = L.coefDiag[idx] - Asub * cpPrev;
             const Complex cp = Asup / denom;
             L.ownCpY[idx] = cp;
             L.ownInvY[idx] = Complex(1.0, 0.0) / denom;
@@ -488,7 +540,7 @@ void smoothLevel(MgLevel& L, std::vector<Complex>& x, const std::vector<Complex>
 
     // --- Z-линии: красно-чёрные полупроходы. ---
     for (int color = 0; color < 2; ++color) {
-#pragma omp parallel for schedule(static) num_threads(workers)
+#pragma omp parallel for schedule(static) num_threads(workers) if (workers > 1)
         for (int j = 1 + color; j < ny - 1; j += 2) {
             const size_t tid = (workers == 1) ? 0 : static_cast<size_t>(workerIndex());
             std::vector<Complex>& dp = im.zDp[tid];
@@ -505,12 +557,12 @@ void smoothLevel(MgLevel& L, std::vector<Complex>& x, const std::vector<Complex>
             dp[0] = Complex(0.0, 0.0);
             for (int m = 1; m <= nz - 2; ++m) {
                 const size_t idx = row + static_cast<size_t>(m);
-                const NodeCoef c = nodeCoef(L, j, m);
-                Complex rhs = b[idx] - c.ysub * x[idx - nz] - c.ysup * x[idx + nz];
-                if (std::norm(c.mix) > 0.0) {
+                Complex rhs = b[idx] - L.coefYsub[idx] * x[idx - nz] -
+                              L.coefYsup[idx] * x[idx + nz];
+                if (L.hasMixed) {
                     const Complex diff =
                         x[idx + nz + 1] - x[idx + nz - 1] - x[idx - nz + 1] + x[idx - nz - 1];
-                    rhs -= c.mix * diff;
+                    rhs -= L.coefMix[idx] * diff;
                 }
                 if (m == 1)
                     rhs -= Araw * r0 + Abc * gammaTrans;
@@ -532,41 +584,46 @@ void smoothLevel(MgLevel& L, std::vector<Complex>& x, const std::vector<Complex>
     }
 
     // --- Y-линии: красно-чёрные полупроходы по столбцам m. ---
-    for (int color = 0; color < 2; ++color) {
-#pragma omp parallel for schedule(static) num_threads(workers)
-        for (int m = 1 + color; m < nz - 1; m += 2) {
-            const size_t tid = (workers == 1) ? 0 : static_cast<size_t>(workerIndex());
-            std::vector<Complex>& dp = im.yDp[tid];
-            std::vector<Complex>& line = im.yLine[tid];
-            dp[0] = Complex(0.0, 0.0);
-            for (int j = 1; j < ny - 1; ++j) {
-                const size_t idx =
-                    static_cast<size_t>(j) * static_cast<size_t>(nz) + static_cast<size_t>(m);
-                const NodeCoef c = nodeCoef(L, j, m);
-                const double w = c.w;
-                const Complex Asub = AySub[static_cast<size_t>(j)] * w;
-                Complex rhs = b[idx] - c.zsub * x[idx - 1] - c.zsup * x[idx + 1];
-                if (std::norm(c.mix) > 0.0) {
-                    const Complex diff =
-                        x[idx + nz + 1] - x[idx + nz - 1] - x[idx - nz + 1] + x[idx - nz - 1];
-                    rhs -= c.mix * diff;
+    // На грубых уровнях шаг по Z растёт как 2^level, матрица становится
+    // слабо анизотропной, и полный Y-проход только удорожает V-цикл:
+    // оставляем один красно-чёрный Z-проход.
+    if (L.level == 0) {
+        for (int color = 0; color < 2; ++color) {
+#pragma omp parallel for schedule(static) num_threads(workers) if (workers > 1)
+            for (int m = 1 + color; m < nz - 1; m += 2) {
+                const size_t tid = (workers == 1) ? 0 : static_cast<size_t>(workerIndex());
+                std::vector<Complex>& dp = im.yDp[tid];
+                std::vector<Complex>& line = im.yLine[tid];
+                dp[0] = Complex(0.0, 0.0);
+                for (int j = 1; j < ny - 1; ++j) {
+                    const size_t idx =
+                        static_cast<size_t>(j) * static_cast<size_t>(nz) + static_cast<size_t>(m);
+                    const double w = L.coefW[idx];
+                    const Complex Asub = AySub[static_cast<size_t>(j)] * w;
+                    Complex rhs = b[idx] - L.coefZsub[idx] * x[idx - 1] -
+                                  L.coefZsup[idx] * x[idx + 1];
+                    if (L.hasMixed) {
+                        const Complex diff = x[idx + nz + 1] - x[idx + nz - 1] -
+                                             x[idx - nz + 1] + x[idx - nz - 1];
+                        rhs -= L.coefMix[idx] * diff;
+                    }
+                    dp[static_cast<size_t>(j)] =
+                        (rhs - Asub * dp[static_cast<size_t>(j - 1)]) * invY[idx];
                 }
-                dp[static_cast<size_t>(j)] =
-                    (rhs - Asub * dp[static_cast<size_t>(j - 1)]) * invY[idx];
-            }
-            line[static_cast<size_t>(ny - 2)] = dp[static_cast<size_t>(ny - 2)];
-            for (int j = ny - 3; j >= 1; --j) {
-                const size_t idx =
-                    static_cast<size_t>(j) * static_cast<size_t>(nz) + static_cast<size_t>(m);
-                line[static_cast<size_t>(j)] =
-                    dp[static_cast<size_t>(j)] - cpY[idx] * line[static_cast<size_t>(j + 1)];
-            }
-            line[0] = Complex(0.0, 0.0);
-            line[static_cast<size_t>(ny - 1)] = Complex(0.0, 0.0);
-            for (int j = 1; j < ny - 1; ++j) {
-                const size_t idx =
-                    static_cast<size_t>(j) * static_cast<size_t>(nz) + static_cast<size_t>(m);
-                x[idx] += kMgOmega * (line[static_cast<size_t>(j)] - x[idx]);
+                line[static_cast<size_t>(ny - 2)] = dp[static_cast<size_t>(ny - 2)];
+                for (int j = ny - 3; j >= 1; --j) {
+                    const size_t idx = static_cast<size_t>(j) * static_cast<size_t>(nz) +
+                                       static_cast<size_t>(m);
+                    line[static_cast<size_t>(j)] =
+                        dp[static_cast<size_t>(j)] - cpY[idx] * line[static_cast<size_t>(j + 1)];
+                }
+                line[0] = Complex(0.0, 0.0);
+                line[static_cast<size_t>(ny - 1)] = Complex(0.0, 0.0);
+                for (int j = 1; j < ny - 1; ++j) {
+                    const size_t idx = static_cast<size_t>(j) * static_cast<size_t>(nz) +
+                                       static_cast<size_t>(m);
+                    x[idx] += kMgOmega * (line[static_cast<size_t>(j)] - x[idx]);
+                }
             }
         }
     }
@@ -585,7 +642,7 @@ void mgCycle(MgImpl& im, int level, int workers)
         smoothLevel(L, L.x, L.b, workers, im);
     applyA(L, L.x, L.r, workers);
     const size_t N = L.b.size();
-#pragma omp parallel for schedule(static) num_threads(workers)
+#pragma omp parallel for schedule(static) num_threads(workers) if (workers > 1)
     for (size_t i = 0; i < N; ++i)
         L.r[i] = L.b[i] - L.r[i];
     MgLevel& C = im.levels[static_cast<size_t>(level + 1)];
@@ -611,7 +668,8 @@ Complex dotConj(const std::vector<Complex>& a, const std::vector<Complex>& b, in
     double re = 0.0;
     double im = 0.0;
     const size_t n = a.size();
-#pragma omp parallel for schedule(static) num_threads(workers) reduction(+ : re, im)
+#pragma omp parallel for schedule(static) num_threads(workers) reduction(+ : re, im) \
+    if (workers > 1)
     for (size_t i = 0; i < n; ++i) {
         const Complex prod = std::conj(a[i]) * b[i];
         re += prod.real();
@@ -624,7 +682,7 @@ double norm2(const std::vector<Complex>& a, int workers)
 {
     double sum = 0.0;
     const size_t n = a.size();
-#pragma omp parallel for schedule(static) num_threads(workers) reduction(+ : sum)
+#pragma omp parallel for schedule(static) num_threads(workers) reduction(+ : sum) if (workers > 1)
     for (size_t i = 0; i < n; ++i)
         sum += std::norm(a[i]);
     return sum;
@@ -696,6 +754,13 @@ void buildGeometry(MgImpl& im, const SolverConfig& cfg, double k0, double dx, Co
         C.b.assign(N, Complex(0.0, 0.0));
         C.x.assign(N, Complex(0.0, 0.0));
         C.r.assign(N, Complex(0.0, 0.0));
+        C.coefDiag.assign(N, Complex(0.0, 0.0));
+        C.coefZsub.assign(N, Complex(0.0, 0.0));
+        C.coefZsup.assign(N, Complex(0.0, 0.0));
+        C.coefYsub.assign(N, Complex(0.0, 0.0));
+        C.coefYsup.assign(N, Complex(0.0, 0.0));
+        C.coefMix.assign(N, Complex(0.0, 0.0));
+        C.coefW.assign(N, 1.0);
         prevNy = C.ny;
         prevNz = C.nz;
         prevDy = C.dy;
@@ -712,6 +777,13 @@ void buildGeometry(MgImpl& im, const SolverConfig& cfg, double k0, double dx, Co
         L.hx.assign(static_cast<size_t>(L.ny), 0.0);
         L.hy.assign(static_cast<size_t>(L.ny), 0.0);
         L.hyy.assign(static_cast<size_t>(L.ny), 0.0);
+        L.coefDiag.assign(N, Complex(0.0, 0.0));
+        L.coefZsub.assign(N, Complex(0.0, 0.0));
+        L.coefZsup.assign(N, Complex(0.0, 0.0));
+        L.coefYsub.assign(N, Complex(0.0, 0.0));
+        L.coefYsup.assign(N, Complex(0.0, 0.0));
+        L.coefMix.assign(N, Complex(0.0, 0.0));
+        L.coefW.assign(N, 1.0);
     }
     const size_t N0 = static_cast<size_t>(cfg.grid.ny) * static_cast<size_t>(cfg.grid.nz);
     im.bicgB.assign(N0, Complex(0.0, 0.0));
@@ -772,14 +844,14 @@ void updateLevels(MgImpl& im, const SolverConfig& cfg, double k0, double dx,
     L0.hasObject = hasObject;
     L0.hasMask = hasMask;
     L0.objectHere = true;
+    buildLevelCoefficients(L0, workers);
     L0.ArawGround.assign(static_cast<size_t>(L0.ny), Complex(0.0, 0.0));
     L0.w0Ground.assign(static_cast<size_t>(L0.ny), 1.0);
     for (int j = 1; j < L0.ny - 1; ++j) {
         const size_t row = static_cast<size_t>(j) * static_cast<size_t>(L0.nz);
         const double w0 = 1.0 - (hasMask ? static_cast<double>(objectMask[row]) : 0.0);
         L0.w0Ground[static_cast<size_t>(j)] = w0;
-        const NodeCoef c = nodeCoef(L0, j, 1);
-        L0.ArawGround[static_cast<size_t>(j)] = c.zsub;
+        L0.ArawGround[static_cast<size_t>(j)] = L0.coefZsub[row + 1];
     }
 
     const int baseNy = L0.ny;
@@ -827,6 +899,7 @@ void updateLevels(MgImpl& im, const SolverConfig& cfg, double k0, double dx,
         } else {
             L.objectMask = nullptr;
         }
+        buildLevelCoefficients(L, workers);
         buildCoarseFactors(L, workers);
     }
 }
@@ -880,6 +953,7 @@ bool MgWorkspace::solveDielectricStep(const SolverConfig& cfg, double k0, double
 
     applyA(L0, x, im.bicgV, workers);
     im.bicgR.resize(N);
+#pragma omp parallel for schedule(static) num_threads(workers) if (workers > 1)
     for (size_t i = 0; i < N; ++i)
         im.bicgR[i] = im.bicgB[i] - im.bicgV[i];
     const double bnorm = std::sqrt(std::max(0.0, norm2(im.bicgB, workers)));
@@ -913,7 +987,7 @@ bool MgWorkspace::solveDielectricStep(const SolverConfig& cfg, double k0, double
                 break;
             const Complex beta = (rho / rhoPrev) * (alpha / omega);
             const size_t n = im.bicgP.size();
-#pragma omp parallel for schedule(static) num_threads(workers)
+#pragma omp parallel for schedule(static) num_threads(workers) if (workers > 1)
             for (size_t i = 0; i < n; ++i)
                 im.bicgP[i] = im.bicgR[i] + beta * (im.bicgP[i] - omega * im.bicgV[i]);
         }
@@ -925,14 +999,14 @@ bool MgWorkspace::solveDielectricStep(const SolverConfig& cfg, double k0, double
         alpha = rho / denom;
         {
             const size_t n = im.bicgS.size();
-#pragma omp parallel for schedule(static) num_threads(workers)
+#pragma omp parallel for schedule(static) num_threads(workers) if (workers > 1)
             for (size_t i = 0; i < n; ++i)
                 im.bicgS[i] = im.bicgR[i] - alpha * im.bicgV[i];
         }
         const double snorm = std::sqrt(std::max(0.0, norm2(im.bicgS, workers)));
         if (snorm <= tolAbs) {
             const size_t n = x.size();
-#pragma omp parallel for schedule(static) num_threads(workers)
+#pragma omp parallel for schedule(static) num_threads(workers) if (workers > 1)
             for (size_t i = 0; i < n; ++i)
                 x[i] += alpha * im.bicgPHat[i];
             im.bicgR = im.bicgS;
@@ -950,13 +1024,13 @@ bool MgWorkspace::solveDielectricStep(const SolverConfig& cfg, double k0, double
             break;
         {
             const size_t n = x.size();
-#pragma omp parallel for schedule(static) num_threads(workers)
+#pragma omp parallel for schedule(static) num_threads(workers) if (workers > 1)
             for (size_t i = 0; i < n; ++i)
                 x[i] += alpha * im.bicgPHat[i] + omega * im.bicgSHat[i];
         }
         {
             const size_t n = im.bicgR.size();
-#pragma omp parallel for schedule(static) num_threads(workers)
+#pragma omp parallel for schedule(static) num_threads(workers) if (workers > 1)
             for (size_t i = 0; i < n; ++i)
                 im.bicgR[i] = im.bicgS[i] - omega * im.bicgT[i];
         }
@@ -972,6 +1046,8 @@ bool MgWorkspace::solveDielectricStep(const SolverConfig& cfg, double k0, double
     }
 
     double maxNorm = 0.0;
+#pragma omp parallel for schedule(static) num_threads(workers) reduction(max : maxNorm) \
+    if (workers > 1)
     for (size_t i = 0; i < N; ++i) {
         const double v = std::norm(x[i]);
         if (std::isfinite(v) && v > maxNorm)

@@ -2629,6 +2629,106 @@ void runObject()
     }
 
     // ------------------------------------------------------------------
+    // Широкоугольная коррекция на микрошагах диэлектрика.
+    //
+    // Внутри диэлектрика шаг марша дробится по фазовому набегу, и коррекция
+    // раньше применялась на каждом микрошаге, хотя поле меняется плавно.
+    // Накопленная коррекция применяется реже (пакетом), но на срезах внутри
+    // и сразу после объекта должна совпадать с эталоном, где dx равен
+    // предельному шагу в диэлектрике (wideBatchMax == dxStep, коррекция на
+    // каждом шаге). Сравниваем значимую область в пределах 30 дБ от пика:
+    // глубокие хвосты в дБ дают большую разность при почти нулевой энергии.
+    // ------------------------------------------------------------------
+    {
+        const double freq = 1.0e8;
+        auto makeCfg = [&](double dx) {
+            SolverConfig cfg = baseConfig();
+            cfg.grid.ny = 32;
+            cfg.grid.nz = 32;
+            cfg.grid.dy = 0.5;
+            cfg.grid.dz = 0.5;
+            cfg.frequencyHz = freq;
+            cfg.dx = dx;
+            cfg.x0 = 3.4;
+            cfg.xMax = 6.6;
+            cfg.pmlWidth = 6;
+            cfg.antenna.height = 6.0;
+            cfg.antenna.elevationDeg = 0.0;
+            cfg.antenna.beamWidthYDeg = 25.0;
+            cfg.antenna.beamWidthZDeg = 25.0;
+            cfg.sliceRanges = {5.0, 6.55};
+            cfg.mode = DisplayMode::AttenuationDb;
+            cfg.threads = 2;
+            cfg.wideAngle = true;
+            cfg.terrain.kind = TerrainKind::Flat;
+            cfg.object.enabled = true;
+            cfg.object.shape = ObjectShape::Box;
+            cfg.object.centerX = 5.0;
+            cfg.object.centerY = 0.0;
+            cfg.object.baseZ = 0.0;
+            cfg.object.sizeX = 3.0;
+            cfg.object.sizeY = 100.0;
+            cfg.object.sizeZ = 100.0;
+            cfg.object.epsR = 4.0;
+            cfg.object.sigma = 0.0;
+            return cfg;
+        };
+
+        const SolverConfig coarseCfg = makeCfg(0.5);
+        const ObjectGeometry geom =
+            prepareObject(coarseCfg.object, coarseCfg.terrain, coarseCfg.frequencyHz);
+        const double lambda = kSpeedOfLight / freq;
+        const double dxRef = objectAxialStepLimit(geom, lambda, coarseCfg.grid.qualityDiv);
+        const SolverConfig refCfg = makeCfg(dxRef);
+
+        const SolverResult coarse = PweSolver().run(coarseCfg);
+        const SolverResult ref = PweSolver().run(refCfg);
+        check(coarse.ok && ref.ok && coarse.slices.size() == 2 && ref.slices.size() == 2 &&
+                  coarse.objectRefineFactor == 2 && ref.objectRefineFactor == 2 &&
+                  coarse.objectRefineSteps > 0,
+              "Пакетная широкоугольная коррекция: расчёт с диэлектриком завершён",
+              "ok=" + std::to_string(coarse.ok ? 1 : 0) + "/" + std::to_string(ref.ok ? 1 : 0) +
+                  ", срезов " + std::to_string(coarse.slices.size()) + "/" +
+                  std::to_string(ref.slices.size()) + ", err=" + coarse.error + ref.error);
+
+        if (coarse.ok && ref.ok && coarse.slices.size() == 2 && ref.slices.size() == 2) {
+            double worst30 = 0.0;
+            double worstPeak = 0.0;
+            for (size_t si = 0; si < 2; ++si) {
+                const FieldSlice& a = coarse.slices[si];
+                const FieldSlice& b = ref.slices[si];
+                double maxA = -1.0e300;
+                double maxB = -1.0e300;
+                for (double v : a.values)
+                    maxA = std::max(maxA, v);
+                for (double v : b.values)
+                    maxB = std::max(maxB, v);
+                worstPeak = std::max(worstPeak, std::abs(maxA - maxB));
+                const double lim = std::max(maxA, maxB) - 30.0;
+                for (size_t k = 0; k < a.values.size() && k < b.values.size(); ++k) {
+                    if (std::max(a.values[k], b.values[k]) >= lim)
+                        worst30 = std::max(worst30, std::abs(a.values[k] - b.values[k]));
+                }
+            }
+            check(worst30 < 0.1,
+                  "Пакетная широкоугольная коррекция: срезы в/после диэлектрика совпадают с эталоном",
+                  "макс. расхождение в значимой области (30 дБ) " +
+                      std::to_string(worst30) + " дБ, по пику " +
+                      std::to_string(worstPeak) + " дБ");
+            check(coarse.wideAngleCalls > 0 && coarse.wideAngleCalls < ref.wideAngleCalls &&
+                      coarse.wideAngleCalls * 3 <= ref.wideAngleCalls * 2,
+                  "Пакетная широкоугольная коррекция: вызовов меньше, чем шагов",
+                  "пакет " + std::to_string(coarse.wideAngleCalls) + ", эталон " +
+                      std::to_string(ref.wideAngleCalls));
+            check(coarse.wideAngleSec > 0.0 && ref.wideAngleSec > 0.0 &&
+                      coarse.wideAngleSec < ref.wideAngleSec * 0.85,
+                  "Пакетная широкоугольная коррекция: время коррекции заметно меньше",
+                  "пакет " + std::to_string(coarse.wideAngleSec * 1.0e3) + " мс, эталон " +
+                      std::to_string(ref.wideAngleSec * 1.0e3) + " мс");
+        }
+    }
+
+    // ------------------------------------------------------------------
     // Валидация параметров объекта
     // ------------------------------------------------------------------
     {

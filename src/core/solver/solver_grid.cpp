@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstddef>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <vector>
 
@@ -248,6 +249,7 @@ void GridBlock::applySlopeShear(std::vector<Complex>& field, double step, Profil
 void GridBlock::applyWideAngle(std::vector<Complex>& field, double step, Profile& prof)
 {
     const auto tWide = Clock::now();
+    ++prof.wideCalls;
     constexpr double kHighAngleK0 = 0.5;
     const int workers = std::max(1, liveWorkerCount(cfg, ny, nz));
     const std::ptrdiff_t cells = static_cast<std::ptrdiff_t>(field.size());
@@ -511,6 +513,66 @@ void transposeField(const std::vector<Complex>& src, std::vector<Complex>& dst, 
     }
 }
 
+// Рабочий контекст переноса поля между сетками: кэш БПФ и переиспользуемые
+// буферы. Как и TransposePool в fft2.cpp, это пул, а не thread_local:
+// resampleGridField может вызываться из разных потоков, а внутри параллельных
+// областей thread_local распался бы на независимые копии. Пул выдаёт контекст
+// на время вызова и возвращает его после.
+struct ResampleContext {
+    std::unique_ptr<Fft2D> fft;
+    std::vector<Complex> zSrc;
+    std::vector<Complex> zDst;
+    std::vector<Complex> transposed;
+    std::vector<Complex> yDst;
+    std::vector<Complex> spec;
+    std::vector<Complex> spatialY;
+};
+
+class ResamplePool {
+public:
+    static std::unique_ptr<ResampleContext> take()
+    {
+        std::lock_guard<std::mutex> lock(mutex());
+        std::vector<std::unique_ptr<ResampleContext>>& pool = contexts();
+        if (pool.empty())
+            return std::make_unique<ResampleContext>();
+        std::unique_ptr<ResampleContext> ctx = std::move(pool.back());
+        pool.pop_back();
+        return ctx;
+    }
+
+    static void give(std::unique_ptr<ResampleContext> ctx)
+    {
+        std::lock_guard<std::mutex> lock(mutex());
+        contexts().push_back(std::move(ctx));
+    }
+
+private:
+    static std::mutex& mutex()
+    {
+        static std::mutex m;
+        return m;
+    }
+    static std::vector<std::unique_ptr<ResampleContext>>& contexts()
+    {
+        static std::vector<std::unique_ptr<ResampleContext>> pool;
+        return pool;
+    }
+};
+
+// RAII-обёртка: контекст возвращается в пул при любом выходе из функции.
+struct ResampleLease {
+    std::unique_ptr<ResampleContext> ctx;
+    ResampleLease()
+        : ctx(ResamplePool::take())
+    {}
+    ~ResampleLease() { ResamplePool::give(std::move(ctx)); }
+    ResampleLease(const ResampleLease&) = delete;
+    ResampleLease& operator=(const ResampleLease&) = delete;
+    ResampleContext* operator->() const { return ctx.get(); }
+    ResampleContext& operator*() const { return *ctx; }
+};
+
 } // namespace
 
 void resampleGridField(const std::vector<Complex>& src, int sNy, int sNz, std::vector<Complex>& dst,
@@ -524,7 +586,14 @@ void resampleGridField(const std::vector<Complex>& src, int sNy, int sNz, std::v
     threads = std::max(1, threads);
     const int srcExt = 2 * sNz;
     const int dstExt = 2 * dNz;
-    Fft2D fft(std::max({sNy, dNy, srcExt, dstExt}), threads);
+    const int maxN = std::max({sNy, dNy, srcExt, dstExt});
+    ResampleLease lease;
+    ResampleContext& ctx = *lease;
+    if (!ctx.fft || ctx.fft->maxSize() < maxN)
+        ctx.fft = std::make_unique<Fft2D>(maxN, threads);
+    else
+        ctx.fft->setThreads(threads);
+    Fft2D& fft = *ctx.fft;
 
     const bool downsampling = (dNy < sNy) || (dNz < sNz);
     const bool radialFilter = downsampling && k0 > 0.0 && dDy > 0.0 && dDz > 0.0;
@@ -538,7 +607,8 @@ void resampleGridField(const std::vector<Complex>& src, int sNy, int sNz, std::v
     // без дополнительного фазового множителя точно сохраняет физические узлы
     // z_fine(S·m) = z_coarse(m) (включая m = 0); дополнительный множитель
     // exp(iπk(1/(2·sNz)−1/(2·dNz))) сдвинул бы их на полшага новой сетки.
-    std::vector<Complex> zSrc(static_cast<size_t>(sNy) * static_cast<size_t>(srcExt));
+    std::vector<Complex>& zSrc = ctx.zSrc;
+    zSrc.resize(static_cast<size_t>(sNy) * static_cast<size_t>(srcExt));
 #pragma omp parallel for schedule(static) num_threads(threads) if (threads > 1)
     for (int j = 0; j < sNy; ++j) {
         const Complex* srow = src.data() + static_cast<size_t>(j) * sNz;
@@ -553,8 +623,10 @@ void resampleGridField(const std::vector<Complex>& src, int sNy, int sNz, std::v
     const std::vector<FreqBins> mm = freqBinMap(srcExt, dstExt);
     const std::vector<double> mTaper = makeTaperTable(srcExt, dstExt);
     const double zScale = static_cast<double>(dNz) / static_cast<double>(sNz);
-    std::vector<Complex> zDst(static_cast<size_t>(sNy) * static_cast<size_t>(dstExt),
-                              Complex(0.0, 0.0));
+    std::vector<Complex>& zDst = ctx.zDst;
+    const size_t zDstSize = static_cast<size_t>(sNy) * static_cast<size_t>(dstExt);
+    zDst.resize(zDstSize);
+    std::fill(zDst.begin(), zDst.end(), Complex(0.0, 0.0));
 #pragma omp parallel for schedule(static) num_threads(threads) if (threads > 1)
     for (int j = 0; j < sNy; ++j) {
         const Complex* srow = zSrc.data() + static_cast<size_t>(j) * srcExt;
@@ -571,7 +643,6 @@ void resampleGridField(const std::vector<Complex>& src, int sNy, int sNz, std::v
                 drow[b.dst[i]] += v * b.w[i];
         }
     }
-    std::vector<Complex>().swap(zSrc);
 
     const std::vector<FreqBins> jm = freqBinMap(sNy, dNy);
     const std::vector<double> jTaper = makeTaperTable(sNy, dNy);
@@ -579,26 +650,27 @@ void resampleGridField(const std::vector<Complex>& src, int sNy, int sNz, std::v
 
     if (!radialFilter) {
         fft.inverseAlongZ(zDst, sNy, dstExt);
-        std::vector<Complex> mid(static_cast<size_t>(sNy) * static_cast<size_t>(dNz));
+        // Извлекаем первые dNz отсчётов прямо в dst: при переносе по Y он
+        // временно служит промежуточным буфером, а transposeField в конце
+        // перезаписывает его результатом.
+        dst.resize(static_cast<size_t>(sNy) * static_cast<size_t>(dNz));
 #pragma omp parallel for schedule(static) num_threads(threads) if (threads > 1)
         for (int j = 0; j < sNy; ++j) {
             const Complex* srow = zDst.data() + static_cast<size_t>(j) * dstExt;
-            Complex* drow = mid.data() + static_cast<size_t>(j) * dNz;
+            Complex* drow = dst.data() + static_cast<size_t>(j) * dNz;
             for (int m = 0; m < dNz; ++m)
                 drow[m] = srow[m];
         }
-        std::vector<Complex>().swap(zDst);
-        if (!needYTransform) {
-            dst.swap(mid);
+        if (!needYTransform)
             return;
-        }
         // Этап 2: перенос вдоль Y (транспонирование → БПФ по строкам).
-        std::vector<Complex> transposed;
-        transposeField(mid, transposed, sNy, dNz, threads);
-        std::vector<Complex>().swap(mid);
+        std::vector<Complex>& transposed = ctx.transposed;
+        transposeField(dst, transposed, sNy, dNz, threads);
         fft.forwardAlongZ(transposed, dNz, sNy);
-        std::vector<Complex> yDst(static_cast<size_t>(dNz) * static_cast<size_t>(dNy),
-                                  Complex(0.0, 0.0));
+        std::vector<Complex>& yDst = ctx.yDst;
+        const size_t yDstSize = static_cast<size_t>(dNz) * static_cast<size_t>(dNy);
+        yDst.resize(yDstSize);
+        std::fill(yDst.begin(), yDst.end(), Complex(0.0, 0.0));
 #pragma omp parallel for schedule(static) num_threads(threads) if (threads > 1)
         for (int m = 0; m < dNz; ++m) {
             const Complex* srow = transposed.data() + static_cast<size_t>(m) * sNy;
@@ -615,7 +687,6 @@ void resampleGridField(const std::vector<Complex>& src, int sNy, int sNz, std::v
                     drow[b.dst[i]] += v * b.w[i];
             }
         }
-        std::vector<Complex>().swap(transposed);
         fft.inverseAlongZ(yDst, dNz, dNy);
         transposeField(yDst, dst, dNz, dNy, threads);
         return;
@@ -624,12 +695,13 @@ void resampleGridField(const std::vector<Complex>& src, int sNy, int sNz, std::v
     // Понижение сетки с физическими параметрами: оставляем спектр по Z,
     // переводим в спектр по Y, применяем изотропный радиальный срез по κ и
     // только затем выполняем обратные БПФ по обеим осям.
-    std::vector<Complex> transposed;
+    std::vector<Complex>& transposed = ctx.transposed;
     transposeField(zDst, transposed, sNy, dstExt, threads);
-    std::vector<Complex>().swap(zDst);
     fft.forwardAlongZ(transposed, dstExt, sNy);
-    std::vector<Complex> spec(static_cast<size_t>(dstExt) * static_cast<size_t>(dNy),
-                              Complex(0.0, 0.0));
+    std::vector<Complex>& spec = ctx.spec;
+    const size_t specSize = static_cast<size_t>(dstExt) * static_cast<size_t>(dNy);
+    spec.resize(specSize);
+    std::fill(spec.begin(), spec.end(), Complex(0.0, 0.0));
 #pragma omp parallel for schedule(static) num_threads(threads) if (threads > 1)
     for (int r = 0; r < dstExt; ++r) {
         const Complex* srow = transposed.data() + static_cast<size_t>(r) * sNy;
@@ -646,7 +718,6 @@ void resampleGridField(const std::vector<Complex>& src, int sNy, int sNz, std::v
                 drow[b.dst[i]] += v * b.w[i];
         }
     }
-    std::vector<Complex>().swap(transposed);
 
     const double dky = 2.0 * kPi / (static_cast<double>(dNy) * dDy);
     const double dkz = 2.0 * kPi / (static_cast<double>(dstExt) * dDz);
@@ -675,9 +746,8 @@ void resampleGridField(const std::vector<Complex>& src, int sNy, int sNz, std::v
     }
 
     fft.inverseAlongZ(spec, dstExt, dNy);
-    std::vector<Complex> spatialY;
+    std::vector<Complex>& spatialY = ctx.spatialY;
     transposeField(spec, spatialY, dstExt, dNy, threads);
-    std::vector<Complex>().swap(spec);
     fft.inverseAlongZ(spatialY, dNy, dstExt);
 #pragma omp parallel for schedule(static) num_threads(threads) if (threads > 1)
     for (int j = 0; j < dNy; ++j) {
