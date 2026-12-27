@@ -4,6 +4,8 @@
 
 #include <QCursor>
 #include <QFont>
+#include <QFontMetrics>
+#include <QHoverEvent>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
@@ -12,6 +14,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace {
 
@@ -25,14 +28,10 @@ const QColor kZero(255, 255, 255, 95);
 
 constexpr double kInvalidDb = -119.0;
 
-// Одна кривая графика: массив координат, значений и метаданные профиля
-// (ориентация, закреплённая координата, заголовок).
-struct Curve {
-    QVariantMap meta;
-    QVector<double> axis;
-    QVector<double> values;
-    QVector<QPair<double, double>> objectBands;
-};
+bool validValue(double v)
+{
+    return std::isfinite(v) && v > kInvalidDb;
+}
 
 // Цвета кривых: различимы на тёмном фоне и не спорят с акцентом интерфейса.
 QColor curveColor(int index)
@@ -84,7 +83,51 @@ ProfileItem::ProfileItem(QQuickItem* parent)
     setAntialiasing(true);
     setOpaquePainting(true);
     setAcceptedMouseButtons(Qt::LeftButton);
+    setAcceptHoverEvents(true);
     setCursor(Qt::OpenHandCursor);
+}
+
+void ProfileItem::rebuildCurves()
+{
+    m_curves.clear();
+    m_curves.reserve(m_profiles.size());
+    for (const QVariant& item : m_profiles) {
+        const QVariantMap meta = item.toMap();
+        const QVariantList axisList = meta.value(QStringLiteral("axis")).toList();
+        const QVariantList valueList = meta.value(QStringLiteral("values")).toList();
+        if (axisList.size() < 2 || valueList.size() != axisList.size())
+            continue;
+
+        Curve c;
+        c.meta = meta;
+        c.axis.reserve(axisList.size());
+        c.values.reserve(valueList.size());
+        for (int i = 0; i < axisList.size(); ++i) {
+            c.axis.append(axisList[i].toDouble());
+            c.values.append(valueList[i].toDouble());
+        }
+
+        const QVariantList smoothAxis = meta.value(QStringLiteral("smoothAxis")).toList();
+        const QVariantList smoothValues = meta.value(QStringLiteral("smoothValues")).toList();
+        if (smoothAxis.size() >= 2 && smoothValues.size() == smoothAxis.size()) {
+            c.smoothAxis.reserve(smoothAxis.size());
+            c.smoothValues.reserve(smoothValues.size());
+            for (int i = 0; i < smoothAxis.size(); ++i) {
+                c.smoothAxis.append(smoothAxis[i].toDouble());
+                c.smoothValues.append(smoothValues[i].toDouble());
+            }
+        }
+
+        const QVariantList bands = meta.value(QStringLiteral("objectBands")).toList();
+        for (const QVariant& bandVar : bands) {
+            const QVariantMap band = bandVar.toMap();
+            const double from = band.value(QStringLiteral("from")).toDouble();
+            const double to = band.value(QStringLiteral("to")).toDouble();
+            if (std::isfinite(from) && std::isfinite(to) && to > from)
+                c.objectBands.append(qMakePair(from, to));
+        }
+        m_curves.append(c);
+    }
 }
 
 void ProfileItem::setProfiles(const QVariantList& profiles)
@@ -106,6 +149,7 @@ void ProfileItem::setProfiles(const QVariantList& profiles)
         resetZoom();
 
     m_profiles = profiles;
+    rebuildCurves();
     update();
     emit profilesChanged();
 }
@@ -117,6 +161,15 @@ void ProfileItem::setTitle(const QString& t)
     m_title = t;
     update();
     emit titleChanged();
+}
+
+void ProfileItem::setSmooth(bool on)
+{
+    if (m_smooth == on)
+        return;
+    m_smooth = on;
+    update();
+    emit smoothChanged();
 }
 
 void ProfileItem::resetZoom()
@@ -166,34 +219,9 @@ void ProfileItem::paint(QPainter* painter)
         return;
     }
 
-    // Разбираем кривые один раз: дальше рисуем по готовым массивам.
-    QVector<Curve> curves;
-    curves.reserve(m_profiles.size());
-    for (const QVariant& item : m_profiles) {
-        const QVariantMap meta = item.toMap();
-        const QVariantList axisList = meta.value(QStringLiteral("axis")).toList();
-        const QVariantList valueList = meta.value(QStringLiteral("values")).toList();
-        if (axisList.size() < 2 || valueList.size() != axisList.size())
-            continue;
-
-        Curve c;
-        c.meta = meta;
-        c.axis.reserve(axisList.size());
-        c.values.reserve(valueList.size());
-        for (int i = 0; i < axisList.size(); ++i) {
-            c.axis.append(axisList[i].toDouble());
-            c.values.append(valueList[i].toDouble());
-        }
-        const QVariantList bands = meta.value(QStringLiteral("objectBands")).toList();
-        for (const QVariant& bandVar : bands) {
-            const QVariantMap band = bandVar.toMap();
-            const double from = band.value(QStringLiteral("from")).toDouble();
-            const double to = band.value(QStringLiteral("to")).toDouble();
-            if (std::isfinite(from) && std::isfinite(to) && to > from)
-                c.objectBands.append(qMakePair(from, to));
-        }
-        curves.append(c);
-    }
+    // Кривые уже разобраны в setProfiles: здесь только рисуем по готовым
+    // массивам, чтобы наведение мыши не разбирало QVariant-списки заново.
+    const QVector<Curve>& curves = m_curves;
 
     if (curves.isEmpty()) {
         drawPlaceholder(painter);
@@ -235,7 +263,7 @@ void ProfileItem::paint(QPainter* painter)
     bool anyValid = false;
     for (const Curve& c : curves) {
         for (double v : c.values) {
-            if (v <= kInvalidDb)
+            if (!validValue(v))
                 continue;
             dataMin = std::min(dataMin, v);
             dataMax = std::max(dataMax, v);
@@ -407,17 +435,23 @@ void ProfileItem::paint(QPainter* painter)
     painter->setClipRect(plot.adjusted(0.0, 0.0, -1.0, -1.0));
     for (int ci = 0; ci < static_cast<int>(curves.size()); ++ci) {
         const Curve& c = curves[ci];
-        painter->setPen(QPen(curveColor(ci), 1.6));
+        const QColor color = curveColor(ci);
+        const bool useSmooth =
+            m_smooth && c.smoothAxis.size() >= 2 && c.smoothValues.size() == c.smoothAxis.size();
+        const QVector<double>& drawAxis = useSmooth ? c.smoothAxis : c.axis;
+        const QVector<double>& drawValues = useSmooth ? c.smoothValues : c.values;
+
+        painter->setPen(QPen(color, 1.6));
         QPainterPath path;
         bool started = false;
-        for (int i = 0; i < static_cast<int>(c.axis.size()); ++i) {
-            if (c.values[i] <= kInvalidDb) {
+        for (int i = 0; i < static_cast<int>(drawAxis.size()); ++i) {
+            if (!validValue(drawValues[i])) {
                 started = false;
                 continue;
             }
-            const double v = std::clamp(c.values[i], vMin, vMax);
-            const QPointF pt(swapped ? mapV(v) : mapC(c.axis[i]),
-                             swapped ? mapC(c.axis[i]) : mapV(v));
+            const double v = std::clamp(drawValues[i], vMin, vMax);
+            const QPointF pt(swapped ? mapV(v) : mapC(drawAxis[i]),
+                             swapped ? mapC(drawAxis[i]) : mapV(v));
             if (!started) {
                 path.moveTo(pt);
                 started = true;
@@ -426,6 +460,30 @@ void ProfileItem::paint(QPainter* painter)
             }
         }
         painter->drawPath(path);
+
+        // При включённом сглаживании поверх кривой показываем исходные
+        // расчётные узлы. На плотной сетке (соседние узлы ближе ~5.5 px)
+        // точки слились бы в линию, поэтому их скрываем; при сильном
+        // приближении они снова появляются.
+        if (useSmooth && c.axis.size() >= 2) {
+            const double pixelSpan = std::abs(mapC(c.axis.last()) - mapC(c.axis.first()));
+            const double spacing = pixelSpan / static_cast<double>(c.axis.size() - 1);
+            if (spacing >= 5.5) {
+                QColor markerColor = color;
+                markerColor.setAlpha(spacing < 9.0 ? 135 : 215);
+                painter->setPen(Qt::NoPen);
+                painter->setBrush(markerColor);
+                for (int i = 0; i < static_cast<int>(c.axis.size()); ++i) {
+                    if (!validValue(c.values[i]))
+                        continue;
+                    const double v = std::clamp(c.values[i], vMin, vMax);
+                    const QPointF pt(swapped ? mapV(v) : mapC(c.axis[i]),
+                                     swapped ? mapC(c.axis[i]) : mapV(v));
+                    painter->drawEllipse(pt, 2.2, 2.2);
+                }
+                painter->setBrush(Qt::NoBrush);
+            }
+        }
     }
     painter->restore();
 
@@ -613,6 +671,142 @@ void ProfileItem::paint(QPainter* painter)
                 .arg(numfmt::number(zc, 1))
                 .arg(numfmt::number(zv, 1)));
     }
+
+    // Курсор над графиком: лёгкое перекрестие, точки кривых при выбранной
+    // координате и компактная подсказка с координатой и значением.
+    if (m_hoverInside && !m_dragging && plot.contains(m_hoverPos)) {
+        const QPointF hp(std::clamp(m_hoverPos.x(), plot.left(), plot.right()),
+                         std::clamp(m_hoverPos.y(), plot.top(), plot.bottom()));
+        const double coord = swapped
+                                 ? cMin + (plot.bottom() - hp.y()) / plot.height() * (cMax - cMin)
+                                 : cMin + (hp.x() - plot.left()) / plot.width() * (cMax - cMin);
+
+        // Значение кривой при координате coord (линейно между соседними
+        // точками выбранной серии — сглаженной или исходной).
+        auto valueAtCoord = [&](const Curve& curve) {
+            const bool smoothCurve = m_smooth && curve.smoothAxis.size() >= 2 &&
+                                     curve.smoothValues.size() == curve.smoothAxis.size();
+            const QVector<double>& xs = smoothCurve ? curve.smoothAxis : curve.axis;
+            const QVector<double>& ys = smoothCurve ? curve.smoothValues : curve.values;
+            bool hasPrev = false;
+            bool hasAny = false;
+            double prevX = 0.0;
+            double prevY = 0.0;
+            double nearest = 0.0;
+            double nearestDist = 1.0e300;
+            for (int i = 0; i < static_cast<int>(xs.size()); ++i) {
+                if (!validValue(ys[i])) {
+                    hasPrev = false;
+                    continue;
+                }
+                const double px = xs[i];
+                const double py = ys[i];
+                hasAny = true;
+                const double dist = std::abs(px - coord);
+                if (dist < nearestDist) {
+                    nearestDist = dist;
+                    nearest = py;
+                }
+                if (hasPrev && coord >= prevX && coord <= px) {
+                    return px > prevX ? prevY + (py - prevY) * (coord - prevX) / (px - prevX) : py;
+                }
+                prevX = px;
+                prevY = py;
+                hasPrev = true;
+            }
+            return hasAny ? nearest : std::numeric_limits<double>::quiet_NaN();
+        };
+
+        const QString axisName =
+            first.value(QStringLiteral("axisLabel")).toString().section(QLatin1Char(','), 0, 0);
+        QVector<double> hoverValues;
+        hoverValues.reserve(curves.size());
+        bool anyHoverValue = false;
+        for (const Curve& c : curves) {
+            const double val = valueAtCoord(c);
+            hoverValues.append(val);
+            anyHoverValue = anyHoverValue || validValue(val);
+        }
+
+        painter->save();
+        painter->setClipRect(plot.adjusted(1.0, 1.0, -1.0, -1.0));
+        painter->setPen(QPen(QColor(255, 255, 255, 65), 1.0, Qt::DotLine));
+        if (swapped)
+            painter->drawLine(QPointF(plot.left(), hp.y()), QPointF(plot.right(), hp.y()));
+        else
+            painter->drawLine(QPointF(hp.x(), plot.top()), QPointF(hp.x(), plot.bottom()));
+
+        for (int ci = 0; ci < static_cast<int>(curves.size()); ++ci) {
+            const double val = hoverValues[ci];
+            if (!validValue(val))
+                continue;
+            const double v = std::clamp(val, vMin, vMax);
+            const QPointF pt(swapped ? mapV(v) : mapC(coord), swapped ? mapC(coord) : mapV(v));
+            painter->setPen(QPen(kBg, 1.0));
+            painter->setBrush(curveColor(ci));
+            painter->drawEllipse(pt, 3.0, 3.0);
+        }
+        painter->restore();
+
+        QFont tipFont = painter->font();
+        tipFont.setPointSizeF(8.5);
+        tipFont.setBold(false);
+        useTabularFigures(tipFont);
+        painter->setFont(tipFont);
+        const QFontMetrics fm(tipFont);
+
+        QVector<QString> tipLines;
+        tipLines.append(QStringLiteral("%1 = %2 м")
+                            .arg(axisName)
+                            .arg(numfmt::number(coord, 2)));
+        for (int ci = 0; ci < static_cast<int>(curves.size()); ++ci) {
+            const double val = hoverValues[ci];
+            const QString valueText = validValue(val)
+                                          ? QStringLiteral("%1 дБ").arg(numfmt::number(val, 1))
+                                          : QStringLiteral("—");
+            if (curves.size() == 1) {
+                tipLines.append(valueText);
+            } else {
+                const Curve& c = curves[ci];
+                tipLines.append(QStringLiteral("%1 = %2 м: %3")
+                                    .arg(c.meta.value(QStringLiteral("fixedLabel")).toString())
+                                    .arg(numfmt::number(
+                                        c.meta.value(QStringLiteral("fixed")).toDouble(), 1))
+                                    .arg(valueText));
+            }
+        }
+        if (!anyHoverValue && curves.size() > 1)
+            tipLines.append(QStringLiteral("нет данных"));
+
+        qreal tipW = 0.0;
+        for (const QString& line : tipLines)
+            tipW = std::max(tipW, qreal(fm.horizontalAdvance(line)));
+        const qreal lineH = fm.height() + 1.0;
+        const qreal pad = 6.0;
+        const qreal boxW = tipW + 2.0 * pad;
+        const qreal boxH = lineH * tipLines.size() + 2.0 * pad - 1.0;
+        qreal boxX = hp.x() + 12.0;
+        qreal boxY = hp.y() + 12.0;
+        if (boxX + boxW > plot.right() - 4.0)
+            boxX = hp.x() - boxW - 12.0;
+        if (boxY + boxH > plot.bottom() - 4.0)
+            boxY = hp.y() - boxH - 12.0;
+        boxX = std::clamp(boxX, plot.left() + 4.0, std::max(plot.left() + 4.0, plot.right() - boxW - 4.0));
+        boxY = std::clamp(boxY, plot.top() + 4.0, std::max(plot.top() + 4.0, plot.bottom() - boxH - 4.0));
+        const QRectF box(boxX, boxY, boxW, boxH);
+        painter->setPen(Qt::NoPen);
+        painter->setBrush(QColor(16, 18, 22, 230));
+        painter->drawRoundedRect(box, 3.0, 3.0);
+        painter->setPen(QPen(kBorder, 1.0));
+        painter->setBrush(Qt::NoBrush);
+        painter->drawRoundedRect(box, 3.0, 3.0);
+        painter->setPen(kText);
+        for (int i = 0; i < tipLines.size(); ++i) {
+            painter->drawText(QRectF(box.left() + pad, box.top() + pad + i * lineH,
+                                     tipW + 2.0, lineH),
+                              Qt::AlignLeft | Qt::AlignVCenter, tipLines[i]);
+        }
+    }
 }
 
 void ProfileItem::drawPlaceholder(QPainter* painter) const
@@ -673,6 +867,28 @@ void panAxis(double& z0, double& z1, double d)
 
 } // namespace
 
+void ProfileItem::hoverMoveEvent(QHoverEvent* event)
+{
+    const QPointF pos = event->position();
+    const bool inside = m_haveView && m_plot.contains(pos) && !m_dragging;
+    const bool changed = (inside != m_hoverInside) ||
+                         (inside && (pos != m_hoverPos));
+    m_hoverInside = inside;
+    m_hoverPos = pos;
+    if (changed)
+        update();
+    event->accept();
+}
+
+void ProfileItem::hoverLeaveEvent(QHoverEvent* event)
+{
+    if (m_hoverInside) {
+        m_hoverInside = false;
+        update();
+    }
+    event->accept();
+}
+
 void ProfileItem::wheelEvent(QWheelEvent* event)
 {
     if (!m_haveView || m_plot.width() < 10.0 || m_plot.height() < 10.0) {
@@ -722,6 +938,7 @@ void ProfileItem::mousePressEvent(QMouseEvent* event)
     }
 
     m_dragging = true;
+    m_hoverInside = false;
     m_dragPos = event->position();
     m_dragC0 = m_zoomC0;
     m_dragC1 = m_zoomC1;
@@ -765,6 +982,9 @@ void ProfileItem::mouseReleaseEvent(QMouseEvent* event)
     }
     m_dragging = false;
     setCursor(Qt::OpenHandCursor);
+    m_hoverPos = event->position();
+    m_hoverInside = m_haveView && m_plot.contains(m_hoverPos);
+    update();
     event->accept();
 }
 

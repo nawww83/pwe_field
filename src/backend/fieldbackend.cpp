@@ -4,6 +4,7 @@
 #include "fieldcodec.h"
 #include "logging.hpp"
 #include "numfmt.h"
+#include "profile_resample.h"
 #include "terrainfile.h"
 #include "terrainparams.h"
 
@@ -1600,6 +1601,34 @@ QVariantMap FieldBackend::profile(const QString& orientation, double coordinate)
             out.value(QStringLiteral("title")).toString() + QStringLiteral(" · предварительный");
     out[QStringLiteral("axis")] = axis;
     out[QStringLiteral("values")] = values;
+
+    // Сглаженная кривая для окна профиля: монотонный PCHIP по исходным
+    // расчётным узлам. Исходные axis/values тоже остаются в ответе — по ним
+    // график рисует маркеры узлов и обычную ломаную при выключенном
+    // сглаживании. Разрывы (неопределённые точки F) сохраняются как есть.
+    {
+        std::vector<double> xs;
+        std::vector<double> ys;
+        xs.reserve(static_cast<std::size_t>(axis.size()));
+        ys.reserve(static_cast<std::size_t>(values.size()));
+        for (int i = 0; i < axis.size(); ++i) {
+            xs.push_back(axis[i].toDouble());
+            ys.push_back(values[i].toDouble());
+        }
+        const int factor = profilePchipFactor(xs.size());
+        const auto smooth = resampleProfilePchip(xs, ys, factor);
+        QVariantList smoothAxis;
+        QVariantList smoothValues;
+        smoothAxis.reserve(static_cast<qsizetype>(smooth.size()));
+        smoothValues.reserve(static_cast<qsizetype>(smooth.size()));
+        for (const auto& point : smooth) {
+            smoothAxis << point.first;
+            smoothValues << point.second;
+        }
+        out[QStringLiteral("smoothAxis")] = smoothAxis;
+        out[QStringLiteral("smoothValues")] = smoothValues;
+        out[QStringLiteral("smoothFactor")] = factor;
+    }
 
     // Пересечения линии профиля с контурами объектов (в координатах оси
     // профиля). ProfileItem рисует их полупрозрачными полосами, чтобы в 1D

@@ -173,6 +173,8 @@ qt_add_executable(apppwe_field
     src/backend/fieldbackend.h
     src/backend/fieldcodec.cpp
     src/backend/fieldcodec.h
+    src/backend/profile_resample.cpp
+    src/backend/profile_resample.h
     src/backend/colormap.hpp
     src/terrainfile.cpp
     src/terrainfile.h
@@ -254,6 +256,8 @@ add_executable(pwe_backend_test
     src/backend/fieldbackend.h
     src/backend/fieldcodec.cpp
     src/backend/fieldcodec.h
+    src/backend/profile_resample.cpp
+    src/backend/profile_resample.h
     src/backend/colormap.hpp
     src/terrainfile.cpp
     src/terrainfile.h
@@ -302,6 +306,17 @@ target_include_directories(pwe_terrainview_test PRIVATE
 )
 
 # ---------------------------------------------------------------------------
+# 1D PCHIP-ресемплирование профилей: чистая математика без Qt.
+# ---------------------------------------------------------------------------
+add_executable(pwe_profile_test
+    tests/profile_resample_test.cpp
+    src/backend/profile_resample.cpp
+)
+target_include_directories(pwe_profile_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend
+)
+
+# ---------------------------------------------------------------------------
 # Регистрация в CTest: ctest --test-dir <build> --output-on-failure
 # ---------------------------------------------------------------------------
 enable_testing()
@@ -332,6 +347,7 @@ add_test(NAME pwe_backend.nolive COMMAND pwe_backend_test nolive)
 add_test(NAME pwe_session COMMAND pwe_session_test)
 add_test(NAME pwe_zshift COMMAND pwe_zshift_test)
 add_test(NAME pwe_terrainview COMMAND pwe_terrainview_test)
+add_test(NAME pwe_profile COMMAND pwe_profile_test)
 # Запуск приложения без дисплея: QML-компоненты (включая файлы qml/) должны
 # создаться и связаться без ошибок — неразрешённый тип, незаданное
 # required-свойство или цикл в биндинге видны только в рантайме. Приложение

@@ -1,11 +1,14 @@
 #pragma once
 
+#include <QPair>
 #include <QPointF>
 #include <QQuickPaintedItem>
 #include <QRectF>
 #include <QVariantList>
 #include <QVariantMap>
+#include <QVector>
 
+class QHoverEvent;
 class QMouseEvent;
 class QWheelEvent;
 
@@ -17,6 +20,9 @@ class ProfileItem : public QQuickPaintedItem {
     Q_PROPERTY(QVariantList profiles READ profiles WRITE setProfiles NOTIFY profilesChanged)
     // Заголовок графика. Если не задан, берётся из первого профиля.
     Q_PROPERTY(QString title READ title WRITE setTitle NOTIFY titleChanged)
+    // Сглаживание PCHIP: рисовать плавную серию smoothAxis/smoothValues с
+    // маркерами исходных узлов; выключено — обычная ломаная по axis/values.
+    Q_PROPERTY(bool smooth READ smooth WRITE setSmooth NOTIFY smoothChanged)
 
     // Диапазон цветовой шкалы карты: профиль рисуется в тех же пределах,
     // чтобы его значения совпадали с легендой.
@@ -34,6 +40,9 @@ public:
     QString title() const { return m_title; }
     void setTitle(const QString& t);
 
+    bool smooth() const { return m_smooth; }
+    void setSmooth(bool on);
+
     double valueMin() const { return m_valueMin; }
     double valueMax() const { return m_valueMax; }
     bool useDisplayRange() const { return m_useDisplayRange; }
@@ -47,26 +56,47 @@ public:
 signals:
     void profilesChanged();
     void titleChanged();
+    void smoothChanged();
     void rangeChanged();
 
 protected:
     // Масштабирование профиля: колесо — зум к курсору, левая кнопка —
-    // панорама, двойной клик — сброс.
+    // панорама, двойной клик — сброс. Наведение показывает координату и
+    // значение под курсором.
     void wheelEvent(QWheelEvent* event) override;
     void mousePressEvent(QMouseEvent* event) override;
     void mouseMoveEvent(QMouseEvent* event) override;
     void mouseReleaseEvent(QMouseEvent* event) override;
     void mouseDoubleClickEvent(QMouseEvent* event) override;
+    void hoverMoveEvent(QHoverEvent* event) override;
+    void hoverLeaveEvent(QHoverEvent* event) override;
 
 private:
+    // Разобранная один раз при setProfiles кривая (исходные узлы и
+    // подготовленная backend сглаженная серия).
+    struct Curve {
+        QVariantMap meta;
+        QVector<double> axis;
+        QVector<double> values;
+        QVector<double> smoothAxis;
+        QVector<double> smoothValues;
+        QVector<QPair<double, double>> objectBands;
+    };
+
+    void rebuildCurves();
     void drawPlaceholder(QPainter* painter) const;
     void resetZoom();
 
     QVariantList m_profiles;
+    QVector<Curve> m_curves;
     QString m_title;
     double m_valueMin = -120.0;
     double m_valueMax = 0.0;
     bool m_useDisplayRange = false;
+    bool m_smooth = true;
+
+    bool m_hoverInside = false;
+    QPointF m_hoverPos;
 
     // Окно зума — доли базового диапазона по осям координаты и значений.
     // (0, 1) — весь диапазон. Храним именно доли, чтобы зум переживал

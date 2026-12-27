@@ -176,6 +176,14 @@ int main()
     check(saved.count("xMax") > 0 && applied.count("xMax") > 0,
           "Сеанс сохраняет и восстанавливает xMax");
 
+    // Сглаживание профилей — настройка вида: состояние окон сохраняется в
+    // сеансе и восстанавливается при открытии.
+    check(text.find("\"verticalProfileSmooth\"") != std::string::npos &&
+              text.find("\"horizontalProfileSmooth\"") != std::string::npos &&
+              applyBody.find("view.verticalProfileSmooth") != std::string::npos &&
+              applyBody.find("view.horizontalProfileSmooth") != std::string::npos,
+          "Сеанс сохраняет и восстанавливает сглаживание профилей");
+
     // Авто-сетка планирует область по тем же настройкам PML, что уйдут в
     // расчёт: wideAngle и pmlTargetDb меняют толщину слоя в tunePml. Если их
     // не передать, suggestGrid заложит более тонкий слой, чем выберет

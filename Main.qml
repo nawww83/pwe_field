@@ -985,7 +985,9 @@ ApplicationWindow {
                 "rangeMax": backend.rangeMax,
                 "sliceIndex": backend.sliceIndex,
                 "zAbsolute": backend.zAbsolute,
-                "equalAspect": fieldMap.equalAspect
+                "equalAspect": fieldMap.equalAspect,
+                "verticalProfileSmooth": verticalProfileWindow.smooth,
+                "horizontalProfileSmooth": horizontalProfileWindow.smooth
             }
         }
     }
@@ -1035,6 +1037,8 @@ ApplicationWindow {
         pendingView = null
         clearProfiles("vertical")
         clearProfiles("horizontal")
+        verticalProfileWindow.smooth = true
+        horizontalProfileWindow.smooth = true
         verticalProfileWindow.close()
         horizontalProfileWindow.close()
 
@@ -1139,6 +1143,8 @@ ApplicationWindow {
         const q = session.params || ({})
         const grid = session.grid || ({})
         const view = session.display || ({})
+        verticalProfileWindow.smooth = view.verticalProfileSmooth !== false
+        horizontalProfileWindow.smooth = view.horizontalProfileSmooth !== false
 
         // Пока применяются параметры, авто-сетка выключена: иначе каждое
         // изменение p пересчитывало бы шаги и затирало сохранённые dy/dz/dx.
@@ -4177,6 +4183,9 @@ ApplicationWindow {
 
                 // Координаты кривых (Y); сами данные пересобираются из backend.
                 property var profiles: []
+                // Сглаживание кривых PCHIP; состояние живёт, пока открыто
+                // приложение, и сохраняется в сеансе.
+                property bool smooth: true
                 // Положение задаём один раз, при первом показе.
                 property bool placed: false
                 // Окно реально открыто (счётчик окон на главном окне).
@@ -4217,6 +4226,23 @@ ApplicationWindow {
                             text: window.profileHint(verticalProfileWindow)
                         }
 
+                        CheckBox {
+                            id: verticalSmoothCheck
+                            text: "Сглаживание"
+                            checked: verticalProfileWindow.smooth
+                            font.pixelSize: 11
+                            padding: 2
+                            Layout.preferredHeight: 30
+                            onToggled: verticalProfileWindow.smooth = checked
+                            HoverHandler {
+                                id: verticalSmoothHover
+                                acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                            }
+                            ToolTip.visible: verticalSmoothHover.hovered
+                            ToolTip.delay: 400
+                            ToolTip.text: "Сглаживать кривую монотонной кубической интерполяцией PCHIP по исходным узлам сетки. Точки на кривой — исходные расчётные узлы; на плотной сетке они скрываются, чтобы не сливаться в линию."
+                        }
+
                         Button {
                             text: "Очистить"
                             visible: verticalProfileWindow.profiles.length > 0
@@ -4233,6 +4259,7 @@ ApplicationWindow {
                         profiles: verticalProfileWindow.profiles
                         title: backend.zAbsolute ? "Вертикальный профиль (Z)"
                                                  : "Вертикальный профиль (Z′)"
+                        smooth: verticalProfileWindow.smooth
                         // Та же шкала, что у карты и легенды.
                         useDisplayRange: true
                         valueMin: backend.rangeMin
@@ -4256,6 +4283,7 @@ ApplicationWindow {
                 Material.primary: "#1c1f24"
 
                 property var profiles: []
+                property bool smooth: true
                 property bool placed: false
                 property bool shown: false
 
@@ -4291,6 +4319,23 @@ ApplicationWindow {
                             text: window.profileHint(horizontalProfileWindow)
                         }
 
+                        CheckBox {
+                            id: horizontalSmoothCheck
+                            text: "Сглаживание"
+                            checked: horizontalProfileWindow.smooth
+                            font.pixelSize: 11
+                            padding: 2
+                            Layout.preferredHeight: 30
+                            onToggled: horizontalProfileWindow.smooth = checked
+                            HoverHandler {
+                                id: horizontalSmoothHover
+                                acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                            }
+                            ToolTip.visible: horizontalSmoothHover.hovered
+                            ToolTip.delay: 400
+                            ToolTip.text: "Сглаживать кривую монотонной кубической интерполяцией PCHIP по исходным узлам сетки. Точки на кривой — исходные расчётные узлы; на плотной сетке они скрываются, чтобы не сливаться в линию."
+                        }
+
                         Button {
                             text: "Очистить"
                             visible: horizontalProfileWindow.profiles.length > 0
@@ -4306,6 +4351,7 @@ ApplicationWindow {
                         Layout.fillHeight: true
                         profiles: horizontalProfileWindow.profiles
                         title: "Горизонтальный профиль (Y)"
+                        smooth: horizontalProfileWindow.smooth
                         useDisplayRange: true
                         valueMin: backend.rangeMin
                         valueMax: backend.rangeMax
