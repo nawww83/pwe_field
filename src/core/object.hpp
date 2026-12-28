@@ -33,8 +33,14 @@ struct Vec3 {
 enum class ObjectShape {
     Box,    // параллелепипед (здание): размеры sizeX × sizeY × sizeZ
     Sphere, // сфера радиуса radius
-    Tunnel // арочный тоннель: оболочка постоянного сечения вдоль оси X
+    Tunnel, // арочный тоннель: оболочка постоянного сечения вдоль оси X
+    Tower   // МКД «свечка»: полый многоэтажный дом с окнами
 };
+
+// Тип остекления МКД: 0 — без окон, 1 — одинарное стекло, 2 — двойное.
+inline constexpr int kTowerGlazingNone = 0;
+inline constexpr int kTowerGlazingSingle = 1;
+inline constexpr int kTowerGlazingDouble = 2;
 
 struct ObjectConfig {
     bool enabled = false;
@@ -76,7 +82,17 @@ struct ObjectConfig {
     double tunnelHeight = 8.0;
     double archWidth = 6.0;
     double archHeight = 3.0;
+    // Толщина стен и перекрытий: у тоннеля — оболочки, у МКД — стен,
+    // полов, потолков и кровли.
     double wallThickness = 0.5;
+
+    // МКД «свечка»: этажность, высота потолка, остекление и число стен с
+    // окнами. Полная высота вычисляется как
+    // floors·ceilingHeight + (floors + 1)·wallThickness.
+    int floors = 9;
+    double ceilingHeight = 3.0;
+    int glazing = kTowerGlazingDouble;
+    int windowWalls = 2; // 0…4; порядок фасадов −X, +X, −Y, +Y
 
     // Электрофизические свойства материала.
     double epsR = 4.0;
@@ -87,11 +103,25 @@ struct ObjectConfig {
     bool opaque = false;
 
     // Число проходов для учёта отражений от объекта:
+    //   0 — авто: проходы чередуются до сходимости (норма источников
+    //       следующего прохода ниже kAutoReflectionNormRatio от первого
+    //       отражения) или до kAutoReflectionMaxPasses;
     //   1 — только прямой проход (без отражений);
-    //   2 — прямой + обратный проход (однократное отражение);
-    //   3 — прямой + обратный + прямой (двукратное отражение).
+    //   2 — прямой + обратный проход (внешнее отражение и внутреннее
+    //       отражение диэлектрика от задней грани);
+    //   3 — прямой + обратный + прямой (повторное внутреннее отражение
+    //       диэлектрика / внешнее переотражение).
     int reflectionPasses = 1;
 };
+
+// Служебные значения числа проходов отражения. Ноль в ObjectConfig —
+// «авто»; ручной режим ограничен тремя проходами, авто — жёстким пределом.
+inline constexpr int kReflectionPassesAuto = 0;
+inline constexpr int kReflectionManualMaxPasses = 3;
+inline constexpr int kAutoReflectionMaxPasses = 8;
+// Порог остановки авто-режима: L2-норма источников следующего прохода
+// относительно источников первого отражения (2% по амплитуде, −34 дБ).
+inline constexpr double kAutoReflectionNormRatio = 0.02;
 
 // Геометрия объекта, приведённая к абсолютным координатам (z = z' + h).
 // Готовится один раз перед маршем: центр по высоте привязан к рельефу в
@@ -125,6 +155,14 @@ struct ObjectGeometry {
     double archWidth = 0.0;
     double archHeight = 0.0;
     double wallThickness = 0.0;
+    // МКД «свечка»: этажность, высота потолка, тип остекления и число
+    // фасадов с окнами. glassN2minus1 — эффективный материал эквивалентного
+    // стеклянного слоя в пределах толщины стены.
+    int floors = 0;
+    double ceilingHeight = 0.0;
+    int glazing = kTowerGlazingNone;
+    int windowWalls = 0;
+    Complex glassN2minus1{0.0, 0.0};
     double cosYaw = 1.0;
     double sinYaw = 0.0;
     double yawDeg = 0.0;
@@ -167,6 +205,22 @@ bool objectContains(const ObjectGeometry& g, double x, double y, double z, doubl
 // чтобы на границе объекта не возбуждались сеточные моды.
 double objectFraction(const ObjectGeometry& g, double x, double y, double h, double zPrime,
                       double dy, double dz);
+
+// Материал в точке объекта: доля занятой ячейки и сумма n²−1 по 2×2
+// подвыборкам. Для обычных объектов материал один, для МКД «свечка» в
+// одной геометрии сочетаются бетон стен/перекрытий и стекло окон.
+struct ObjectCellSample {
+    double frac = 0.0;
+    Complex n2minus1Sum{0.0, 0.0};
+};
+ObjectCellSample objectCellSample(const ObjectGeometry& g, double x, double y, double h,
+                                  double zPrime, double dy, double dz);
+
+// Материал объекта в физической точке. Возвращает false вне материала;
+// для МКД различает стены/перекрытия и окна. Используется в том числе для
+// коэффициентов отражения на границе нужного материала.
+bool objectMaterialAt(const ObjectGeometry& g, double x, double y, double z, double terrainH,
+                      Complex& n2minus1, bool& opaque);
 
 // Интервалы по X, на которых луч (y, z) при фиксированной высоте рельефа
 // terrainH находится внутри объекта. Интервалы упорядочены по возрастанию X и
@@ -275,6 +329,17 @@ Vec3 objectNormal(const ObjectGeometry& g, double x, double y, double z, double 
 Vec3 objectNormal(const ObjectGeometry& g, double x, double y, double z, double terrainH,
                   double terrainHx, double terrainHy);
 
+// Прямоугольник окна МКД для 3D-вида и проверок: номер фасада (0…3),
+// интервал вдоль фасада в локальных координатах и абсолютные отметки Z.
+struct TowerWindowRect {
+    int facade = 0;
+    double along0 = 0.0;
+    double along1 = 0.0;
+    double z0 = 0.0;
+    double z1 = 0.0;
+};
+std::vector<TowerWindowRect> towerWindows(const ObjectGeometry& g);
+
 // Коэффициент отражения от поверхности объекта для падающей волны с
 // направлением incidentDir (единичный вектор распространения). Конвенция
 // e^{−iωt}: cosθ = −(n·s); если cosθ ≤ 0 (волна уходит от поверхности),
@@ -284,5 +349,25 @@ Vec3 objectNormal(const ObjectGeometry& g, double x, double y, double z, double 
 // падения относительно поляризации волны.
 Complex objectReflectionCoeff(const ObjectGeometry& g, Polarization polarization,
                               const Vec3& normal, const Vec3& incidentDir);
+// То же с выбором материала в точке (x, y, z): для МКД «свечка» окна и
+// стены имеют разные коэффициенты Френеля.
+Complex objectReflectionCoeffAt(const ObjectGeometry& g, double x, double y, double z,
+                                double terrainH, Polarization polarization, const Vec3& normal,
+                                const Vec3& incidentDir);
+
+// Коэффициент отражения на границе диэлектрик → воздух для волны,
+// распространяющейся изнутри объекта наружу (например, отражение от задней
+// грани параллелепипеда обратно в материал). Нормаль normal направлена
+// наружу из объекта, incidentDir — направление распространения падающей
+// волны внутри диэлектрика; отражение учитывается только при (n·s) > 0.
+// Для непрозрачного объекта и при cosθ ≤ 0 возвращается 0. При углах
+// больше критического (sinθ_t = n·sinθ_i > 1) для диэлектрика без потерь
+// учитывается полное внутреннее отражение (|R| = 1); для поглощающей среды
+// берётся ветвь Re cosθ_t ≥ 0, дающая пассивный |R| ≤ 1.
+Complex objectInternalReflectionCoeff(const ObjectGeometry& g, Polarization polarization,
+                                      const Vec3& normal, const Vec3& incidentDir);
+Complex objectInternalReflectionCoeffAt(const ObjectGeometry& g, double x, double y, double z,
+                                        double terrainH, Polarization polarization,
+                                        const Vec3& normal, const Vec3& incidentDir);
 
 } // namespace pwe

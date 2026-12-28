@@ -213,12 +213,19 @@ ApplicationWindow {
         property real objectArchWidth: 6.0
         property real objectArchHeight: 3.0
         property real objectWallThickness: 0.5
+        // МКД «свечка»: высота по этажам, остекление и число стен с окнами.
+        property int objectFloors: 9
+        property real objectCeilingHeight: 3.0
+        property string objectGlazing: "double"
+        property int objectWindowWalls: 2
         property real objectEpsR: 4.0
         property real objectSigma: 0.001
         property bool objectOpaque: false
-        // Число проходов учёта отражений от объекта: 1 — только прямой,
-        // 2 — прямой + обратный (однократное отражение), 3 — прямой +
-        // обратный + прямой (двукратное). См. docs/model.md § 5.10.
+        // Число проходов учёта отражений от объекта: 0 — авто (чередующиеся
+        // проходы до сходимости, не более 8), 1 — только прямой, 2 — прямой +
+        // обратный (внешнее отражение и внутреннее отражение диэлектрика от
+        // задней грани), 3 — прямой + обратный + прямой (повторное внутреннее
+        // отражение / внешнее переотражение). См. docs/model.md § 5.10.
         property int objectReflectionPasses: 1
         // Список крупных объектов (записи с теми же полями, что и плоские
         // ключи object*, но без префикса). Активный объект редактируется
@@ -290,7 +297,8 @@ ApplicationWindow {
         p.objectEnabled, p.objectShape, p.objectCenterX, p.objectCenterY, p.objectBaseZ,
         p.objectFoundation, p.objectSizeX, p.objectSizeY, p.objectSizeZ, p.objectYawDeg,
         p.objectRadius, p.objectTunnelLength, p.objectTunnelHeight, p.objectArchWidth,
-        p.objectArchHeight, p.objectWallThickness, p.objectEpsR, p.objectSigma, p.objectOpaque,
+        p.objectArchHeight, p.objectWallThickness, p.objectFloors, p.objectCeilingHeight,
+        p.objectGlazing, p.objectWindowWalls, p.objectEpsR, p.objectSigma, p.objectOpaque,
         p.objectReflectionPasses
     ].join("|")
     onObjectFieldsKeyChanged: {
@@ -322,7 +330,8 @@ ApplicationWindow {
         p.objectFoundation,
         p.objectSizeX, p.objectSizeY, p.objectSizeZ, p.objectYawDeg, p.objectRadius,
         p.objectTunnelLength, p.objectTunnelHeight, p.objectArchWidth, p.objectArchHeight,
-        p.objectWallThickness, p.objectEpsR, p.objectSigma, p.objectOpaque,
+        p.objectWallThickness, p.objectFloors, p.objectCeilingHeight, p.objectGlazing,
+        p.objectWindowWalls, p.objectEpsR, p.objectSigma, p.objectOpaque,
         p.objectReflectionPasses, p.objectsRevision
     ].join("|")
     // На первичной инициализации таймер может быть ещё не создан.
@@ -682,6 +691,10 @@ ApplicationWindow {
             "objectArchWidth": p.objectArchWidth,
             "objectArchHeight": p.objectArchHeight,
             "objectWallThickness": p.objectWallThickness,
+            "objectFloors": p.objectFloors,
+            "objectCeilingHeight": p.objectCeilingHeight,
+            "objectGlazing": p.objectGlazing,
+            "objectWindowWalls": p.objectWindowWalls,
             "objectEpsR": p.objectEpsR,
             "objectSigma": p.objectSigma,
             "objectOpaque": p.objectOpaque ? 1 : 0,
@@ -820,6 +833,10 @@ ApplicationWindow {
             "objectArchWidth": p.objectArchWidth,
             "objectArchHeight": p.objectArchHeight,
             "objectWallThickness": p.objectWallThickness,
+            "objectFloors": p.objectFloors,
+            "objectCeilingHeight": p.objectCeilingHeight,
+            "objectGlazing": p.objectGlazing,
+            "objectWindowWalls": p.objectWindowWalls,
             "objectEpsR": p.objectEpsR,
             "objectSigma": p.objectSigma,
             "objectOpaque": p.objectOpaque,
@@ -980,6 +997,10 @@ ApplicationWindow {
                 "objectArchWidth": p.objectArchWidth,
                 "objectArchHeight": p.objectArchHeight,
                 "objectWallThickness": p.objectWallThickness,
+                "objectFloors": p.objectFloors,
+                "objectCeilingHeight": p.objectCeilingHeight,
+                "objectGlazing": p.objectGlazing,
+                "objectWindowWalls": p.objectWindowWalls,
                 "objectEpsR": p.objectEpsR,
                 "objectSigma": p.objectSigma,
                 "objectOpaque": p.objectOpaque,
@@ -1110,16 +1131,17 @@ ApplicationWindow {
             overwriteDialog.open()
             return
         }
-        const res = backend.saveFieldByExtension(target.path)
-        fieldNoteError = !res.ok
-        if (res.ok) {
-            const mb = (Number(res.bytes) / 1048576).toFixed(1)
-            fieldNote = (res.compressed ? "Сжатое поле сохранено: " : "Поле сохранено: ")
-                        + res.path + " (" + mb + " МБ, срезов: "
-                        + res.slices + ")"
-        } else {
+        // Запись и сжатие идут в фоновом потоке: окно с прогресс-баром
+        // открывается по сигналу fieldSavingChanged, итог приходит в
+        // onFieldSaveFinished. Здесь только проверяем, что запуск возможен.
+        const res = backend.startFieldSaveByExtension(target.path)
+        if (!res.ok) {
+            fieldNoteError = true
             fieldNote = "Не удалось сохранить поле: " + res.error
+            return
         }
+        fieldNoteError = false
+        fieldNote = res.compressed ? "Сохранение сжатого поля…" : "Сохранение поля…"
     }
 
     function loadFieldFrom(path) {
@@ -1260,6 +1282,10 @@ ApplicationWindow {
         p.objectArchWidth = firstObject.archWidth
         p.objectArchHeight = firstObject.archHeight
         p.objectWallThickness = firstObject.wallThickness
+        p.objectFloors = firstObject.floors
+        p.objectCeilingHeight = firstObject.ceilingHeight
+        p.objectGlazing = firstObject.glazing
+        p.objectWindowWalls = firstObject.windowWalls
         p.objectEpsR = firstObject.epsR
         p.objectSigma = firstObject.sigma
         p.objectOpaque = firstObject.opaque
@@ -1363,6 +1389,10 @@ ApplicationWindow {
             "archWidth": p.objectArchWidth,
             "archHeight": p.objectArchHeight,
             "wallThickness": p.objectWallThickness,
+            "floors": p.objectFloors,
+            "ceilingHeight": p.objectCeilingHeight,
+            "glazing": p.objectGlazing,
+            "windowWalls": p.objectWindowWalls,
             "epsR": p.objectEpsR,
             "sigma": p.objectSigma,
             "opaque": p.objectOpaque,
@@ -1376,7 +1406,7 @@ ApplicationWindow {
         window.loadingObject = true
         try {
             p.objectEnabled = o.enabled === true
-            p.objectShape = (o.shape === "sphere" || o.shape === "tunnel")
+            p.objectShape = (o.shape === "sphere" || o.shape === "tunnel" || o.shape === "tower")
                             ? o.shape : "box"
             p.objectCenterX = Number(o.centerX)
             p.objectCenterY = Number(o.centerY)
@@ -1392,10 +1422,15 @@ ApplicationWindow {
             p.objectArchWidth = Number(o.archWidth)
             p.objectArchHeight = Number(o.archHeight)
             p.objectWallThickness = Number(o.wallThickness)
+            p.objectFloors = Math.max(1, Math.round(Number(o.floors)))
+            p.objectCeilingHeight = Number(o.ceilingHeight)
+            p.objectGlazing = (o.glazing === "none" || o.glazing === "single")
+                               ? o.glazing : "double"
+            p.objectWindowWalls = Math.max(0, Math.min(4, Math.round(Number(o.windowWalls))))
             p.objectEpsR = Number(o.epsR)
             p.objectSigma = Number(o.sigma)
             p.objectOpaque = o.opaque === true
-            p.objectReflectionPasses = Math.max(1, Math.min(3,
+            p.objectReflectionPasses = Math.max(0, Math.min(3,
                 Math.round(Number(o.reflectionPasses))))
         } finally {
             window.loadingObject = false
@@ -1456,6 +1491,10 @@ ApplicationWindow {
             "archWidth": 6.0,
             "archHeight": 3.0,
             "wallThickness": 0.5,
+            "floors": 9,
+            "ceilingHeight": 3.0,
+            "glazing": "double",
+            "windowWalls": 2,
             "epsR": 4.0,
             "sigma": 0.001,
             "opaque": false,
@@ -1499,8 +1538,8 @@ ApplicationWindow {
         }
         return {
             "enabled": pick("enabled", "objectEnabled") === true,
-            "shape": sessionChoice(pick("shape", "objectShape"), ["box", "sphere", "tunnel"],
-                                   "box"),
+            "shape": sessionChoice(pick("shape", "objectShape"),
+                                   ["box", "sphere", "tunnel", "tower"], "box"),
             "centerX": sessionNumber(pick("centerX", "objectCenterX"), 90.0, -100000, 100000),
             "centerY": sessionNumber(pick("centerY", "objectCenterY"), 0.0, -1000, 1000),
             "baseZ": sessionNumber(pick("baseZ", "objectBaseZ"), 0.0, 0, 5000),
@@ -1519,11 +1558,17 @@ ApplicationWindow {
                                         0.05, 5000),
             "wallThickness": sessionNumber(pick("wallThickness", "objectWallThickness"),
                                            0.5, 0.01, 1000),
+            "floors": sessionInteger(pick("floors", "objectFloors"), 9, 1, 1000),
+            "ceilingHeight": sessionNumber(
+                pick("ceilingHeight", "objectCeilingHeight"), 3.0, 0.1, 1000),
+            "glazing": sessionChoice(pick("glazing", "objectGlazing"),
+                                     ["none", "single", "double"], "double"),
+            "windowWalls": sessionInteger(pick("windowWalls", "objectWindowWalls"), 2, 0, 4),
             "epsR": sessionNumber(pick("epsR", "objectEpsR"), 4.0, 1.01, 100),
             "sigma": sessionNumber(pick("sigma", "objectSigma"), 0.001, 0, 10),
             "opaque": pick("opaque", "objectOpaque") === true,
             "reflectionPasses": sessionInteger(
-                pick("reflectionPasses", "objectReflectionPasses"), 1, 1, 3)
+                pick("reflectionPasses", "objectReflectionPasses"), 1, 0, 3)
         }
     }
 
@@ -1554,7 +1599,8 @@ ApplicationWindow {
             0, Math.min(window.activeObjectIndex, Math.max(0, p.objects.length - 1)))
         objectEnabledBox.checked = p.objectEnabled
         objectShapeCombo.currentIndex = p.objectShape === "sphere" ? 1
-                                         : (p.objectShape === "tunnel" ? 2 : 0)
+                                         : (p.objectShape === "tunnel" ? 2
+                                         : (p.objectShape === "tower" ? 3 : 0))
         objectCenterXParam.value = p.objectCenterX
         objectCenterYParam.value = p.objectCenterY
         objectBaseZParam.value = p.objectBaseZ
@@ -1569,10 +1615,15 @@ ApplicationWindow {
         objectArchWidthParam.value = p.objectArchWidth
         objectArchHeightParam.value = p.objectArchHeight
         objectWallThicknessParam.value = p.objectWallThickness
+        objectFloorsParam.value = p.objectFloors
+        objectCeilingHeightParam.value = p.objectCeilingHeight
+        objectGlazingCombo.currentIndex = p.objectGlazing === "none" ? 0
+                                         : (p.objectGlazing === "single" ? 1 : 2)
+        objectWindowWallsParam.value = p.objectWindowWalls
         objectEpsRParam.value = p.objectEpsR
         objectSigmaParam.value = p.objectSigma
         objectOpaqueBox.checked = p.objectOpaque
-        objectReflectionPassesCombo.currentIndex = Math.max(0, Math.min(2, p.objectReflectionPasses - 1))
+        objectReflectionPassesCombo.currentIndex = Math.max(0, Math.min(3, p.objectReflectionPasses))
         pmlWidthParam.value = p.pmlWidth
         pmlStrengthParam.value = p.pmlStrength
         autoPmlBox.checked = p.autoPml
@@ -1623,10 +1674,17 @@ ApplicationWindow {
         function onObjectArchWidthChanged() { objectArchWidthParam.value = p.objectArchWidth }
         function onObjectArchHeightChanged() { objectArchHeightParam.value = p.objectArchHeight }
         function onObjectWallThicknessChanged() { objectWallThicknessParam.value = p.objectWallThickness }
+        function onObjectFloorsChanged() { objectFloorsParam.value = p.objectFloors }
+        function onObjectCeilingHeightChanged() { objectCeilingHeightParam.value = p.objectCeilingHeight }
+        function onObjectGlazingChanged() {
+            objectGlazingCombo.currentIndex = p.objectGlazing === "none" ? 0
+                                             : (p.objectGlazing === "single" ? 1 : 2)
+        }
+        function onObjectWindowWallsChanged() { objectWindowWallsParam.value = p.objectWindowWalls }
         function onObjectEpsRChanged() { objectEpsRParam.value = p.objectEpsR }
         function onObjectSigmaChanged() { objectSigmaParam.value = p.objectSigma }
         function onObjectReflectionPassesChanged() {
-            objectReflectionPassesCombo.currentIndex = Math.max(0, Math.min(2, p.objectReflectionPasses - 1))
+            objectReflectionPassesCombo.currentIndex = Math.max(0, Math.min(3, p.objectReflectionPasses))
         }
         function onPmlWidthChanged() { pmlWidthParam.value = p.pmlWidth }
         function onPmlStrengthChanged() { pmlStrengthParam.value = p.pmlStrength }
@@ -1897,6 +1955,24 @@ ApplicationWindow {
             autoRangeCheck.checked = backend.autoRange
             rangeMinBox.value = backend.rangeMin
             rangeMaxBox.value = backend.rangeMax
+        }
+        function onFieldSavingChanged() {
+            if (backend.fieldSaving)
+                fieldSaveProgressDialog.open()
+            else
+                fieldSaveProgressDialog.close()
+        }
+        function onFieldSaveFinished(result) {
+            fieldNoteError = result.ok !== true
+            if (result.ok === true) {
+                const mb = (Number(result.bytes) / 1048576).toFixed(1)
+                fieldNote = (result.compressed ? "Сжатое поле сохранено: " : "Поле сохранено: ")
+                            + result.path + " (" + mb + " МБ, срезов: "
+                            + result.slices + ")"
+            } else {
+                fieldNote = "Не удалось сохранить поле: "
+                            + (result.error || "неизвестная ошибка")
+            }
         }
     }
 
@@ -2232,7 +2308,8 @@ ApplicationWindow {
                                     implicitHeight: 32
                                     font.pixelSize: 12
                                     text: "Сохранить поле…"
-                                    enabled: !backend.running && backend.sliceLabels.length > 0
+                                    enabled: !backend.running && !backend.fieldSaving
+                                             && backend.sliceLabels.length > 0
                                              && backend.sliceData.preview !== true
                                     onClicked: saveFieldDialog.open()
 
@@ -2250,7 +2327,7 @@ ApplicationWindow {
                                     implicitHeight: 32
                                     font.pixelSize: 12
                                     text: "Открыть поле…"
-                                    enabled: !backend.running
+                                    enabled: !backend.running && !backend.fieldSaving
                                     onClicked: openFieldDialog.open()
 
                                     HoverHandler {
@@ -2983,39 +3060,47 @@ ApplicationWindow {
                                 id: objectShapeCombo
                                 enabled: p.objectEnabled
                                 title: "Форма"
-                                hint: "Форма объекта: параллелепипед (здание) с размерами вдоль собственных осей, сфера заданного радиуса или арочный тоннель — полая оболочка с прямыми стенками и эллиптическим сводом.\nБез фундамента объект привязан к рельефу в точке своего центра: при подъёме рельефа он поднимается вместе с ним. Для параллелепипеда и тоннеля можно включить «Фундамент по рельефу»."
-                                model: ["Параллелепипед (здание)", "Сфера", "Тоннель"]
+                                hint: "Форма объекта: параллелепипед (здание) с размерами вдоль собственных осей, сфера заданного радиуса, арочный тоннель — полая оболочка с прямыми стенками и эллиптическим сводом — или МКД «свечка»: полый многоэтажный дом с автоматическими окнами и перекрытиями.\nБез фундамента объект привязан к рельефу в точке своего центра: при подъёме рельефа он поднимается вместе с ним. Для параллелепипеда, тоннеля и МКД можно включить «Фундамент по рельефу»."
+                                model: ["Параллелепипед (здание)", "Сфера", "Тоннель", "МКД свечка"]
                                 currentIndex: p.objectShape === "sphere" ? 1
-                                              : (p.objectShape === "tunnel" ? 2 : 0)
+                                              : (p.objectShape === "tunnel" ? 2
+                                              : (p.objectShape === "tower" ? 3 : 0))
                                 onActivated: (index) => p.objectShape =
-                                    index === 1 ? "sphere" : (index === 2 ? "tunnel" : "box")
+                                    index === 1 ? "sphere"
+                                    : (index === 2 ? "tunnel"
+                                    : (index === 3 ? "tower" : "box"))
                             }
 
                             CParam {
                                 id: objectReflectionPassesCombo
                                 enabled: p.objectEnabled
                                 title: "Отражения (проходы):"
-                                hint: "Учёт отражений от крупного объекта.\n\n1 проход — только прямой (без отражений).\n2 прохода — прямой и обратный: отражённая волна возвращается к источнику (однократное отражение).\n3 прохода — прямой, обратный и снова прямой: часть обратной волны переотражается в сторону приёмника от граней, обращённых навстречу обратной волне (двукратное отражение). Для одиночного объекта впереди источника таких граней на пути обратной волны нет, и проход 3 пропускается.\n\nДополнительные проходы идут не по всей трассе и без уточнения сетки внутри объекта, поэтому оценка времени растёт примерно ×1.5 для двух проходов и ×2 для трёх, а не вдвое/втрое."
+                                hint: "Учёт отражений от крупного объекта.\n\nАвто — чередующиеся проходы (прямой, обратный, снова прямой и т. д.) до сходимости: расчёт останавливается, когда источники следующего прохода становятся слабее 2% от первого отражения, но не более чем после 8 проходов. Для диэлектрика это автоматически продолжает циклы внутренних отражений (Фабри–Перо), а для одиночного непрозрачного объекта останавливается после двух проходов.\n\n1 проход — только прямой (без отражений).\n2 прохода — прямой и обратный: внешнее отражение от передней грани и для диэлектрика внутреннее отражение от задней грани; волна в отражённом проходе распространяется через диэлектрик с фазой и поглощением.\n3 прохода — прямой, обратный и снова прямой: для диэлектрика учитывается повторное внутреннее отражение от передней грани (первый цикл Фабри–Перо), для непрозрачных и пар объектов — внешнее переотражение от граней, обращённых навстречу обратной волне.\n\nДополнительные проходы идут по базовой сетке; внутри диэлектрика учитывается стоимость шага через среду. Оценка времени растёт примерно ×1.5 для двух проходов, ×2 для трёх, а для авто показана верхняя оценка до 8 проходов."
                                 model: [
+                                    "Авто (до 8 проходов)",
                                     "1 проход (без отражения)",
                                     "2 прохода (однократное)",
                                     "3 прохода (двукратное)"
                                 ]
-                                currentIndex: p.objectReflectionPasses - 1
-                                onActivated: (index) => p.objectReflectionPasses = index + 1
+                                currentIndex: Math.max(0, Math.min(3, p.objectReflectionPasses))
+                                onActivated: (index) => p.objectReflectionPasses = index
                             }
 
                             Label {
                                 Layout.fillWidth: true
                                 Layout.preferredWidth: 0
-                                visible: p.objectEnabled && p.objectReflectionPasses > 1
-                                text: "Оценка времени расчёта: ×"
+                                visible: p.objectEnabled && p.objectReflectionPasses !== 1
+                                text: "Оценка времени расчёта: "
+                                      + (p.objectReflectionPasses === 0 ? "до ×" : "×")
                                       + (Math.abs(window.objectReflectionTimeMultiplier
                                                  - Math.round(window.objectReflectionTimeMultiplier)) < 0.001
                                          ? Math.round(window.objectReflectionTimeMultiplier)
                                          : window.objectReflectionTimeMultiplier.toFixed(1))
-                                      + (p.objectReflectionPasses === 2 ? " (прямой + обратный)"
-                                                                        : " (прямой + обратный + прямой; проход 3 для одиночного объекта часто пропускается)")
+                                      + (p.objectReflectionPasses === 0
+                                         ? " (авто: до 8 проходов, остановка при норме источников < 2% от первого отражения)"
+                                         : (p.objectReflectionPasses === 2
+                                            ? " (прямой + обратный)"
+                                            : " (прямой + обратный + прямой; у одиночного диэлектрика — внутреннее отражение, у непрозрачного проход 3 часто пропускается)"))
                                 color: "#ffb74d"
                                 font.pixelSize: 11
                                 wrapMode: Text.WordWrap
@@ -3062,7 +3147,8 @@ ApplicationWindow {
                                 Layout.fillWidth: true
                                 spacing: 8
                                 visible: p.objectEnabled &&
-                                         (p.objectShape === "box" || p.objectShape === "tunnel")
+                                         (p.objectShape === "box" || p.objectShape === "tunnel" ||
+                                          p.objectShape === "tower")
 
                                 HoverHandler {
                                     id: objectFoundationHover
@@ -3071,7 +3157,7 @@ ApplicationWindow {
 
                                 ToolTip.visible: objectFoundationHover.hovered
                                 ToolTip.delay: 400
-                                ToolTip.text: "Фундамент по рельефу: низ объекта в каждой точке следует местной земле (z = h(x,y) + «Низ над рельефом»), а верх остаётся горизонтальным на отметке «Низ над рельефом» + высота объекта над рельефом в центре.\n\nУ параллелепипеда местной земле следует нижняя грань, у тоннеля до рельефа наращиваются или укорачиваются вертикальные стены, а форма и толщина арочного свода остаются постоянными. На склоне объект не висит над впадиной и не уходит в грунт: с наветренной стороны он получает заглублённый фундамент, с подветренной — укорачивается. Если рельеф поднимается выше верха, объект в этом месте отсутствует."
+                                ToolTip.text: "Фундамент по рельефу: низ объекта в каждой точке следует местной земле (z = h(x,y) + «Низ над рельефом»), а верх остаётся горизонтальным на отметке «Низ над рельефом» + высота объекта над рельефом в центре.\n\nУ параллелепипеда местной земле следует нижняя грань, у тоннеля до рельефа наращиваются или укорачиваются вертикальные стены, а форма и толщина арочного свода остаются постоянными. У МКД «свечка» низ стен следует местной земле, а плиты, окна и горизонтальный верх остаются на своих отметках. На склоне объект не висит над впадиной и не уходит в грунт: с наветренной стороны он получает заглублённый фундамент, с подветренной — укорачивается. Если рельеф поднимается выше верха, объект в этом месте отсутствует."
 
                                 CheckBox {
                                     id: objectFoundationBox
@@ -3083,9 +3169,10 @@ ApplicationWindow {
 
                             DParam {
                                 id: objectSizeXParam
-                                visible: p.objectEnabled && p.objectShape === "box"
+                                visible: p.objectEnabled &&
+                                         (p.objectShape === "box" || p.objectShape === "tower")
                                 title: "Размер X, м"
-                                hint: "Полный размер параллелепипеда вдоль собственной оси X, м (до поворота на угол Yaw)."
+                                hint: "Полный размер основания вдоль собственной оси X, м (до поворота на угол Yaw)."
                                 from: 0.1
                                 to: 5000
                                 stepSize: 0.5
@@ -3095,9 +3182,10 @@ ApplicationWindow {
 
                             DParam {
                                 id: objectSizeYParam
-                                visible: p.objectEnabled && p.objectShape === "box"
+                                visible: p.objectEnabled &&
+                                         (p.objectShape === "box" || p.objectShape === "tower")
                                 title: "Размер Y, м"
-                                hint: "Полный размер параллелепипеда вдоль собственной оси Y, м (до поворота на угол Yaw)."
+                                hint: "Полный размер основания вдоль собственной оси Y, м (до поворота на угол Yaw)."
                                 from: 0.1
                                 to: 5000
                                 stepSize: 0.5
@@ -3119,7 +3207,9 @@ ApplicationWindow {
 
                             DParam {
                                 id: objectYawParam
-                                visible: p.objectEnabled && (p.objectShape === "box" || p.objectShape === "tunnel")
+                                visible: p.objectEnabled &&
+                                         (p.objectShape === "box" || p.objectShape === "tunnel" ||
+                                          p.objectShape === "tower")
                                 title: "Поворот, °"
                                 hint: "Поворот объекта вокруг вертикальной оси, °.\n0 — оси совпадают с осями X и Y трассы; у тоннеля длина направлена вдоль собственной оси X."
                                 from: -180
@@ -3191,14 +3281,80 @@ ApplicationWindow {
 
                             DParam {
                                 id: objectWallThicknessParam
-                                visible: p.objectEnabled && p.objectShape === "tunnel"
-                                title: "Толщина стен, м"
-                                hint: "Толщина оболочки тоннеля (стен и арочного свода), м."
+                                visible: p.objectEnabled &&
+                                         (p.objectShape === "tunnel" || p.objectShape === "tower")
+                                title: p.objectShape === "tower"
+                                       ? "Толщина стен и перекрытий, м" : "Толщина стен, м"
+                                hint: p.objectShape === "tower"
+                                      ? "Толщина наружных стен, полов, потолков и кровли МКД, м. Полы и потолки имеют ту же толщину, что и стены."
+                                      : "Толщина оболочки тоннеля (стен и арочного свода), м."
                                 from: 0.01
                                 to: 1000
                                 stepSize: 0.1
                                 decimals: 2
                                 onValueModified: p.objectWallThickness = value
+                            }
+
+                            IParam {
+                                id: objectFloorsParam
+                                visible: p.objectEnabled && p.objectShape === "tower"
+                                title: "Этажность"
+                                hint: "Число этажей МКД. Полная высота считается автоматически: этажность · высота потолка + (этажность + 1) · толщина стен/перекрытий."
+                                from: 1
+                                to: 1000
+                                stepSize: 1
+                                onValueModified: p.objectFloors = value
+                            }
+
+                            DParam {
+                                id: objectCeilingHeightParam
+                                visible: p.objectEnabled && p.objectShape === "tower"
+                                title: "Высота потолка, м"
+                                hint: "Чистая высота этажа от пола до потолка, м. Полы, потолки и кровля добавляются той же толщиной, что и стены."
+                                from: 0.5
+                                to: 1000
+                                stepSize: 0.1
+                                decimals: 2
+                                onValueModified: p.objectCeilingHeight = value
+                            }
+
+                            CParam {
+                                id: objectGlazingCombo
+                                enabled: p.objectEnabled && p.objectShape === "tower"
+                                visible: p.objectEnabled && p.objectShape === "tower"
+                                title: "Остекление"
+                                hint: "Тип окон МКД. Стекло считается эквивалентным слоем по толщине стены: одинарное — одна пластина, двойное — две пластины и воздушный зазор. Типовое стекло εr = 6.5; двойное даёт немного большее влияние, чем одинарное."
+                                model: ["Без остекления", "Одинарное стекло", "Двойное стекло"]
+                                currentIndex: p.objectGlazing === "none" ? 0
+                                             : (p.objectGlazing === "single" ? 1 : 2)
+                                onActivated: (index) => p.objectGlazing =
+                                    index === 0 ? "none" : (index === 1 ? "single" : "double")
+                            }
+
+                            IParam {
+                                id: objectWindowWallsParam
+                                enabled: p.objectEnabled && p.objectShape === "tower"
+                                         && p.objectGlazing !== "none"
+                                visible: p.objectEnabled && p.objectShape === "tower"
+                                title: "Стен с окнами"
+                                hint: "Число наружных стен МКД с окнами: 0–4. Порядок в собственных осях здания: 1 — −X (передняя, к источнику), 2 — +X (задняя), 3 — −Y (левая), 4 — +Y (правая). Поворот здания поворачивает и окна. Окна раскладываются автоматически по этажам: типовое окно 1,5 × 1,5 м, подоконник 0,9 м, шаг 0,6 м."
+                                from: 0
+                                to: 4
+                                stepSize: 1
+                                onValueModified: p.objectWindowWalls = value
+                            }
+
+                            Label {
+                                Layout.fillWidth: true
+                                Layout.preferredWidth: 0
+                                visible: p.objectEnabled && p.objectShape === "tower"
+                                text: "Высота здания: "
+                                      + (p.objectFloors * p.objectCeilingHeight
+                                         + (p.objectFloors + 1) * p.objectWallThickness).toFixed(2)
+                                      + " м"
+                                color: "#9aa3af"
+                                font.pixelSize: 11
+                                wrapMode: Text.WordWrap
                             }
 
                             RowLayout {
@@ -3228,7 +3384,7 @@ ApplicationWindow {
                                 visible: p.objectEnabled && !p.objectOpaque
                                 richTitle: true
                                 title: "<i>ε</i><sub>r</sub> объекта"
-                                hint: "Относительная диэлектрическая проницаемость материала объекта.\nВместе с проводимостью задаёт ε = εr + i·σ/(ω·ε₀) и n = √ε.\nОриентиры: кирпич и бетон 4–6, стекло 6–8, вода 80."
+                                hint: "Относительная диэлектрическая проницаемость материала объекта.\nУ МКД «свечка» это материал стен, полов, потолков и кровли; окна считаются отдельным эквивалентным стеклянным слоем.\nВместе с проводимостью задаёт ε = εr + i·σ/(ω·ε₀) и n = √ε.\nОриентиры: кирпич и бетон 4–6, стекло 6–8, вода 80."
                                 from: 1.01
                                 to: 100
                                 stepSize: 0.1
@@ -4410,6 +4566,63 @@ ApplicationWindow {
         defaultSuffix: selectedNameFilter.name.indexOf("(*.pwefield)") >= 0
                        ? "pwefield" : "pwefieldz"
         onAccepted: window.saveFieldTo(window.localPath(selectedFile))
+    }
+
+    // Окно хода сохранения поля: пока идёт запись и сжатие срезов, показываем
+    // прогресс-бар и текущий этап. Закрыть окно вручную нельзя — оно
+    // закроется само по окончании записи (backend.fieldSaveFinished).
+    Dialog {
+        id: fieldSaveProgressDialog
+        parent: Overlay.overlay
+        anchors.centerIn: Overlay.overlay
+        width: Math.min(460, window.width - 80)
+        modal: true
+        closePolicy: Popup.NoAutoClose
+        padding: 18
+
+        background: Rectangle {
+            color: "#1c1f24"
+            radius: 8
+            border.color: "#3a3f47"
+        }
+
+        contentItem: ColumnLayout {
+            spacing: 12
+
+            Label {
+                Layout.fillWidth: true
+                text: "Сохранение поля"
+                color: "#e6e8ec"
+                font.bold: true
+                font.pixelSize: 15
+                elide: Text.ElideRight
+            }
+
+            Label {
+                Layout.fillWidth: true
+                text: backend.fieldSaveStatus.length > 0
+                      ? backend.fieldSaveStatus : "Подготовка данных…"
+                color: "#b8bec8"
+                font.pixelSize: 12
+                elide: Text.ElideRight
+            }
+
+            ProgressBar {
+                id: fieldSaveProgressBar
+                Layout.fillWidth: true
+                from: 0
+                to: 1
+                value: Math.max(0, Math.min(1, backend.fieldSaveProgress))
+            }
+
+            Label {
+                Layout.fillWidth: true
+                horizontalAlignment: Text.AlignRight
+                text: Math.round(Math.max(0, Math.min(1, backend.fieldSaveProgress)) * 100) + "%"
+                color: "#9aa3af"
+                font.pixelSize: 12
+            }
+        }
     }
 
     FileDialog {

@@ -47,8 +47,8 @@ static bool fieldCodecSelfCheck()
     for (int y = 0; y < ny; ++y) {
         for (int z = 0; z < nz; ++z) {
             const int i = y * nz + z;
-            values[static_cast<size_t>(i)] = static_cast<float>(
-                std::sin(0.3 * i) * 1e3 + 0.125 * y - 0.0625 * z);
+            values[static_cast<size_t>(i)] =
+                static_cast<float>(std::sin(0.3 * i) * 1e3 + 0.125 * y - 0.0625 * z);
         }
     }
     values[3] = -0.0f;
@@ -364,15 +364,16 @@ int main(int argc, char* argv[])
             const QVariantMap saved = backend.saveField(
                 QDir::temp().filePath(QStringLiteral("pwe_cancel_preview.pwefield")));
             saveRejected = !saved.value(QStringLiteral("ok")).toBool() &&
-                           saved.value(QStringLiteral("error")).toString().contains(
-                               QStringLiteral("нет посчитанного поля"));
+                           saved.value(QStringLiteral("error"))
+                               .toString()
+                               .contains(QStringLiteral("нет посчитанного поля"));
             app.quit();
         });
         QTimer::singleShot(120000, &app, [&]() { app.exit(2); });
         backend.start(pp);
         app.exec();
-        const bool ok = pausedOk && finished && labelOk && profileOk && switchOk && saveRejected &&
-                        currentXOk;
+        const bool ok =
+            pausedOk && finished && labelOk && profileOk && switchOk && saveRejected && currentXOk;
         std::cout << "cancel:  "
                   << (ok ? "после остановки кадр доступен в списке, профиле и режимах"
                          : "ОШИБКА ОСТАНОВКИ НА ПАУЗЕ")
@@ -381,8 +382,8 @@ int main(int argc, char* argv[])
                   << ", профиль=" << (profileOk ? "да" : "нет")
                   << ", переключение=" << (switchOk ? "да" : "нет")
                   << ", сохранение отклонено=" << (saveRejected ? "да" : "нет")
-                  << ", дальность=" << (currentXOk ? "да" : "нет")
-                  << ", статус='" << backend.status().toStdString() << "')\n";
+                  << ", дальность=" << (currentXOk ? "да" : "нет") << ", статус='"
+                  << backend.status().toStdString() << "')\n";
         return ok ? 0 : 1;
     }
 
@@ -740,11 +741,9 @@ int main(int argc, char* argv[])
     {
         const QVariantMap part =
             backend.checkSlices(QStringLiteral("40, 90, 180"), 100.0, 256, 256);
-        const QVariantMap onlyFar =
-            backend.checkSlices(QStringLiteral("180"), 100.0, 256, 256);
+        const QVariantMap onlyFar = backend.checkSlices(QStringLiteral("180"), 100.0, 256, 256);
         const QVariantMap empty = backend.checkSlices(QString(), 100.0, 256, 256);
-        const QVariantMap bad =
-            backend.checkSlices(QStringLiteral("40, abc, 90"), 100.0, 256, 256);
+        const QVariantMap bad = backend.checkSlices(QStringLiteral("40, abc, 90"), 100.0, 256, 256);
 
         const bool ok =
             part.value(QStringLiteral("validCount")).toInt() == 2 &&
@@ -775,8 +774,7 @@ int main(int argc, char* argv[])
         FieldBackend limited;
         qunsetenv("PWE_MEMORY_BUDGET_MB");
 
-        const QVariantMap dup =
-            limited.checkSlices(QStringLiteral("40, 40, 90"), 100.0, 256, 256);
+        const QVariantMap dup = limited.checkSlices(QStringLiteral("40, 40, 90"), 100.0, 256, 256);
         QStringList many;
         for (int i = 1; i <= 150; ++i)
             many << QString::number(i);
@@ -986,8 +984,7 @@ int main(int argc, char* argv[])
         const int dnz = dg.value(QStringLiteral("nz")).toInt();
         const int dsteps = dg.value(QStringLiteral("steps")).toInt();
         const QString dnote = dg.value(QStringLiteral("note")).toString();
-        const bool draftOk = ddy > 0.0 && ddy <= lambda / 4.0 * kGridSlack + 1.0e-9 &&
-                             ddz > 0.0 &&
+        const bool draftOk = ddy > 0.0 && ddy <= lambda / 4.0 * kGridSlack + 1.0e-9 && ddz > 0.0 &&
                              ddz <= lambda / 4.0 * kGridSlack + 1.0e-9 && ddx > 1.9 * lambda &&
                              ddx <= 2.0 * lambda + 1.0e-9 && dny <= 1024 && dnz <= 1024 &&
                              dsteps <= 320 && !dnote.contains(QStringLiteral("уплотнён")) &&
@@ -1010,13 +1007,12 @@ int main(int argc, char* argv[])
         const double wdz = dwg.value(QStringLiteral("dz")).toDouble();
         const int wny = dwg.value(QStringLiteral("ny")).toInt();
         const int wnz = dwg.value(QStringLiteral("nz")).toInt();
-        const bool draftWideOk = wdy > 0.0 && wdz > 0.0 &&
-                                 wdy <= lambda / 4.0 * kGridSlack + 1.0e-9 &&
-                                 wdz <= lambda / 4.0 * kGridSlack + 1.0e-9 &&
-                                 wny <= 1024 && wnz <= 1024;
+        const bool draftWideOk =
+            wdy > 0.0 && wdz > 0.0 && wdy <= lambda / 4.0 * kGridSlack + 1.0e-9 &&
+            wdz <= lambda / 4.0 * kGridSlack + 1.0e-9 && wny <= 1024 && wnz <= 1024;
         if (!draftWideOk) {
-            std::cout << "grid:    FAIL «Черновик» с широкоугольной коррекцией раздут: dy="
-                      << wdy << ", dz=" << wdz << ", " << wny << "x" << wnz
+            std::cout << "grid:    FAIL «Черновик» с широкоугольной коррекцией раздут: dy=" << wdy
+                      << ", dz=" << wdz << ", " << wny << "x" << wnz
                       << ", note=" << dwg.value(QStringLiteral("note")).toString().toStdString()
                       << '\n';
             ++failures;
@@ -1039,13 +1035,11 @@ int main(int argc, char* argv[])
         const QVariantMap d1g = backend.suggestGrid(draftObj1);
         const double oneDy = d1g.value(QStringLiteral("dy")).toDouble();
         const double oneDz = d1g.value(QStringLiteral("dz")).toDouble();
-        const bool reflCapOk = rdy > 0.0 && rdz > 0.0 &&
-                               rdy <= lambda / 4.0 * kGridSlack + 1.0e-9 &&
-                               rdz <= lambda / 4.0 * kGridSlack + 1.0e-9 &&
-                               std::abs(rdy - oneDy) < 1.0e-12 &&
-                               std::abs(rdz - oneDz) < 1.0e-12 &&
-                               rny == d1g.value(QStringLiteral("ny")).toInt() &&
-                               rnz == d1g.value(QStringLiteral("nz")).toInt();
+        const bool reflCapOk =
+            rdy > 0.0 && rdz > 0.0 && rdy <= lambda / 4.0 * kGridSlack + 1.0e-9 &&
+            rdz <= lambda / 4.0 * kGridSlack + 1.0e-9 && std::abs(rdy - oneDy) < 1.0e-12 &&
+            std::abs(rdz - oneDz) < 1.0e-12 && rny == d1g.value(QStringLiteral("ny")).toInt() &&
+            rnz == d1g.value(QStringLiteral("nz")).toInt();
         if (!reflCapOk) {
             std::cout << "grid:    FAIL «Черновик» уплотняется при отражениях: dy=" << rdy
                       << ", dz=" << rdz << " (" << rny << "x" << rnz
@@ -1088,6 +1082,29 @@ int main(int argc, char* argv[])
                       << "         note3=" << reflNote3.toStdString() << '\n'
                       << "         info2=" << advInfo.toStdString() << '\n'
                       << "         info3=" << advInfo3.toStdString() << '\n';
+            ++failures;
+        }
+
+        // Авто-режим проходов: оценка времени — верхняя (до 8 проходов),
+        // тексты подсказок и авто-сетки должны явно называть режим «авто».
+        QVariantMap draftAuto = draftRefl;
+        draftAuto[QStringLiteral("objectReflectionPasses")] = 0;
+        const QVariantMap drgAuto = backend.suggestGrid(draftAuto);
+        const QVariantMap advAuto = backend.advise(draftAuto);
+        const double autoMult =
+            drgAuto.value(QStringLiteral("reflectionTimeMultiplier")).toDouble();
+        const double advAutoMult =
+            advAuto.value(QStringLiteral("objectReflectionTimeMultiplier")).toDouble();
+        const QString autoNote = drgAuto.value(QStringLiteral("note")).toString();
+        const QString autoInfo = advAuto.value(QStringLiteral("objectInfo")).toString();
+        const bool autoOk =
+            std::abs(autoMult - 4.5) < 1.0e-12 && std::abs(advAutoMult - 4.5) < 1.0e-12 &&
+            autoNote.contains(QStringLiteral("авто")) && autoInfo.contains(QStringLiteral("авто"));
+        if (!autoOk) {
+            std::cout << "grid:    FAIL оценка/подсказка авто-проходов: сетка " << autoMult
+                      << ", подсказка " << advAutoMult << '\n'
+                      << "         note=" << autoNote.toStdString() << '\n'
+                      << "         info=" << autoInfo.toStdString() << '\n';
             ++failures;
         }
 
@@ -1160,6 +1177,83 @@ int main(int argc, char* argv[])
             !std::isfinite(tunnelWork)) {
             std::cout << "grid:    FAIL тоннель не утяжелил оценку времени: work=" << tunnelWork
                       << ", estSec=" << tunnelGrid.value(QStringLiteral("estSec")).toDouble()
+                      << '\n';
+            ++failures;
+        }
+
+        // МКД «свечка» из списка: этажность, потолок, остекление и число
+        // оконных стен разбираются, а подсказка учитывает тонкие стены и
+        // фундамент.
+        QVariantMap towerItem = objItem1;
+        towerItem[QStringLiteral("shape")] = QStringLiteral("tower");
+        towerItem[QStringLiteral("sizeX")] = 12.0;
+        towerItem[QStringLiteral("sizeY")] = 12.0;
+        towerItem[QStringLiteral("floors")] = 12;
+        towerItem[QStringLiteral("ceilingHeight")] = 3.0;
+        towerItem[QStringLiteral("wallThickness")] = 0.3;
+        towerItem[QStringLiteral("glazing")] = QStringLiteral("double");
+        towerItem[QStringLiteral("windowWalls")] = 3;
+        towerItem[QStringLiteral("foundation")] = true;
+        QVariantMap towerParams = draft;
+        towerParams[QStringLiteral("objects")] = QVariantList{towerItem};
+        const QVariantMap towerAdvice = backend.advise(towerParams);
+        const QString towerInfo = towerAdvice.value(QStringLiteral("objectInfo")).toString();
+        const bool towerOk = towerAdvice.value(QStringLiteral("ok")).toBool() &&
+                             towerInfo.contains(QStringLiteral("Фундамент по рельефу")) &&
+                             towerInfo.contains(QStringLiteral("уточняется"));
+        if (!towerOk) {
+            std::cout << "grid:    FAIL МКД в подсказке: ok="
+                      << towerAdvice.value(QStringLiteral("ok")).toBool()
+                      << ", info=" << towerInfo.toStdString() << '\n';
+            ++failures;
+        }
+        const QVariantMap towerGrid = backend.suggestGrid(towerParams);
+        if (!(towerGrid.value(QStringLiteral("estSec")).toDouble() > 0.0) ||
+            !std::isfinite(towerGrid.value(QStringLiteral("objectWorkMultiplier")).toDouble())) {
+            std::cout << "grid:    FAIL МКД не учтён в оценке времени\n";
+            ++failures;
+        }
+
+        // Высокий МКД не должен заходить в верхний PML: авто-сетка обязана
+        // сама увеличить Z по габариту здания, а подсказка — не просить
+        // вручную расширить область. Сценарий повторяет сеанс
+        // «мкд_свечка.pwe.json»: 9 этажей по 3 м, стены/перекрытия 0.5 м,
+        // полная высота 32 м при целевой высоте области тоже 32 м.
+        QVariantMap towerTallItem = towerItem;
+        towerTallItem[QStringLiteral("centerX")] = 90.0;
+        towerTallItem[QStringLiteral("centerY")] = 0.0;
+        towerTallItem[QStringLiteral("baseZ")] = 0.0;
+        towerTallItem[QStringLiteral("sizeX")] = 20.0;
+        towerTallItem[QStringLiteral("sizeY")] = 16.0;
+        towerTallItem[QStringLiteral("floors")] = 9;
+        towerTallItem[QStringLiteral("ceilingHeight")] = 3.0;
+        towerTallItem[QStringLiteral("wallThickness")] = 0.5;
+        towerTallItem[QStringLiteral("glazing")] = QStringLiteral("double");
+        towerTallItem[QStringLiteral("windowWalls")] = 2;
+        QVariantMap towerTall = draft;
+        towerTall[QStringLiteral("terrainKind")] = QStringLiteral("flat");
+        towerTall[QStringLiteral("terrainAmplitude")] = 0.0;
+        towerTall[QStringLiteral("targetHeightZ")] = 32.0;
+        towerTall[QStringLiteral("wideAngle")] = 1;
+        towerTall[QStringLiteral("objects")] = QVariantList{towerTallItem};
+        const QVariantMap tallGrid = backend.suggestGrid(towerTall);
+        const double tallSpanZ = tallGrid.value(QStringLiteral("targetHeightZ")).toDouble();
+        const QString tallNote = tallGrid.value(QStringLiteral("note")).toString();
+        if (!(tallSpanZ > 32.0) || !tallNote.contains(QStringLiteral("по высоте объекта"))) {
+            std::cout << "grid:    FAIL авто-сетка не учла высоту МКД: spanZ=" << tallSpanZ
+                      << ", note=" << tallNote.toStdString() << '\n';
+            ++failures;
+        }
+        towerTall[QStringLiteral("ny")] = tallGrid.value(QStringLiteral("ny"));
+        towerTall[QStringLiteral("nz")] = tallGrid.value(QStringLiteral("nz"));
+        towerTall[QStringLiteral("dy")] = tallGrid.value(QStringLiteral("dy"));
+        towerTall[QStringLiteral("dz")] = tallGrid.value(QStringLiteral("dz"));
+        towerTall[QStringLiteral("dx")] = tallGrid.value(QStringLiteral("dx"));
+        const QVariantMap tallAdvice = backend.advise(towerTall);
+        if (tallAdvice.value(QStringLiteral("objectWarning")).toBool() ||
+            tallAdvice.value(QStringLiteral("objectInPml")).toBool()) {
+            std::cout << "grid:    FAIL МКД заходит в PML после авто-сетки: note="
+                      << tallAdvice.value(QStringLiteral("objectNote")).toString().toStdString()
                       << '\n';
             ++failures;
         }
@@ -1304,18 +1398,17 @@ int main(int argc, char* argv[])
             ++failures;
         }
 
-        // Пределы сетки по памяти: допустимые размеры 2^k · 3^l, не меньше 16
-        // и не выше аппаратных 8192/4096; gridInfo их не превышает.
+        // Пределы сетки по памяти: допустимые размеры 2^k · 3^l, не меньше 16.
+        // Жёстких потолков 8192×4096 нет — предел задаёт только бюджет ОЗУ.
         const int mny = backend.maxNy();
         const int mnz = backend.maxNz();
         const QVariantMap atCap = backend.gridInfo(1.0e6, 1.0e6, 1.0e-4, 1.0e-4, 16, false);
-        const bool limitsOk = pwe::isSmoothGridSize(mny) && pwe::isSmoothGridSize(mnz) &&
-                              mny >= 16 && mnz >= 16 && mny <= 8192 && mnz <= 4096 &&
-                              gi.value(QStringLiteral("maxNy")).toInt() == mny &&
-                              gi.value(QStringLiteral("maxNz")).toInt() == mnz &&
-                              atCap.value(QStringLiteral("ny")).toInt() == mny &&
-                              atCap.value(QStringLiteral("nz")).toInt() == mnz &&
-                              !backend.memoryNote().isEmpty();
+        const bool limitsOk =
+            pwe::isSmoothGridSize(mny) && pwe::isSmoothGridSize(mnz) && mny >= 16 && mnz >= 16 &&
+            mny == mnz && gi.value(QStringLiteral("maxNy")).toInt() == mny &&
+            gi.value(QStringLiteral("maxNz")).toInt() == mnz &&
+            atCap.value(QStringLiteral("ny")).toInt() == mny &&
+            atCap.value(QStringLiteral("nz")).toInt() == mnz && !backend.memoryNote().isEmpty();
         if (!limitsOk) {
             std::cout << "grid:    FAIL пределы по памяти: Ny <= " << mny << ", Nz <= " << mnz
                       << ", gridInfo дал " << atCap.value(QStringLiteral("ny")).toInt() << 'x'
@@ -1325,15 +1418,15 @@ int main(int argc, char* argv[])
         std::cout << "memory:  " << backend.memoryNote().toStdString() << '\n';
 
         // Предел должен реально следовать за бюджетом, а не быть константой:
-        // 64 МБ / ~256 Б на ячейку → сторона ≈ 512 → 512×512.
+        // 64 МБ / ~416 Б на ячейку → сторона ≈ 401 → ближайший 2^k·3^l = 384.
         qputenv("PWE_MEMORY_BUDGET_MB", "64");
         FieldBackend small;
         qunsetenv("PWE_MEMORY_BUDGET_MB");
         const QVariantMap smallAtCap = small.gridInfo(1.0e6, 1.0e6, 1.0e-4, 1.0e-4, 16, false);
-        if (small.maxNy() != 512 || small.maxNz() != 512 ||
-            smallAtCap.value(QStringLiteral("ny")).toInt() != 512 ||
-            smallAtCap.value(QStringLiteral("nz")).toInt() != 512 ||
-            !small.memoryNote().contains(QStringLiteral("512 × 512"))) {
+        if (small.maxNy() != 384 || small.maxNz() != 384 ||
+            smallAtCap.value(QStringLiteral("ny")).toInt() != 384 ||
+            smallAtCap.value(QStringLiteral("nz")).toInt() != 384 ||
+            !small.memoryNote().contains(QStringLiteral("384 × 384"))) {
             std::cout << "grid:    FAIL бюджет 64 МБ дал " << small.maxNy() << 'x' << small.maxNz()
                       << ", gridInfo — " << smallAtCap.value(QStringLiteral("ny")).toInt() << 'x'
                       << smallAtCap.value(QStringLiteral("nz")).toInt() << '\n';
@@ -1343,7 +1436,11 @@ int main(int argc, char* argv[])
 
         // Сетка сверх бюджета памяти не должна запускаться: сразу ошибка,
         // без выделения массивов и без перехода в состояние «выполняется».
+        // Бюджет задаём фиксированным, чтобы тест не зависел от ОЗУ машины
+        // (на 128 ГБ такая сетка по памяти формально допустима).
+        qputenv("PWE_MEMORY_BUDGET_MB", "64");
         FieldBackend probe;
+        qunsetenv("PWE_MEMORY_BUDGET_MB");
         QVariantMap huge;
         huge[QStringLiteral("ny")] = 16384;
         huge[QStringLiteral("nz")] = 8192;
@@ -1357,9 +1454,8 @@ int main(int argc, char* argv[])
             ++failures;
         }
 
-        // Срезы входят в тот же бюджет: 512×512 при бюджете 64 МБ уже
-        // занимает его целиком под сетку, поэтому даже один срез (после
-        // автоматического усечения списка) выводит расчёт за бюджет.
+        // Сетка и срезы входят в один бюджет: 512×512 при бюджете 64 МБ
+        // уже превышает предел по памяти и не запускается.
         QVariantMap manySlices;
         manySlices[QStringLiteral("ny")] = 512;
         manySlices[QStringLiteral("nz")] = 512;
@@ -1993,9 +2089,8 @@ int main(int argc, char* argv[])
             auto axisZ = [&](double y, double zp) {
                 if (!backend.zAbsolute())
                     return zp;
-                const int j = std::clamp(
-                    static_cast<int>(std::lround((y - yMin) / dy)), 0,
-                    std::max(0, static_cast<int>(terrainList.size()) - 1));
+                const int j = std::clamp(static_cast<int>(std::lround((y - yMin) / dy)), 0,
+                                         std::max(0, static_cast<int>(terrainList.size()) - 1));
                 return zp + terrainList.value(j).toDouble() - datum;
             };
             const double atMin = backend.valueAt(minAtY, axisZ(minAtY, minAtZ));
@@ -2141,9 +2236,9 @@ int main(int argc, char* argv[])
                 restored.zAbsolute() &&
                 restored.sliceData().value(QStringLiteral("zAbsolute")).toBool() && sameValues &&
                 !before.value(QStringLiteral("preview")).toBool() &&
-                !after.value(QStringLiteral("preview")).toBool() &&
-                !restoredImage.isNull() && restoredImage.size() == originalImage.size() &&
-                !restored.runInfo().isEmpty() && restored.errorText().isEmpty();
+                !after.value(QStringLiteral("preview")).toBool() && !restoredImage.isNull() &&
+                restoredImage.size() == originalImage.size() && !restored.runInfo().isEmpty() &&
+                restored.errorText().isEmpty();
             if (!fieldOk) {
                 std::cout << "field:   FAIL save ok="
                           << savedField.value(QStringLiteral("ok")).toBool() << " err="
@@ -2374,13 +2469,16 @@ int main(int argc, char* argv[])
 
                         qint64 pos = 16 + static_cast<qint64>(headerSize);
                         bool buildOk = true;
-                        const QJsonArray slicesJson = root.value(QStringLiteral("slices")).toArray();
+                        const QJsonArray slicesJson =
+                            root.value(QStringLiteral("slices")).toArray();
                         auto readBlock = [&](QByteArray& block, fieldcodec::BlockHeader& bh) {
-                            if (!buildOk || pos + fieldcodec::kHeaderSize > compressedBytes.size()) {
+                            if (!buildOk ||
+                                pos + fieldcodec::kHeaderSize > compressedBytes.size()) {
                                 buildOk = false;
                                 return;
                             }
-                            const QByteArray hdr = compressedBytes.mid(pos, fieldcodec::kHeaderSize);
+                            const QByteArray hdr =
+                                compressedBytes.mid(pos, fieldcodec::kHeaderSize);
                             QString err;
                             if (!fieldcodec::parseHeader(hdr, bh, err)) {
                                 buildOk = false;
@@ -2401,9 +2499,8 @@ int main(int argc, char* argv[])
                             const int valueCount = s.value(QStringLiteral("values")).toInt(0);
                             const int refCount = s.value(QStringLiteral("refDb")).toInt(0);
                             const int terrainCount = s.value(QStringLiteral("terrain")).toInt(0);
-                            if (!buildOk || ny <= 0 || nz <= 0 ||
-                                valueCount != ny * nz || refCount < 0 ||
-                                terrainCount < 0) {
+                            if (!buildOk || ny <= 0 || nz <= 0 || valueCount != ny * nz ||
+                                refCount < 0 || terrainCount < 0) {
                                 buildOk = false;
                                 break;
                             }
@@ -2461,8 +2558,7 @@ int main(int argc, char* argv[])
                             if (legacyFile.open(QIODevice::WriteOnly | QIODevice::Truncate) &&
                                 legacyFile.write(rebuilt) == rebuilt.size()) {
                                 FieldBackend legacyLoader;
-                                const QVariantMap legacyLoad =
-                                    legacyLoader.loadField(legacyV2Path);
+                                const QVariantMap legacyLoad = legacyLoader.loadField(legacyV2Path);
                                 const QVariantMap legacyProfile =
                                     legacyLoader.profile(QStringLiteral("vertical"), 0.0);
                                 const QVariantList legacyValues =
@@ -2529,12 +2625,10 @@ int main(int argc, char* argv[])
                 savedAutoNoExt.value(QStringLiteral("ok")).toBool() &&
                 savedAutoNoExt.value(QStringLiteral("compressed")).toBool() &&
                 savedAutoNoExt.value(QStringLiteral("path")).toString() == autoCompPath &&
-                QFile::exists(autoCompPath) &&
-                savedAutoRaw.value(QStringLiteral("ok")).toBool() &&
+                QFile::exists(autoCompPath) && savedAutoRaw.value(QStringLiteral("ok")).toBool() &&
                 !savedAutoRaw.value(QStringLiteral("compressed")).toBool() &&
                 savedAutoRaw.value(QStringLiteral("path")).toString() == autoRawPath &&
-                QFile::exists(autoRawPath) &&
-                savedAutoComp.value(QStringLiteral("ok")).toBool() &&
+                QFile::exists(autoRawPath) && savedAutoComp.value(QStringLiteral("ok")).toBool() &&
                 savedAutoComp.value(QStringLiteral("compressed")).toBool() &&
                 savedAutoComp.value(QStringLiteral("path")).toString() == autoCompPath &&
                 savedAutoRaw.value(QStringLiteral("bytes")).toLongLong() >
@@ -2553,6 +2647,60 @@ int main(int argc, char* argv[])
             } else {
                 std::cout << "field:   формат по расширению: без расширения -> .pwefieldz "
                              "(сжатое), .pwefield -> без сжатия\n";
+            }
+
+            // Асинхронное сохранение с прогрессом: окно интерфейса получает
+            // fieldSaving = true, промежуточные доли 0..1 и итог в
+            // fieldSaveFinished, не блокируя поток GUI на сжатии.
+            {
+                const QString asyncPath = fieldPath + QStringLiteral("_async.pwefieldz");
+                QEventLoop asyncLoop;
+                bool asyncStarted = false;
+                bool asyncFinished = false;
+                bool asyncOk = false;
+                bool asyncProgress = false;
+                bool asyncStatus = false;
+                QObject::connect(&backend, &FieldBackend::fieldSavingChanged, &asyncLoop, [&]() {
+                    if (backend.fieldSaving())
+                        asyncStarted = true;
+                });
+                QObject::connect(&backend, &FieldBackend::fieldSaveProgressChanged, &asyncLoop,
+                                 [&]() {
+                                     const double pr = backend.fieldSaveProgress();
+                                     if (pr > 0.0 && pr < 1.0)
+                                         asyncProgress = true;
+                                 });
+                QObject::connect(&backend, &FieldBackend::fieldSaveStatusChanged, &asyncLoop,
+                                 [&]() {
+                                     if (!backend.fieldSaveStatus().isEmpty())
+                                         asyncStatus = true;
+                                 });
+                QObject::connect(&backend, &FieldBackend::fieldSaveFinished, &asyncLoop,
+                                 [&](const QVariantMap& r) {
+                                     asyncFinished = true;
+                                     asyncOk = r.value(QStringLiteral("ok")).toBool();
+                                     asyncLoop.quit();
+                                 });
+                QTimer::singleShot(30000, &asyncLoop, &QEventLoop::quit);
+                const QVariantMap asyncStart = backend.startFieldSaveByExtension(asyncPath);
+                if (asyncStart.value(QStringLiteral("ok")).toBool())
+                    asyncLoop.exec();
+                const bool asyncAllOk = asyncStart.value(QStringLiteral("ok")).toBool() &&
+                                        asyncStarted && asyncFinished && asyncOk && asyncProgress &&
+                                        asyncStatus && !backend.fieldSaving() &&
+                                        QFile::exists(asyncPath);
+                if (!asyncAllOk) {
+                    std::cout << "field:   FAIL асинхронное сохранение с прогрессом: start="
+                              << asyncStart.value(QStringLiteral("ok")).toBool()
+                              << ", started=" << asyncStarted << ", finished=" << asyncFinished
+                              << ", ok=" << asyncOk << ", progress=" << asyncProgress
+                              << ", status=" << asyncStatus
+                              << ", stillSaving=" << backend.fieldSaving() << '\n';
+                    ++failures;
+                } else {
+                    std::cout << "field:   асинхронное сохранение с прогрессом работает\n";
+                }
+                QFile::remove(asyncPath);
             }
 
             // Возвращаем ось по умолчанию (Z) для дальнейших проверок и перезапуска.
@@ -2942,11 +3090,10 @@ int main(int argc, char* argv[])
             qNormal[QStringLiteral("autoGrid")] = 1;
             const QVariantMap normalAdvice = backend.advise(qNormal);
             const QString normalNote = normalAdvice.value(QStringLiteral("objectNote")).toString();
-            const bool normalOk =
-                normalAdvice.value(QStringLiteral("objectWarning")).toBool() &&
-                normalNote.contains(QStringLiteral("0.013")) &&
-                normalNote.contains(QStringLiteral("Авто-сетка уже включена")) &&
-                !normalNote.contains(QStringLiteral("Включите авто-сетку"));
+            const bool normalOk = normalAdvice.value(QStringLiteral("objectWarning")).toBool() &&
+                                  normalNote.contains(QStringLiteral("0.013")) &&
+                                  normalNote.contains(QStringLiteral("Авто-сетка уже включена")) &&
+                                  !normalNote.contains(QStringLiteral("Включите авто-сетку"));
 
             QVariantMap qNormalManual = qNormal;
             qNormalManual[QStringLiteral("autoGrid")] = 0;
@@ -2963,8 +3110,8 @@ int main(int argc, char* argv[])
             if (!draftOk || !normalOk || !manualOk || !fineOk) {
                 std::cout << "grid:    FAIL качество авто-сетки не дошло до advise: draftOk="
                           << draftOk << ", normalOk=" << normalOk << ", manualOk=" << manualOk
-                          << ", fineOk=" << fineOk << ", normalNote="
-                          << normalNote.toStdString() << '\n';
+                          << ", fineOk=" << fineOk << ", normalNote=" << normalNote.toStdString()
+                          << '\n';
                 ++failures;
             }
         }

@@ -12,6 +12,7 @@
 #include <QVariantMap>
 
 #include <atomic>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -87,12 +88,19 @@ class FieldBackend : public QObject {
     // боковых лепестков, но без выбросов в нулях.
     Q_PROPERTY(
         int dynamicRangeDb READ dynamicRangeDb WRITE setDynamicRangeDb NOTIFY dynamicRangeChanged)
-    // Число проходов учёта отражений от крупного объекта: 1 — только прямой,
-    // 2 — прямой + обратный, 3 — прямой + обратный + прямой. Хранится в
-    // backend как значение по умолчанию для параметров запуска и для
-    // подсказок; интерфейс передаёт его же ключом objectReflectionPasses.
+    // Число проходов учёта отражений от крупного объекта: 0 — авто (до 8
+    // проходов до сходимости), 1 — только прямой, 2 — прямой + обратный,
+    // 3 — прямой + обратный + прямой. Хранится в backend как значение по
+    // умолчанию для параметров запуска и для подсказок; интерфейс передаёт
+    // его же ключом objectReflectionPasses.
     Q_PROPERTY(int objectReflectionPasses READ objectReflectionPasses WRITE
                    setObjectReflectionPasses NOTIFY objectReflectionPassesChanged)
+    // Сохранение поля в файл идёт в фоновом потоке: на больших данных
+    // сжатие занимает заметное время, поэтому интерфейс показывает окно с
+    // прогресс-баром. Эти свойства читает QML, пока открыто окно сохранения.
+    Q_PROPERTY(bool fieldSaving READ fieldSaving NOTIFY fieldSavingChanged)
+    Q_PROPERTY(double fieldSaveProgress READ fieldSaveProgress NOTIFY fieldSaveProgressChanged)
+    Q_PROPERTY(QString fieldSaveStatus READ fieldSaveStatus NOTIFY fieldSaveStatusChanged)
 
 public:
     explicit FieldBackend(QObject* parent = nullptr);
@@ -130,6 +138,9 @@ public:
     int dynamicRangeDb() const { return m_dynamicRangeDb; }
     void setDynamicRangeDb(int db);
     int objectReflectionPasses() const { return m_objectReflectionPasses; }
+    bool fieldSaving() const { return m_fieldSaving; }
+    double fieldSaveProgress() const { return m_fieldSaveProgress; }
+    QString fieldSaveStatus() const { return m_fieldSaveStatus; }
     void setObjectReflectionPasses(int passes);
 
     Q_INVOKABLE void start(const QVariantMap& params);
@@ -234,6 +245,11 @@ public:
     Q_INVOKABLE QVariantMap saveField(const QString& path);
     Q_INVOKABLE QVariantMap saveFieldCompressed(const QString& path);
     Q_INVOKABLE QVariantMap saveFieldByExtension(const QString& path);
+    // Асинхронный вариант для кнопки «Сохранить поле…»: сразу возвращает
+    // {"ok", "path", "compressed", "slices"} или ошибку запуска, а запись
+    // идёт в фоновом потоке. Ход и результат приходят через fieldSaving/
+    // fieldSaveProgress/fieldSaveStatus и сигнал fieldSaveFinished.
+    Q_INVOKABLE QVariantMap startFieldSaveByExtension(const QString& path);
     Q_INVOKABLE QVariantMap fieldSaveTarget(const QString& path) const;
     Q_INVOKABLE QVariantMap loadField(const QString& path);
     // Сбросить подсказки, привязанные к последнему расчёту (предупреждение о
@@ -266,11 +282,21 @@ signals:
     void rangeChanged();
     void dynamicRangeChanged();
     void objectReflectionPassesChanged();
+    void fieldSavingChanged();
+    void fieldSaveProgressChanged();
+    void fieldSaveStatusChanged();
+    void fieldSaveFinished(const QVariantMap& result);
 
 private:
     // Общая реализация saveField/saveFieldCompressed: raw v1 или сжатый v3
-    // (старые сжатые v2 читаются в loadField).
-    QVariantMap saveFieldImpl(const QString& path, bool compressed);
+    // (старые сжатые v2 читаются в loadField). progress — необязательный
+    // обработчик хода записи (0..1 и строка состояния); из фонового потока
+    // его вызывает startFieldSaveByExtension.
+    QVariantMap saveFieldImpl(const QString& path, bool compressed,
+                              const std::function<void(double, const QString&)>& progress = {});
+    void setFieldSaving(bool saving);
+    void setFieldSaveProgress(double value);
+    void setFieldSaveStatus(const QString& text);
     // Преобразует параметры интерфейса в конфиг решателя. Общая часть start()
     // и advise(): ошибка (не читается файл высот) возвращается текстом, а не
     // через состояние интерфейса. terrainFileName/terrainFormat могут быть
@@ -333,6 +359,10 @@ private:
     // текущего прогона, поэтому изменение видно решателю без перезапуска.
     std::shared_ptr<std::atomic<int>> m_liveThreads = std::make_shared<std::atomic<int>>(0);
     QFuture<void> m_future;
+    QFuture<void> m_fieldSaveFuture;
+    bool m_fieldSaving = false;
+    double m_fieldSaveProgress = 0.0;
+    QString m_fieldSaveStatus;
     bool m_running = false;
     bool m_paused = false;
     double m_progress = 0.0;
@@ -390,15 +420,18 @@ private:
     // заданный вручную.
     int m_pmlWidthUsed = 0;
 
-    // Пределы сетки по памяти (определяются в конструкторе).
+    // Пределы сетки по памяти (определяются в конструкторе из ОЗУ).
     int m_maxNy = 8192;
-    int m_maxNz = 4096;
-    long long m_maxCells = 2LL * 8192LL * 4096LL;
+    int m_maxNz = 8192;
+    long long m_maxCells = 8192LL * 8192LL;
     int m_objectReflectionPasses = 1;
     // Бюджет памяти в байтах: 0 — объём ОЗУ определить не удалось. Нужен,
     // чтобы учитывать память срезов поверх бюджета сетки.
     double m_budgetBytes = 0.0;
     QString m_memoryNote;
+    // Предупреждение, если заметная часть ОЗУ уже занята другими программами
+    // и из-за этого предел сетки/срезов уменьшился.
+    QString m_memoryWarning;
     bool m_memoryOverride = false;
 
     pwe::SolverConfig m_config;

@@ -44,13 +44,24 @@
 
 namespace {
 
-// Оценка пиковой памяти решателя на одну ячейку: u и un (по 16 Б),
-// источник с его спектром, kPerp2, sigma, рабочие строки SOR и ссылка на
-// срез. Опорное поле считается на сетке вдвое больше по каждой оси, поэтому
-// добавляет ещё ~112 Б: спектр 4·16 Б и рабочая копия на срез. По замерам
-// выходит ~240 Б; берём с запасом ~256 Б, чтобы не упереться в предел на
-// машине с малым объёмом свободной памяти.
-constexpr double kBytesPerCell = 256.0;
+// Оценка пиковой памяти решателя на базовую ячейку без срезов и без
+// надбавок опций/объектов. Калибровка по замерам пикового RSS (256²…1024²):
+// база без объектов занимает ~414–423 Б/ячейку (поля марша u/un/basePrev/
+// baseCurr, источник, опорное поле на сетке 2×2: спектр, kPerp2 и рабочая
+// копия, PML и коэффициенты прогонок SOR). Берём 416 Б с небольшим запасом.
+constexpr double kBytesPerCell = 416.0;
+// Надбавки сверх базовой оценки, калиброванные по тем же замерам:
+//   • fine-блок автоуточнения ×2: его SorScratch (5 комплексных массивов);
+//   • буферы объекта (маска, V, доля) в каждом активном блоке;
+//   • рабочая область BiCGSTAB+MG для диэлектрика (коэффициенты, b/x/r,
+//     9 векторов BiCGSTAB, грубые уровни);
+//   • дополнительные поля/буферы переноса, пока активен fine-блок.
+constexpr double kFineBlockBytesPerCell = 80.0;
+constexpr double kObjectScratchBytesPerCell = 24.0;
+constexpr double kMgWorkspaceBytesPerCell = 400.0;
+constexpr double kRefineFieldBytesPerCell = 128.0;
+// Запас на слои источников отражённого прохода (несколько полных полей).
+constexpr double kReflectionLayerReserveBytesPerCell = 64.0;
 // Срез хранит по копии поля: values (float) и refDb (float) — 8 Б на
 // ячейку. Эти байты не входят в kBytesPerCell, поэтому бюджет сетки и бюджет
 // срезов считаются отдельно. Плюс рельеф среза — double на столбец.
@@ -58,10 +69,11 @@ constexpr double kBytesPerSliceCell = 8.0;
 constexpr double kBytesPerSliceColumn = 8.0;
 // Аварийный потолок числа срезов на случай, если объём ОЗУ определить не
 // удалось или бюджет очень велик. Рабочий предел вычисляется по памяти
-// (sliceLimitForGrid), а не задаётся константой.
+// (sliceLimitForSolver), а не задаётся константой.
 constexpr int kHardMaxSlices = 16384;
-constexpr int kHardMaxNy = 8192;
-constexpr int kHardMaxNz = 4096;
+// Запасной предел осей только на случай, если объём ОЗУ определить не
+// удалось: при известной памяти ограничений по осям нет, всё решает бюджет.
+constexpr int kFallbackGridAxis = 8192;
 
 // Версия формата файла сеанса. Растёт, только если меняется смысл полей;
 // незнакомые ключи при чтении просто игнорируются, поэтому старые файлы
@@ -141,6 +153,8 @@ QString objectShapeTitle(pwe::ObjectShape shape)
         return QStringLiteral("сфера");
     case pwe::ObjectShape::Tunnel:
         return QStringLiteral("тоннель");
+    case pwe::ObjectShape::Tower:
+        return QStringLiteral("МКД свечка");
     case pwe::ObjectShape::Box:
         break;
     }
@@ -211,7 +225,8 @@ QVariantList buildSliceObjectContours(const pwe::FieldSlice& slice, const pwe::S
             continue;
 
         double step = std::max(yHi - yLo, zHi - zLo) / 120.0;
-        if (g.shape == pwe::ObjectShape::Tunnel && g.wallThickness > 1.0e-6)
+        if ((g.shape == pwe::ObjectShape::Tunnel || g.shape == pwe::ObjectShape::Tower) &&
+            g.wallThickness > 1.0e-6)
             step = std::min(step, g.wallThickness / 4.0);
         if (!(step > 1.0e-9))
             step = std::max(yHi - yLo, zHi - zLo) / 80.0;
@@ -455,6 +470,8 @@ QVariantList buildSliceObjectContours(const pwe::FieldSlice& slice, const pwe::S
             shapeKey = "sphere";
         else if (g.shape == pwe::ObjectShape::Tunnel)
             shapeKey = "tunnel";
+        else if (g.shape == pwe::ObjectShape::Tower)
+            shapeKey = "tower";
         objMap.insert(QStringLiteral("shape"), QString::fromLatin1(shapeKey));
         objMap.insert(QStringLiteral("title"), objectShapeTitle(g.shape));
         objMap.insert(QStringLiteral("opaque"), g.opaque);
@@ -640,17 +657,19 @@ QString formatEta(double seconds)
 
 // Автоматический предел числа срезов для конкретной сетки и бюджета ОЗУ:
 // сколько полных копий поля (values + refDb + рельеф) ещё помещается после
-// самой сетки. При неизвестном бюджете остаётся только аварийный потолок.
-int sliceLimitForGrid(double budgetBytes, long long cells, int ny)
+// оценки памяти решателя. При неизвестном бюджете остаётся только аварийный
+// потолок.
+int sliceLimitForSolver(double budgetBytes, double solverBytes, long long cells, int ny,
+                        double extraPerSliceBytes = 0.0)
 {
     if (cells <= 0 || ny <= 0)
         return kHardMaxSlices;
     if (!(budgetBytes > 0.0) || !std::isfinite(budgetBytes))
         return kHardMaxSlices;
-    const double solverBytes = static_cast<double>(cells) * kBytesPerCell;
     const double sliceBytes = static_cast<double>(cells) * kBytesPerSliceCell +
-                              static_cast<double>(ny) * kBytesPerSliceColumn;
-    const double remaining = budgetBytes - solverBytes;
+                              static_cast<double>(ny) * kBytesPerSliceColumn +
+                              std::max(0.0, extraPerSliceBytes);
+    const double remaining = budgetBytes - std::max(0.0, solverBytes);
     if (!(sliceBytes > 0.0) || !(remaining > 0.0))
         return 1;
     const double fit = std::floor(remaining / sliceBytes);
@@ -659,19 +678,128 @@ int sliceLimitForGrid(double budgetBytes, long long cells, int ny)
     return std::max(1, static_cast<int>(fit));
 }
 
+int sliceLimitForGrid(double budgetBytes, long long cells, int ny)
+{
+    return sliceLimitForSolver(budgetBytes, static_cast<double>(cells) * kBytesPerCell, cells, ny);
+}
+
+// Буфер широкоугольной коррекции или спектрального сдвига: ny строк,
+// дополненных по Z до степени двойки (как в GridBlock::applyWideAngle /
+// applySlopeShear). Возвращает байты на одну ячейку базовой сетки.
+double paddedBufferBytesPerCell(int ny, int nz)
+{
+    if (ny <= 0 || nz <= 0)
+        return 0.0;
+    const int padNeeded = std::max(16, nz / 8 + 8);
+    int nzp = 16;
+    while (nzp < nz + 2 * padNeeded)
+        nzp <<= 1;
+    return static_cast<double>(nzp) * 16.0 / static_cast<double>(nz);
+}
+
+bool terrainHasSlopeX(const pwe::TerrainConfig& terrain)
+{
+    switch (terrain.kind) {
+    case pwe::TerrainKind::Flat:
+    case pwe::TerrainKind::Sinusoid:
+    case pwe::TerrainKind::GaussianHill:
+    case pwe::TerrainKind::Rough:
+        return false;
+    case pwe::TerrainKind::Plane:
+        return std::abs(terrain.slopeX) > 1.0e-12;
+    default:
+        return true;
+    }
+}
+
+// Дополнительная память на ячейку от опций, не входящих в базовую оценку:
+// маска/копия широкоугольной коррекции и дополненный буфер FFT, а также
+// дополненный буфер спектрального сдвига по наклону рельефа.
+double solverOptionBytesPerCell(const pwe::SolverConfig& cfg, int ny, int nz)
+{
+    double extra = 0.0;
+    if (cfg.wideAngle) {
+        if (cfg.wideAnglePmlMask && cfg.pmlWidth > 0)
+            extra += 24.0; // wideMask (double) + wideOrig (Complex)
+        extra += paddedBufferBytesPerCell(ny, nz);
+    }
+    if (cfg.spectralSlope && terrainHasSlopeX(cfg.terrain))
+        extra += paddedBufferBytesPerCell(ny, nz);
+    return extra;
+}
+
+struct SolverMemoryProfile {
+    bool anyObject = false;
+    bool anyDielectric = false;
+    int reflectionPasses = 1;
+    double basePerCell = 0.0;   // базовая сетка с опциями и объектами
+    double fineCellBytes = 0.0; // один узел fine-сетки (без полей марша)
+};
+
+SolverMemoryProfile solverMemoryProfile(const pwe::SolverConfig& cfg, int ny, int nz)
+{
+    SolverMemoryProfile out;
+    for (const pwe::ObjectConfig& oc : pwe::enabledObjectConfigs(cfg)) {
+        out.anyObject = true;
+        if (!oc.opaque)
+            out.anyDielectric = true;
+        const int ocPasses =
+            (oc.reflectionPasses == pwe::kReflectionPassesAuto)
+                ? pwe::kAutoReflectionMaxPasses
+                : std::clamp(oc.reflectionPasses, 1, pwe::kReflectionManualMaxPasses);
+        out.reflectionPasses = std::max(out.reflectionPasses, ocPasses);
+    }
+    const double optionPerCell = solverOptionBytesPerCell(cfg, ny, nz);
+    const double objectBytes = out.anyObject ? kObjectScratchBytesPerCell : 0.0;
+    const double mgBytes = out.anyDielectric ? kMgWorkspaceBytesPerCell : 0.0;
+    out.basePerCell = kBytesPerCell + optionPerCell + objectBytes + mgBytes;
+    out.fineCellBytes = kFineBlockBytesPerCell + optionPerCell + objectBytes + mgBytes;
+    return out;
+}
+
+double solverTerrainBytes(const pwe::SolverConfig& cfg)
+{
+    if (cfg.terrain.kind == pwe::TerrainKind::HeightFile && cfg.terrain.heightField)
+        return static_cast<double>(cfg.terrain.heightField->h.size()) * sizeof(double);
+    return 0.0;
+}
+
+// Оценка памяти решателя без срезов и без файла высот для заданного фактора
+// уточнения сетки в объектах и числа срезов (срезы в многопроходном расчёте
+// держат накопленные поля на базовой сетке).
+double estimateSolverBytes(const pwe::SolverConfig& cfg, long long cells, int refineScale,
+                           int sliceCount)
+{
+    if (cells <= 0)
+        return 0.0;
+    const SolverMemoryProfile m = solverMemoryProfile(cfg, cfg.grid.ny, cfg.grid.nz);
+    double bytes = static_cast<double>(cells) * m.basePerCell;
+    if (refineScale > 1) {
+        bytes +=
+            static_cast<double>(cells) *
+            (static_cast<double>(refineScale) * static_cast<double>(refineScale) * m.fineCellBytes +
+             kRefineFieldBytesPerCell);
+    }
+    if (m.reflectionPasses > 1) {
+        bytes += static_cast<double>(cells) *
+                 (kReflectionLayerReserveBytesPerCell + 16.0 * static_cast<double>(sliceCount));
+    }
+    return bytes;
+}
+
 // Наибольший допустимый размер сетки (2^k · 3^l, l <= 3), не превосходящий
 // сторону квадрата из maxCells ячеек. Это ограничивает произведение Ny·Nz,
 // а не каждую ось по отдельности, поэтому память не зависит от соотношения
 // Ny/Nz.
-int axisCapFromBudget(double maxCells, int hardCap)
+int axisCapFromBudget(double maxCells)
 {
     const double side = std::sqrt(std::max(maxCells, 1.0));
-    const int limit = std::min(hardCap, static_cast<int>(std::floor(side + 1.0e-9)));
+    const int limit = static_cast<int>(std::min(side, 1.0e8));
     for (int cap = limit; cap >= 16; --cap) {
         if (pwe::isSmoothGridSize(cap))
             return cap;
     }
-    return std::min(hardCap, 16);
+    return 16;
 }
 
 // Диапазон высот всей 2D-поверхности h(x, y), а не одного среза. Нужен для
@@ -1050,14 +1178,14 @@ FieldBackend::FieldBackend(QObject* parent)
     if (budgetBytes > 0.0) {
         m_budgetBytes = budgetBytes;
         const double budgetCells = std::max(budgetBytes / kBytesPerCell, 1.0);
-        const int cap = axisCapFromBudget(budgetCells, kHardMaxNy);
-        m_maxNy = std::min(kHardMaxNy, cap);
-        m_maxNz = std::min(kHardMaxNz, cap);
-        m_maxCells = static_cast<long long>(
-            std::min(budgetCells, static_cast<double>(kHardMaxNy) * kHardMaxNz * 2.0));
+        const int cap = axisCapFromBudget(budgetCells);
+        m_maxNy = cap;
+        m_maxNz = cap;
+        m_maxCells = static_cast<long long>(std::min(budgetCells, 1.0e15));
 
         m_memoryNote =
-            QStringLiteral("Предел по памяти: до %1 × %2 (%3 млн ячеек, ≈ %4 при ~%5 Б/ячейку")
+            QStringLiteral("Предел по памяти: до %1 × %2 по осям (бюджет %3 млн ячеек, ≈ %4 при "
+                           "~%5 Б/ячейку")
                 .arg(m_maxNy)
                 .arg(m_maxNz)
                 .arg(numfmt::number(static_cast<double>(m_maxCells) / 1.0e6, 2))
@@ -1065,19 +1193,29 @@ FieldBackend::FieldBackend(QObject* parent)
                 .arg(static_cast<int>(kBytesPerCell));
         if (mem.valid)
             m_memoryNote += QStringLiteral("; ОЗУ %1, свободно %2")
-                                .arg(formatBytes(mem.totalBytes))
-                                .arg(formatBytes(mem.availBytes));
+                                .arg(formatBytes(mem.totalBytes), formatBytes(mem.availBytes));
         else
             m_memoryNote += QStringLiteral("; объём ОЗУ определить не удалось");
         m_memoryNote += QStringLiteral(")");
-        m_memoryNote += QStringLiteral("; срезы входят в тот же бюджет (~%1 Б/ячейку на срез)")
-                            .arg(static_cast<int>(kBytesPerSliceCell));
+        m_memoryNote +=
+            QStringLiteral("; срезы, объекты и опции входят в тот же бюджет (~%1 Б/ячейку на срез)")
+                .arg(static_cast<int>(kBytesPerSliceCell));
         if (m_memoryOverride)
             m_memoryNote += QStringLiteral(" · бюджет задан вручную");
+        if (mem.valid && mem.totalBytes > 0.0 && mem.availBytes < 0.60 * mem.totalBytes) {
+            const int busyPercent = static_cast<int>(
+                std::lround(100.0 * (1.0 - std::clamp(mem.availBytes / mem.totalBytes, 0.0, 1.0))));
+            m_memoryWarning =
+                QStringLiteral("Свободной памяти мало: свободно %1 из %2 (занято ~%3 %%). "
+                               "Предел по памяти снижен — закройте лишние программы, чтобы "
+                               "использовать больше ОЗУ.")
+                    .arg(formatBytes(mem.availBytes), formatBytes(mem.totalBytes))
+                    .arg(busyPercent);
+        }
     } else {
-        m_maxNy = kHardMaxNy;
-        m_maxNz = kHardMaxNz;
-        m_maxCells = 2LL * kHardMaxNy * kHardMaxNz;
+        m_maxNy = kFallbackGridAxis;
+        m_maxNz = kFallbackGridAxis;
+        m_maxCells = 1LL * kFallbackGridAxis * kFallbackGridAxis;
         m_memoryNote =
             QStringLiteral("Предел по памяти: до %1 × %2 (объём ОЗУ определить не удалось)")
                 .arg(m_maxNy)
@@ -1091,6 +1229,8 @@ FieldBackend::~FieldBackend()
     m_pause = false;
     if (m_future.isRunning())
         m_future.waitForFinished();
+    if (m_fieldSaveFuture.isRunning())
+        m_fieldSaveFuture.waitForFinished();
 }
 
 bool FieldBackend::configFromParams(const QVariantMap& params, pwe::SolverConfig& cfg,
@@ -1108,16 +1248,34 @@ bool FieldBackend::configFromParams(const QVariantMap& params, pwe::SolverConfig
                                     "(l ≤ 3, минимум 16 × 16)");
         return false;
     }
+    const long long gridCells = static_cast<long long>(cfg.grid.ny) * cfg.grid.nz;
+    // Предел сетки задаёт только бюджет ОЗУ: жёстких потолков 8192×4096
+    // нет, на машине с большим объёмом памяти он растёт вместе с ним.
+    // Ограничиваем произведение Ny·Nz, а не каждую ось отдельно, поэтому
+    // вытянутые сетки допустимы наравне с квадратными.
+    if (gridCells > m_maxCells) {
+        if (error != nullptr) {
+            const QString limitText =
+                m_budgetBytes > 0.0
+                    ? QStringLiteral("бюджет ОЗУ — %1").arg(formatBytes(m_budgetBytes))
+                    : QStringLiteral("объём ОЗУ определить не удалось");
+            *error = QStringLiteral("Сетка %1 × %2 (%3 ячеек) превышает предел по памяти "
+                                    "(бюджет — %4 ячеек; %5). Уменьшите размеры области или "
+                                    "увеличьте шаги dy и dz.")
+                         .arg(cfg.grid.ny)
+                         .arg(cfg.grid.nz)
+                         .arg(gridCells)
+                         .arg(m_maxCells)
+                         .arg(limitText);
+        }
+        return false;
+    }
     cfg.grid.dy = paramDouble(params, "dy", 0.10);
     cfg.grid.dz = paramDouble(params, "dz", 0.10);
-    // x0/xMax и список срезов нужны уже для проверки памяти: каждый срез —
-    // копия поля размером с сетку, поэтому он входит в тот же бюджет.
+    // x0/xMax нужны для загрузки рельефа и разбора срезов в конце: список
+    // срезов зависит от фактической оценки памяти после разбора всех опций.
     cfg.x0 = 0.0;
     cfg.xMax = paramDouble(params, "xMax", 180.0);
-    const long long gridCells = static_cast<long long>(cfg.grid.ny) * cfg.grid.nz;
-    const int maxSlices = sliceLimitForGrid(m_budgetBytes, gridCells, cfg.grid.ny);
-    cfg.sliceRanges = parseSlices(paramString(params, "slices", QStringLiteral("40, 90, 180")),
-                                  cfg.xMax, maxSlices);
 
     cfg.frequencyHz = paramDouble(params, "frequencyMHz", 1000.0) * 1.0e6;
     // Качество поперечной сетки нужно ядру, чтобы согласовать требование к
@@ -1208,10 +1366,11 @@ bool FieldBackend::configFromParams(const QVariantMap& params, pwe::SolverConfig
     cfg.object = cfg.objects.front();
 
     // Пределы авто-уточнения сетки внутри объекта: суммарно базовая и
-    // уточнённая сетки должны оставаться в бюджете по числу ячеек.
+    // уточнённая сетки должны оставаться в бюджете по числу ячеек. Отдельных
+    // потолков по осям уточнённой сетки нет — её ограничивает произведение.
     cfg.maxCells = m_maxCells;
-    cfg.maxGridNy = m_maxNy;
-    cfg.maxGridNz = m_maxNz;
+    cfg.maxGridNy = 0;
+    cfg.maxGridNz = 0;
 
     cfg.pmlWidth = paramInt(params, "pmlWidth", 16);
     cfg.pmlStrength = paramDouble(params, "pmlStrength", 8.0);
@@ -1232,6 +1391,61 @@ bool FieldBackend::configFromParams(const QVariantMap& params, pwe::SolverConfig
     cfg.mode = (modeText == QStringLiteral("field"))  ? pwe::DisplayMode::FieldDb
                : (modeText == QStringLiteral("loss")) ? pwe::DisplayMode::LossDb
                                                       : pwe::DisplayMode::AttenuationDb;
+
+    // Число срезов и допустимость автоуточнения сетки зависят от полной
+    // оценки памяти решателя: опций wideAngle/spectralSlope, объектов, MG для
+    // диэлектрика и многопроходных отражений. Поэтому разбираем срезы и
+    // задаём maxCells после того, как разобраны все параметры.
+    const double terrainBytes = solverTerrainBytes(cfg);
+    int plannedScale = 1;
+    {
+        pwe::SolverConfig probe = cfg;
+        probe.maxCells = 0;
+        probe.maxGridNy = 0;
+        probe.maxGridNz = 0;
+        std::vector<pwe::ObjectGeometry> geoms;
+        for (const pwe::ObjectConfig& oc : pwe::enabledObjectConfigs(cfg)) {
+            pwe::ObjectGeometry g = pwe::prepareObject(oc, cfg.terrain, cfg.frequencyHz);
+            if (g.enabled)
+                geoms.push_back(std::move(g));
+        }
+        if (!geoms.empty())
+            plannedScale = pwe::planObjectRefinement(probe, geoms).scale;
+    }
+    const SolverMemoryProfile profile = solverMemoryProfile(cfg, cfg.grid.ny, cfg.grid.nz);
+    const double extraPerSlice =
+        (profile.reflectionPasses > 1) ? static_cast<double>(gridCells) * 16.0 : 0.0;
+    const double solverBaseBytes =
+        estimateSolverBytes(cfg, gridCells, plannedScale, 0) + terrainBytes;
+    const int maxSlices =
+        sliceLimitForSolver(m_budgetBytes, solverBaseBytes, gridCells, cfg.grid.ny, extraPerSlice);
+    cfg.sliceRanges = parseSlices(paramString(params, "slices", QStringLiteral("40, 90, 180")),
+                                  cfg.xMax, maxSlices);
+
+    const int sliceCount = static_cast<int>(cfg.sliceRanges.size());
+    const double sliceBytes = static_cast<double>(gridCells) * kBytesPerSliceCell +
+                              static_cast<double>(cfg.grid.ny) * kBytesPerSliceColumn;
+    const double availableForSolver =
+        m_budgetBytes > 0.0
+            ? m_budgetBytes - terrainBytes - static_cast<double>(sliceCount) * sliceBytes
+            : 0.0;
+    long long refineCells = m_maxCells;
+    if (m_budgetBytes > 0.0 && gridCells > 0) {
+        // При факторе ×2 уточнённая сетка содержит 4·baseCells, а ядро
+        // разрешает её при baseCells + 4·baseCells <= maxCells. Подбираем
+        // maxCells так, чтобы фактическая оценка памяти уточнённого расчёта
+        // укладывалась в остаток бюджета после срезов и рельефа.
+        const double refinedPerCell =
+            estimateSolverBytes(cfg, gridCells, 2, sliceCount) / static_cast<double>(gridCells);
+        if (refinedPerCell > 0.0 && availableForSolver > 0.0) {
+            const double refinedCellsBudget = std::floor(5.0 * availableForSolver / refinedPerCell);
+            refineCells = static_cast<long long>(
+                std::clamp(refinedCellsBudget, 1.0, static_cast<double>(m_maxCells)));
+        } else {
+            refineCells = 1;
+        }
+    }
+    cfg.maxCells = refineCells;
     return true;
 }
 
@@ -1303,38 +1517,51 @@ void FieldBackend::start(const QVariantMap& params)
             QStringLiteral("Файл высот «%1»: %2").arg(newTerrainFileName, note).toStdString());
     }
 
-    // Проверка памяти до запуска: сетка и срезы больше бюджета ОЗУ не
-    // выделяются вовсе, иначе приложение уйдёт в своп или будет убито
-    // системой. Сообщение содержит конкретный предел, чтобы было понятно,
-    // что менять.
+    // Проверка памяти до запуска: сетка, автоуточнение под объекты, срезы и
+    // рельеф из файла высот не должны выходить за бюджет ОЗУ. Иначе
+    // приложение уйдёт в своп или будет убито системой. Сообщение содержит
+    // конкретный предел, чтобы было понятно, что менять.
     const long long cells = static_cast<long long>(std::max(cfg.grid.ny, 0)) *
                             static_cast<long long>(std::max(cfg.grid.nz, 0));
     const long long sliceCount = static_cast<long long>(cfg.sliceRanges.size());
-    double objectBytes = 0.0;
-    for (const pwe::ObjectConfig& oc : pwe::enabledObjectConfigs(cfg))
-        objectBytes += static_cast<double>(cells) * (oc.opaque ? 4.0 : 16.0);
+    const double terrainBytes = solverTerrainBytes(cfg);
+    int refineScale = 1;
+    {
+        std::vector<pwe::ObjectGeometry> geoms;
+        for (const pwe::ObjectConfig& oc : pwe::enabledObjectConfigs(cfg)) {
+            pwe::ObjectGeometry g = pwe::prepareObject(oc, cfg.terrain, cfg.frequencyHz);
+            if (g.enabled)
+                geoms.push_back(std::move(g));
+        }
+        if (!geoms.empty())
+            refineScale = pwe::planObjectRefinement(cfg, geoms).scale;
+    }
     const double sliceBytes = static_cast<double>(cells) * kBytesPerSliceCell +
                               static_cast<double>(std::max(cfg.grid.ny, 0)) * kBytesPerSliceColumn;
-    const double totalBytes = static_cast<double>(cells) * kBytesPerCell +
-                              static_cast<double>(sliceCount) * sliceBytes + objectBytes;
+    const double solverBytes =
+        estimateSolverBytes(cfg, cells, refineScale, static_cast<int>(sliceCount));
+    const double totalBytes =
+        solverBytes + static_cast<double>(sliceCount) * sliceBytes + terrainBytes;
     if (cells > m_maxCells) {
         setStatus(QStringLiteral("Расчёт не запущен"));
+        const QString budgetText =
+            m_budgetBytes > 0.0 ? formatBytes(m_budgetBytes) : QStringLiteral("не определён");
         setErrorText(QStringLiteral("Сетка %1 × %2 = %3 ячеек превышает предел по памяти "
-                                    "(%4 ячеек, ≈ %5 при ~%6 Б/ячейку). Уменьшите размеры "
-                                    "области или увеличьте шаги dy и dz.")
+                                    "(бюджет — %4 ячеек; ОЗУ — %5). "
+                                    "Уменьшите размеры области или увеличьте шаги dy и dz.")
                          .arg(cfg.grid.ny)
                          .arg(cfg.grid.nz)
                          .arg(cells)
                          .arg(m_maxCells)
-                         .arg(formatBytes(static_cast<double>(m_maxCells) * kBytesPerCell))
-                         .arg(static_cast<int>(kBytesPerCell)));
+                         .arg(budgetText));
         return;
     }
     if (m_budgetBytes > 0.0 && totalBytes > m_budgetBytes) {
         setStatus(QStringLiteral("Расчёт не запущен"));
         setErrorText(
-            QStringLiteral("Сетка %1 × %2 с %3 срезами требует ≈ %4 памяти, а бюджет — %5. "
-                           "Уменьшите размеры области, число срезов или увеличьте шаги dy и dz.")
+            QStringLiteral("Сетка %1 × %2 с %3 срезами требует ≈ %4 памяти — это превышает "
+                           "предел по памяти (бюджет — %5). Уменьшите размеры области, "
+                           "число срезов или увеличьте шаги dy и dz.")
                 .arg(cfg.grid.ny)
                 .arg(cfg.grid.nz)
                 .arg(sliceCount)
@@ -1365,6 +1592,10 @@ void FieldBackend::start(const QVariantMap& params)
             os << ", объект=" << objectShapeTitle(oc.shape).toStdString()
                << (oc.opaque ? " (непрозрачный)" : "") << " в (" << oc.centerX << ", " << oc.centerY
                << ")";
+            if (oc.shape == pwe::ObjectShape::Tower)
+                os << " (этажей=" << oc.floors << ", высота потолка=" << oc.ceilingHeight
+                   << " м, толщина стен=" << oc.wallThickness << " м, остекление=" << oc.glazing
+                   << ", оконных стен=" << oc.windowWalls << ")";
         } else if (!logObjects.empty()) {
             os << ", объектов=" << logObjects.size() << ":";
             for (const pwe::ObjectConfig& oc : logObjects) {
@@ -2001,14 +2232,20 @@ QVariantMap FieldBackend::suggestGrid(const QVariantMap& params) const
     const std::vector<pwe::ObjectConfig> sgObjects =
         terrainparams::objectConfigs(params, m_objectReflectionPasses);
     bool objectEnabled = false;
+    bool autoPasses = false;
     int reflectionPasses = 1;
     for (const pwe::ObjectConfig& oc : sgObjects) {
         if (!oc.enabled)
             continue;
         objectEnabled = true;
-        reflectionPasses = std::max(reflectionPasses, std::clamp(oc.reflectionPasses, 1, 3));
+        if (oc.reflectionPasses == pwe::kReflectionPassesAuto)
+            autoPasses = true;
+        else
+            reflectionPasses =
+                std::max(reflectionPasses,
+                         std::clamp(oc.reflectionPasses, 1, pwe::kReflectionManualMaxPasses));
     }
-    if (objectEnabled && reflectionPasses > 1 && q.gridDiv > 5.0) {
+    if (objectEnabled && (autoPasses || reflectionPasses > 1) && q.gridDiv > 5.0) {
         dyTarget = std::min(dyTarget, lambda / 5.0);
         dzTarget = std::min(dzTarget, lambda / 5.0);
     }
@@ -2037,16 +2274,39 @@ QVariantMap FieldBackend::suggestGrid(const QVariantMap& params) const
             objectStepLimit = std::min(objectStepLimit, limit);
     }
 
+    // Оценка памяти для проверки автоуточнения ×2: учитываем опции
+    // wideAngle/spectralSlope, объекты и диэлектрик (MG), а не только число
+    // ячеек. Иначе suggestGrid планировал бы уточнение, которое не влезет
+    // в бюджет, и базовый шаг оказывался бы слишком крупным.
+    pwe::SolverConfig memCfg;
+    memCfg.grid.qualityDiv = q.gridDiv;
+    memCfg.terrain = terrainCfg;
+    memCfg.frequencyHz = freqHz;
+    memCfg.objects = sgObjects;
+    if (!sgObjects.empty())
+        memCfg.object = sgObjects.front();
+    memCfg.wideAngle = paramInt(params, "wideAngle", 0) != 0;
+    memCfg.spectralSlope = paramInt(params, "spectralSlope", 1) != 0;
+    memCfg.pmlWidth = pml;
+
     auto maxRefineForGrid = [&](int baseNy, int baseNz) {
         for (int cand : {2}) {
             const long long fny = static_cast<long long>(baseNy) * cand;
             const long long fnz = static_cast<long long>(baseNz) * cand;
             const long long baseCells =
                 static_cast<long long>(baseNy) * static_cast<long long>(baseNz);
-            if (fny <= m_maxNy && fnz <= m_maxNz &&
-                (m_maxCells <= 0 || baseCells + fny * fnz <= m_maxCells)) {
-                return cand;
+            if (fny > m_maxNy || fnz > m_maxNz)
+                continue;
+            if (m_maxCells > 0 && baseCells + fny * fnz > m_maxCells)
+                continue;
+            if (m_budgetBytes > 0.0) {
+                pwe::SolverConfig probeCfg = memCfg;
+                probeCfg.grid.ny = baseNy;
+                probeCfg.grid.nz = baseNz;
+                if (estimateSolverBytes(probeCfg, baseCells, cand, 0) > m_budgetBytes)
+                    continue;
             }
+            return cand;
         }
         return 1;
     };
@@ -2099,6 +2359,31 @@ QVariantMap FieldBackend::suggestGrid(const QVariantMap& params) const
     // Высота: антенна + рельеф + верхний край луча + запас на Френеля.
     const double upTilt = std::max(0.0, elevation) * kDeg;
 
+    // Габариты включённых объектов: высокое здание (например, МКД) или
+    // широкий объект не должен заходить в PML. Иначе авто-сетка расширяет
+    // область только под луч, а подсказка потом просит вручную увеличить
+    // область или сдвинуть объект. Верх фиксирован относительно центра;
+    // у объекта с фундаментом над понижением рельефа он выше местной земли,
+    // поэтому берём самую низкую землю под пятном (уже посчитана в minZ).
+    double objectHalfY = 0.0;
+    double objectTopZ = 0.0;
+    bool objectOverlapsX = false;
+    for (const pwe::ObjectGeometry& gobj : sgGeoms) {
+        if (!(gobj.maxX > 0.0 && gobj.minX < xMax))
+            continue;
+        objectOverlapsX = true;
+        objectHalfY = std::max({objectHalfY, std::abs(gobj.minY), std::abs(gobj.maxY)});
+        const double hCenter = sampleTerrain(terrainCfg, gobj.centerX, gobj.centerY).h;
+        const double hMin = gobj.terrainFoundation ? (gobj.minZ - gobj.terrainGapM) : hCenter;
+        objectTopZ = std::max(objectTopZ, gobj.maxZ - hMin);
+    }
+    const double objectClearance =
+        objectOverlapsX ? std::max(1.0, 2.0 * std::max(dyTarget, dzTarget)) : 0.0;
+    const double objectHalfYRequired =
+        objectOverlapsX ? std::max(0.0, objectHalfY + objectClearance) : 0.0;
+    const double objectTopZRequired =
+        objectOverlapsX ? std::max(0.0, objectTopZ + objectClearance) : 0.0;
+
     // Перетяжка источника: у гауссова пучка угловая полуширина θ по уровню
     // 1/e соответствует полуширине поля на апертуре w0 = λ/(π·θ). Узкий луч
     // требует широкой апертуры, и на малых дальностях видимая ширина пучка
@@ -2111,11 +2396,18 @@ QVariantMap FieldBackend::suggestGrid(const QVariantMap& params) const
 
     // Полный размер области включает PML, поэтому к видимой части добавляем
     // поглощающий слой. Целевые размеры пользователя могут быть больше — но
-    // не меньше того, что требует геометрия луча и перетяжка источника.
-    const double neededHalfY = std::max({offsetY + halfY, fresnel, apertureHalfY});
+    // не меньше того, что требует геометрия луча, перетяжка источника и
+    // габариты включённых объектов.
+    const double beamHalfYRequired = std::max(offsetY + halfY, fresnel);
+    const double apertureHalfYRequired = apertureHalfY;
+    const double neededHalfY =
+        std::max({beamHalfYRequired, apertureHalfYRequired, objectHalfYRequired});
+    const double beamTopZRequired =
+        std::max(antennaH + terrainAmp + xMax * std::tan(upTilt + halfAngleZDeg * kDeg) + fresnel,
+                 2.0 * fresnel);
+    const double apertureTopZRequired = antennaH + terrainAmp + apertureHalfZ;
     const double neededTopZ =
-        std::max({antennaH + terrainAmp + xMax * std::tan(upTilt + halfAngleZDeg * kDeg) + fresnel,
-                  2.0 * fresnel, antennaH + terrainAmp + apertureHalfZ});
+        std::max({beamTopZRequired, apertureTopZRequired, objectTopZRequired});
 
     const double targetY = std::max(paramDouble(params, "targetSpanY", 0.0), 0.0);
     const double targetZ = std::max(paramDouble(params, "targetHeightZ", 0.0), 0.0);
@@ -2337,7 +2629,8 @@ QVariantMap FieldBackend::suggestGrid(const QVariantMap& params) const
     // трассы, поэтому берём половинную стоимость прохода (см.
     // pwe::reflectionTimeMultiplier). Непрозрачный/диэлектрический объект без
     // отражений и выключенный объект множитель не меняют.
-    const double reflectionFactor = pwe::reflectionTimeMultiplier(reflectionPasses, objectEnabled);
+    const double reflectionFactor = pwe::reflectionTimeMultiplier(
+        autoPasses ? pwe::kReflectionPassesAuto : reflectionPasses, objectEnabled);
 
     // Стоимость проходов с учётом объектов: первый проход внутри объекта
     // дороже базового метра в refine²·(dx/шаг_диэлектрика)·(BiCGSTAB+MG) раз,
@@ -2367,32 +2660,50 @@ QVariantMap FieldBackend::suggestGrid(const QVariantMap& params) const
             const double b = cuts[k];
             if (!(b > a))
                 continue;
-            work +=
-                (b - a) * pwe::objectMarchWorkFactor(sgGeoms, 0.5 * (a + b), lambda, dx,
-                                                     refineScale, reflectionPasses > 1, q.gridDiv);
+            work += (b - a) *
+                    pwe::objectMarchWorkFactor(sgGeoms, 0.5 * (a + b), lambda, dx, refineScale,
+                                               autoPasses || reflectionPasses > 1, q.gridDiv);
         }
         objectPass1Work = std::max(work, 1.0e-9);
     }
     double reversePassWork = 0.0;
-    if (objectEnabled && reflectionPasses >= 2) {
-        double reflStart = 0.0;
-        bool any = false;
-        for (const pwe::ObjectGeometry& g : sgGeoms) {
-            if (g.reflectionPasses < 2)
-                continue;
-            const double sx = std::clamp(g.minX, 0.0, xMax);
-            if (!any || sx > reflStart) {
-                reflStart = sx;
-                any = true;
+    if (objectEnabled && (autoPasses || reflectionPasses >= 2)) {
+        auto reflectedWork = [&](double lo, double hi) {
+            if (!(hi > lo))
+                return 0.0;
+            std::vector<double> cuts = {lo, hi};
+            for (const pwe::ObjectGeometry& g : sgGeoms) {
+                if (g.maxX <= lo || g.minX >= hi)
+                    continue;
+                cuts.push_back(std::clamp(g.minX, lo, hi));
+                cuts.push_back(std::clamp(g.maxX, lo, hi));
             }
-        }
-        if (any)
-            reversePassWork += std::max(0.0, reflStart);
-        if (reflectionPasses >= 3) {
-            bool pass3Possible = false;
+            std::sort(cuts.begin(), cuts.end());
+            cuts.erase(std::unique(cuts.begin(), cuts.end(),
+                                   [](double a, double b) { return std::abs(a - b) < 1.0e-12; }),
+                       cuts.end());
+            double work = 0.0;
+            for (size_t k = 1; k < cuts.size(); ++k) {
+                const double a = cuts[k - 1];
+                const double b = cuts[k];
+                if (b > a)
+                    work += (b - a) * pwe::objectMarchWorkFactor(sgGeoms, 0.5 * (a + b), lambda, dx,
+                                                                 1.0, false, q.gridDiv);
+            }
+            return work;
+        };
+        auto objectNeedsPass = [](const pwe::ObjectGeometry& g, int passIndex) {
+            if (g.reflectionPasses == pwe::kReflectionPassesAuto)
+                return passIndex < pwe::kAutoReflectionMaxPasses;
+            return passIndex < g.reflectionPasses;
+        };
+        bool pass3Possible = false;
+        if (!autoPasses && reflectionPasses >= 3) {
             for (size_t a = 0; a < sgGeoms.size() && !pass3Possible; ++a) {
                 const pwe::ObjectGeometry& ga = sgGeoms[a];
-                if (ga.shape == pwe::ObjectShape::Tunnel)
+                if (!ga.opaque && std::norm(ga.n2minus1) > 0.0 && objectNeedsPass(ga, 2))
+                    pass3Possible = true;
+                else if (ga.shape == pwe::ObjectShape::Tunnel)
                     pass3Possible = true;
                 else if (ga.shape == pwe::ObjectShape::Box && std::abs(ga.sinYaw) > 1.0e-6)
                     pass3Possible = true;
@@ -2401,21 +2712,31 @@ QVariantMap FieldBackend::suggestGrid(const QVariantMap& params) const
                         pass3Possible = true;
                 }
             }
-            if (pass3Possible) {
-                double reflEnd = xMax;
-                bool anyEnd = false;
-                for (const pwe::ObjectGeometry& g : sgGeoms) {
-                    if (g.reflectionPasses < 3)
-                        continue;
-                    const double ex = std::clamp(g.maxX, 0.0, xMax);
-                    if (!anyEnd || ex < reflEnd) {
-                        reflEnd = ex;
-                        anyEnd = true;
-                    }
+        }
+        const int maxPassForEstimate =
+            autoPasses ? pwe::kAutoReflectionMaxPasses : reflectionPasses;
+        for (int passIdx = 2; passIdx <= maxPassForEstimate; ++passIdx) {
+            if (!autoPasses && passIdx == 3 && !pass3Possible)
+                continue;
+            const bool backward = (passIdx % 2 == 0);
+            double reflStart = backward ? 0.0 : xMax;
+            bool any = false;
+            for (const pwe::ObjectGeometry& g : sgGeoms) {
+                if (!objectNeedsPass(g, passIdx - 1))
+                    continue;
+                const bool dielectric = !g.opaque && std::norm(g.n2minus1) > 0.0;
+                const double candidate =
+                    backward ? (dielectric ? g.maxX : g.minX) : (dielectric ? g.minX : g.maxX);
+                const double sx = std::clamp(candidate, 0.0, xMax);
+                if (!any || (backward ? (sx > reflStart) : (sx < reflStart))) {
+                    reflStart = sx;
+                    any = true;
                 }
-                if (anyEnd)
-                    reversePassWork += std::max(0.0, xMax - reflEnd);
             }
+            if (!any)
+                continue;
+            reversePassWork +=
+                backward ? reflectedWork(0.0, reflStart) : reflectedWork(reflStart, xMax);
         }
     }
     const double objectsWorkFactor = (objectPass1Work + reversePassWork) / std::max(xMax, 1.0e-9);
@@ -2457,29 +2778,36 @@ QVariantMap FieldBackend::suggestGrid(const QVariantMap& params) const
             .arg(nz)
             .arg(timeText);
 
-    const bool apertureDrivesY = apertureHalfY > std::max(offsetY + halfY, fresnel);
+    const bool apertureDrivesY =
+        apertureHalfYRequired > std::max(beamHalfYRequired, objectHalfYRequired);
+    const bool objectDrivesY =
+        objectHalfYRequired > std::max(beamHalfYRequired, apertureHalfYRequired);
     const bool apertureDrivesZ =
-        (antennaH + terrainAmp + apertureHalfZ) >
-        std::max(antennaH + terrainAmp + xMax * std::tan(upTilt + halfAngleZDeg * kDeg) + fresnel,
-                 2.0 * fresnel);
+        apertureTopZRequired > std::max(beamTopZRequired, objectTopZRequired);
+    const bool objectDrivesZ =
+        objectTopZRequired > std::max(beamTopZRequired, apertureTopZRequired);
+    const QString causeY = objectDrivesY
+                               ? QStringLiteral("по размеру объекта")
+                               : (apertureDrivesY ? QStringLiteral("по апертуре источника")
+                                                  : QStringLiteral("по геометрии луча"));
+    const QString causeZ = objectDrivesZ
+                               ? QStringLiteral("по высоте объекта")
+                               : (apertureDrivesZ ? QStringLiteral("по апертуре источника")
+                                                  : QStringLiteral("по геометрии луча"));
     if (targetY > 0.0 && spanY > targetY + 1.0e-9)
         note += QStringLiteral(" · ширина Y увеличена до %1 м %2")
-                    .arg(numfmt::number(spanY, 1), apertureDrivesY
-                                                       ? QStringLiteral("по апертуре источника")
-                                                       : QStringLiteral("по геометрии луча"));
+                    .arg(numfmt::number(spanY, 1), causeY);
     if (targetZ > 0.0 && spanZ > targetZ + 1.0e-9)
         note += QStringLiteral(" · высота Z увеличена до %1 м %2")
-                    .arg(numfmt::number(spanZ, 1), apertureDrivesZ
-                                                       ? QStringLiteral("по апертуре источника")
-                                                       : QStringLiteral("по геометрии луча"));
+                    .arg(numfmt::number(spanZ, 1), causeZ);
     if (ny >= m_maxNy && dy > dyTargetUsed * 1.01)
         note += QStringLiteral(" · Ny ограничено %1%2: шаг dy крупнее целевого")
                     .arg(ny)
-                    .arg(m_maxNy < kHardMaxNy ? QStringLiteral(" (предел по памяти)") : QString());
+                    .arg(m_budgetBytes > 0.0 ? QStringLiteral(" (предел по памяти)") : QString());
     if (nz >= m_maxNz && dz > dzTargetUsed * 1.01)
         note += QStringLiteral(" · Nz ограничено %1%2: шаг dz крупнее целевого")
                     .arg(nz)
-                    .arg(m_maxNz < kHardMaxNz ? QStringLiteral(" (предел по памяти)") : QString());
+                    .arg(m_budgetBytes > 0.0 ? QStringLiteral(" (предел по памяти)") : QString());
     if (slopeRefined)
         note += QStringLiteral(" · шаг уплотнён под наклон рельефа (|h_x| ≤ %1, |h_y| ≤ %2)")
                     .arg(numfmt::number(slopes.maxSlopeX, 2), numfmt::number(slopes.maxSlopeY, 2));
@@ -2497,12 +2825,21 @@ QVariantMap FieldBackend::suggestGrid(const QVariantMap& params) const
         }
     }
     if (reflectionFactor > 1.0) {
-        note += QStringLiteral(" · отражения от объекта: %1 проход(а/ов), время ×%2")
-                    .arg(reflectionPasses)
-                    .arg(QString::number(reflectionFactor, 'g', 2));
-        if (reflectionPasses >= 3)
-            note += QStringLiteral(" (проход 3 для одиночного объекта впереди источника "
-                                   "пропускается)");
+        if (autoPasses) {
+            note += QStringLiteral(" · отражения от объекта: режим авто (до %1 проходов, "
+                                   "остановка при норме источников < %2%), время до ×%3")
+                        .arg(pwe::kAutoReflectionMaxPasses)
+                        .arg(pwe::kAutoReflectionNormRatio * 100.0, 0, 'g', 2)
+                        .arg(QString::number(reflectionFactor, 'g', 2));
+        } else {
+            note += QStringLiteral(" · отражения от объекта: %1 проход(а/ов), время ×%2")
+                        .arg(reflectionPasses)
+                        .arg(QString::number(reflectionFactor, 'g', 2));
+            if (reflectionPasses >= 3)
+                note += QStringLiteral(" (у непрозрачного одиночного объекта впереди источника "
+                                       "проход 3 пропускается; диэлектрик учитывает внутреннее "
+                                       "отражение)");
+        }
     }
 
     // После округления сетки и ограничения Ny/Nz физическая область может
@@ -2742,8 +3079,8 @@ QVariantMap FieldBackend::advise(const QVariantMap& params) const
         if (std::isfinite(objectStepLimit) && effectiveStep > objectStepLimit * (1.0 + 1.0e-9)) {
             QString text =
                 QStringLiteral("Сетка не разрешает объект: dy = %1 м, dz = %2 м крупнее "
-                               "допустимого %3 м (толщина стен тоннеля / длина волны λ/n "
-                               "внутри диэлектрика).")
+                               "допустимого %3 м (толщина стен тоннеля или МКД / длина волны "
+                               "λ/n внутри диэлектрика).")
                     .arg(numfmt::number(cfg.grid.dy, 3), numfmt::number(cfg.grid.dz, 3),
                          numfmt::number(objectStepLimit, 3));
             if (a.objectAutoRefineLimited) {
@@ -2778,7 +3115,8 @@ QVariantMap FieldBackend::advise(const QVariantMap& params) const
         bool anyFoundation = false;
         for (const pwe::ObjectConfig& oc : advObjects) {
             if (oc.terrainFoundation &&
-                (oc.shape == pwe::ObjectShape::Box || oc.shape == pwe::ObjectShape::Tunnel))
+                (oc.shape == pwe::ObjectShape::Box || oc.shape == pwe::ObjectShape::Tunnel ||
+                 oc.shape == pwe::ObjectShape::Tower))
                 anyFoundation = true;
         }
         if (anyFoundation) {
@@ -2791,26 +3129,42 @@ QVariantMap FieldBackend::advise(const QVariantMap& params) const
                                           "геометрии поглощается. Увеличьте область или "
                                           "сдвиньте объект.");
         }
-        if (a.objectReflectionPasses > 1) {
-            QString text = QStringLiteral("Учёт отражений от объекта: %1 прохода(ов) (%2). Оценка "
-                                          "времени расчёта увеличена примерно ×%3: дополнительные "
-                                          "проходы идут не по всей трассе и без уточнения сетки.")
-                               .arg(a.objectReflectionPasses)
-                               .arg(a.objectReflectionPasses == 2
-                                        ? QStringLiteral("прямой + обратный")
-                                        : QStringLiteral("прямой + обратный + прямой"))
-                               .arg(QString::number(a.objectReflectionTimeMultiplier, 'g', 2));
-            if (a.objectReflectionPasses >= 3) {
-                if (a.objectCount > 1)
-                    text += QStringLiteral(" Для нескольких объектов проход 3 возникает, "
-                                           "только если на пути обратной волны есть грань, "
-                                           "обращённая в сторону +x (например, у объекта "
-                                           "впереди другого).");
-                else
-                    text += QStringLiteral(" Для одиночного объекта впереди источника проход 3 "
-                                           "часто пропускается: повторное отражение возникает, "
-                                           "только если на пути обратной волны есть грань, "
-                                           "обращённая в сторону +x.");
+        if (a.objectReflectionAuto || a.objectReflectionPasses > 1) {
+            QString text;
+            if (a.objectReflectionAuto) {
+                text = QStringLiteral("Учёт отражений от объекта: режим авто (до %1 проходов; "
+                                      "остановка, когда норма источников следующего прохода "
+                                      "ниже %2% от первого отражения). Оценка времени расчёта "
+                                      "увеличена до ×%3: дополнительные проходы идут не по всей "
+                                      "трассе и без уточнения сетки.")
+                           .arg(pwe::kAutoReflectionMaxPasses)
+                           .arg(pwe::kAutoReflectionNormRatio * 100.0, 0, 'g', 2)
+                           .arg(QString::number(a.objectReflectionTimeMultiplier, 'g', 2));
+                text += QStringLiteral(" Для диэлектрика авто-режим продолжает циклы внутренних "
+                                       "отражений, пока их амплитуда заметна; у одиночного "
+                                       "непрозрачного объекта он останавливается после двух "
+                                       "проходов.");
+            } else {
+                text = QStringLiteral("Учёт отражений от объекта: %1 прохода(ов) (%2). Оценка "
+                                      "времени расчёта увеличена примерно ×%3: дополнительные "
+                                      "проходы идут не по всей трассе и без уточнения сетки.")
+                           .arg(a.objectReflectionPasses)
+                           .arg(a.objectReflectionPasses == 2
+                                    ? QStringLiteral("прямой + обратный")
+                                    : QStringLiteral("прямой + обратный + прямой"))
+                           .arg(QString::number(a.objectReflectionTimeMultiplier, 'g', 2));
+                if (a.objectReflectionPasses >= 3) {
+                    if (a.objectCount > 1)
+                        text += QStringLiteral(" Для нескольких объектов проход 3 возникает, "
+                                               "только если на пути обратной волны есть грань, "
+                                               "обращённая в сторону +x (например, у объекта "
+                                               "впереди другого).");
+                    else
+                        text += QStringLiteral(" Для одиночного объекта впереди источника проход 3 "
+                                               "часто пропускается: повторное отражение возникает, "
+                                               "только если на пути обратной волны есть грань, "
+                                               "обращённая в сторону +x.");
+                }
             }
             objectInfoLines << text;
         }
@@ -2957,9 +3311,9 @@ QVariantMap FieldBackend::gridInfo(double targetSpanY, double targetHeightZ, dou
 
     QStringList problems;
     const QString capCauseY =
-        m_maxNy < kHardMaxNy ? QStringLiteral(" (предел по памяти)") : QString();
+        m_budgetBytes > 0.0 ? QStringLiteral(" (предел по памяти)") : QString();
     const QString capCauseZ =
-        m_maxNz < kHardMaxNz ? QStringLiteral(" (предел по памяти)") : QString();
+        m_budgetBytes > 0.0 ? QStringLiteral(" (предел по памяти)") : QString();
     if (nominalY + 1.0e-9 < spanYTarget) {
         problems
             << QStringLiteral(
@@ -3006,6 +3360,8 @@ QVariantMap FieldBackend::gridInfo(double targetSpanY, double targetHeightZ, dou
                                          .arg(numfmt::number(std::max(visibleY, 0.0), 1))
                                          .arg(numfmt::number(spanZ, 1))
                                          .arg(numfmt::number(std::max(visibleZ, 0.0), 1));
+    if (!m_memoryWarning.isEmpty())
+        problems << m_memoryWarning;
     out[QStringLiteral("warning")] = problems.join(QLatin1Char(' '));
 
     return out;
@@ -3086,7 +3442,7 @@ void FieldBackend::setDynamicRangeDb(int db)
 
 void FieldBackend::setObjectReflectionPasses(int passes)
 {
-    passes = std::clamp(passes, 1, 3);
+    passes = std::clamp(passes, pwe::kReflectionPassesAuto, pwe::kReflectionManualMaxPasses);
     if (m_objectReflectionPasses == passes)
         return;
     m_objectReflectionPasses = passes;
@@ -3133,6 +3489,31 @@ void FieldBackend::setProgress(double value)
     m_progress = value;
     emit progressChanged();
     updateEta(value);
+}
+
+void FieldBackend::setFieldSaving(bool saving)
+{
+    if (m_fieldSaving == saving)
+        return;
+    m_fieldSaving = saving;
+    emit fieldSavingChanged();
+}
+
+void FieldBackend::setFieldSaveProgress(double value)
+{
+    value = std::clamp(value, 0.0, 1.0);
+    if (std::abs(m_fieldSaveProgress - value) < 1.0e-9)
+        return;
+    m_fieldSaveProgress = value;
+    emit fieldSaveProgressChanged();
+}
+
+void FieldBackend::setFieldSaveStatus(const QString& text)
+{
+    if (m_fieldSaveStatus == text)
+        return;
+    m_fieldSaveStatus = text;
+    emit fieldSaveStatusChanged();
 }
 
 void FieldBackend::updateEta(double fraction)
@@ -4264,7 +4645,77 @@ QVariantMap FieldBackend::saveFieldByExtension(const QString& path)
     return saveFieldImpl(path, fieldCompressedForPath(path));
 }
 
-QVariantMap FieldBackend::saveFieldImpl(const QString& path, bool compressed)
+QVariantMap FieldBackend::startFieldSaveByExtension(const QString& path)
+{
+    QVariantMap out;
+    if (m_fieldSaving) {
+        out.insert(QStringLiteral("ok"), false);
+        out.insert(QStringLiteral("error"), QStringLiteral("сохранение поля уже выполняется"));
+        return out;
+    }
+    if (m_running) {
+        out.insert(QStringLiteral("ok"), false);
+        out.insert(QStringLiteral("error"), QStringLiteral("дождитесь окончания расчёта"));
+        return out;
+    }
+    const bool compressed = fieldCompressedForPath(path);
+    const QString target = withDefaultSuffix(path, compressed ? QStringLiteral("pwefieldz")
+                                                              : QStringLiteral("pwefield"));
+    if (target.isEmpty()) {
+        out.insert(QStringLiteral("ok"), false);
+        out.insert(QStringLiteral("error"), QStringLiteral("не указан файл"));
+        return out;
+    }
+    if (m_slices.empty()) {
+        out.insert(QStringLiteral("ok"), false);
+        out.insert(QStringLiteral("error"), QStringLiteral("нет посчитанного поля"));
+        return out;
+    }
+    // Контуры объектов нужны в заголовке файла; строим их здесь, в потоке
+    // интерфейса, чтобы фоновый поток только читал готовые данные.
+    if (m_sliceObjects.size() != m_slices.size()) {
+        m_sliceObjects.clear();
+        m_sliceObjects.reserve(m_slices.size());
+        for (const pwe::FieldSlice& slice : m_slices)
+            m_sliceObjects.push_back(buildSliceObjectContours(slice, m_config));
+    }
+
+    setFieldSaveProgress(0.0);
+    setFieldSaveStatus(QStringLiteral("Подготовка данных…"));
+    setFieldSaving(true);
+    m_fieldSaveFuture = QtConcurrent::run([this, target, compressed]() {
+        const QVariantMap res =
+            saveFieldImpl(target, compressed, [this](double fraction, const QString& status) {
+                QMetaObject::invokeMethod(
+                    this,
+                    [this, fraction, status]() {
+                        if (!m_fieldSaving)
+                            return;
+                        setFieldSaveProgress(fraction);
+                        setFieldSaveStatus(status);
+                    },
+                    Qt::QueuedConnection);
+            });
+        QMetaObject::invokeMethod(
+            this,
+            [this, res]() {
+                setFieldSaveProgress(1.0);
+                setFieldSaveStatus(QString());
+                setFieldSaving(false);
+                emit fieldSaveFinished(res);
+            },
+            Qt::QueuedConnection);
+    });
+
+    out.insert(QStringLiteral("ok"), true);
+    out.insert(QStringLiteral("path"), target);
+    out.insert(QStringLiteral("compressed"), compressed);
+    out.insert(QStringLiteral("slices"), static_cast<int>(m_slices.size()));
+    return out;
+}
+
+QVariantMap FieldBackend::saveFieldImpl(const QString& path, bool compressed,
+                                        const std::function<void(double, const QString&)>& progress)
 {
     QVariantMap out;
     const QString target = withDefaultSuffix(path, compressed ? QStringLiteral("pwefieldz")
@@ -4286,6 +4737,8 @@ QVariantMap FieldBackend::saveFieldImpl(const QString& path, bool compressed)
         for (const pwe::FieldSlice& slice : m_slices)
             m_sliceObjects.push_back(buildSliceObjectContours(slice, m_config));
     }
+    if (progress)
+        progress(0.0, QStringLiteral("Подготовка данных…"));
     const int version = compressed ? kFieldVersionCompressed : kFieldVersionRaw;
     QJsonArray sliceArray;
     for (size_t sliceIdx = 0; sliceIdx < m_slices.size(); ++sliceIdx) {
@@ -4349,6 +4802,22 @@ QVariantMap FieldBackend::saveFieldImpl(const QString& path, bool compressed)
     root.insert(QStringLiteral("runInfo"), m_runInfo);
     root.insert(QStringLiteral("slices"), sliceArray);
 
+    const size_t totalBlocks = m_slices.size() * 3;
+    size_t doneBlocks = 0;
+    auto reportBlock = [&](size_t sliceIdx, const QString& part) {
+        ++doneBlocks;
+        if (!progress)
+            return;
+        const double fraction =
+            (totalBlocks > 0) ? static_cast<double>(doneBlocks) / static_cast<double>(totalBlocks)
+                              : 1.0;
+        progress(fraction, (compressed ? QStringLiteral("Сжатие: срез %1 из %2 (%3)…")
+                                       : QStringLiteral("Запись: срез %1 из %2 (%3)…"))
+                               .arg(sliceIdx + 1)
+                               .arg(m_slices.size())
+                               .arg(part));
+    };
+
     QSaveFile file(target);
     if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
         out.insert(QStringLiteral("ok"), false);
@@ -4372,17 +4841,22 @@ QVariantMap FieldBackend::saveFieldImpl(const QString& path, bool compressed)
     writeOk = writeOk && stream.writeRawData(header.constData(), header.size()) == header.size();
 
     if (!compressed) {
-        for (const pwe::FieldSlice& slice : m_slices) {
+        for (size_t sliceIdx = 0; sliceIdx < m_slices.size(); ++sliceIdx) {
+            const pwe::FieldSlice& slice = m_slices[sliceIdx];
             for (float v : slice.values)
                 stream << static_cast<double>(v);
+            reportBlock(sliceIdx, QStringLiteral("поле"));
             for (float v : slice.refDb)
                 stream << static_cast<double>(v);
+            reportBlock(sliceIdx, QStringLiteral("опорное поле"));
             for (double h : slice.terrain)
                 stream << h;
+            reportBlock(sliceIdx, QStringLiteral("рельеф"));
         }
     } else {
         QString blockError;
-        for (const pwe::FieldSlice& slice : m_slices) {
+        for (size_t sliceIdx = 0; sliceIdx < m_slices.size(); ++sliceIdx) {
+            const pwe::FieldSlice& slice = m_slices[sliceIdx];
             auto writeBlock = [&](const QByteArray& block) -> bool {
                 if (block.isEmpty()) {
                     blockError = QStringLiteral("не удалось сжать данные поля");
@@ -4401,6 +4875,7 @@ QVariantMap FieldBackend::saveFieldImpl(const QString& path, bool compressed)
                                              slice.values.size(), slice.ny, slice.nz);
             if (!writeBlock(valuesBlock))
                 break;
+            reportBlock(sliceIdx, QStringLiteral("поле"));
             if (!slice.refDb.empty()) {
                 const QByteArray refBlock =
                     fieldcodec::encodeFloatArray(fieldcodec::Kind::RefDb, slice.refDb.data(),
@@ -4408,6 +4883,7 @@ QVariantMap FieldBackend::saveFieldImpl(const QString& path, bool compressed)
                 if (!writeBlock(refBlock))
                     break;
             }
+            reportBlock(sliceIdx, QStringLiteral("опорное поле"));
             if (!slice.terrain.empty()) {
                 const QByteArray terrainBlock = fieldcodec::encodeDoubleArray(
                     fieldcodec::Kind::Terrain, slice.terrain.data(), slice.terrain.size(),
@@ -4415,6 +4891,7 @@ QVariantMap FieldBackend::saveFieldImpl(const QString& path, bool compressed)
                 if (!writeBlock(terrainBlock))
                     break;
             }
+            reportBlock(sliceIdx, QStringLiteral("рельеф"));
         }
         if (!blockError.isEmpty()) {
             file.cancelWriting();
@@ -4557,8 +5034,11 @@ QVariantMap FieldBackend::loadField(const QString& path)
 
         // В FieldSlice хранится уже обрезанная по cropMargin область (cny = ny - 2*crop,
         // cnz = nz - crop), поэтому при ненулевой обрезке slice.ny/nz не обязаны быть
-        // допустимыми размерами БПФ. Проверяем только положительные размеры и жёсткие пределы.
-        if (slice.ny <= 0 || slice.nz <= 0 || slice.ny > kHardMaxNy || slice.nz > kHardMaxNz ||
+        // допустимыми размерами БПФ. Жёстких пределов по осям нет: проверяем
+        // положительные размеры и отсутствие переполнения при подсчёте объёма.
+        if (slice.ny <= 0 || slice.nz <= 0 ||
+            static_cast<qint64>(slice.ny) >
+                std::numeric_limits<qint64>::max() / 16 / static_cast<qint64>(slice.nz) ||
             !(std::isfinite(slice.dy) && slice.dy > 0.0) ||
             !(std::isfinite(slice.dz) && slice.dz > 0.0) || !std::isfinite(slice.x) ||
             !std::isfinite(slice.yMin) || !std::isfinite(slice.yMax) ||
@@ -4599,6 +5079,8 @@ QVariantMap FieldBackend::loadField(const QString& path)
         // определяет, влезет ли поле целиком. Считаем фактическую память
         // среза: values и refDb — float (4 Б), рельеф — double (8 Б).
         const qint64 memoryPayload = 4 * (valueCount + refCount) + 8 * terrainCount;
+        if (memoryPayload > std::numeric_limits<qint64>::max() - totalPayload)
+            return fail(QStringLiteral("объём данных в файле поля слишком велик"));
         totalPayload += memoryPayload;
         if (m_budgetBytes > 0.0 && static_cast<double>(totalPayload) > m_budgetBytes)
             return fail(QStringLiteral("поле целиком требует ≈ %1 памяти, а бюджет — %2. "

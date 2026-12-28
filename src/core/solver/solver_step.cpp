@@ -319,7 +319,7 @@ int sorStep(const SolverConfig& cfg, double k0, double dx, const std::vector<dou
             const double centerJ = static_cast<double>(ny / 2);
             const int jMin = std::max(1, static_cast<int>(std::ceil(centerJ + yLo / dy)));
             const int jMax = std::min(ny - 2, static_cast<int>(std::floor(centerJ + yHi / dy)));
-            const Complex scale = a * (obj.k0 * obj.k0) * obj.n2minus1;
+            const Complex scale = a * (obj.k0 * obj.k0);
 #pragma omp parallel for schedule(dynamic, 4) num_threads(workers) if (workers > 1)
             for (int j = jMin; j <= jMax; ++j) {
                 const double y = (j - ny / 2) * dy;
@@ -339,10 +339,12 @@ int sorStep(const SolverConfig& cfg, double k0, double dx, const std::vector<dou
                 const size_t row = static_cast<size_t>(j) * static_cast<size_t>(nz);
                 for (int m = mMin; m <= mMax; ++m) {
                     const size_t idx = row + static_cast<size_t>(m);
-                    const double frac = objectFraction(obj, xMid, y, h, m * dz, dy, dz);
+                    const ObjectCellSample sample =
+                        objectCellSample(obj, xMid, y, h, m * dz, dy, dz);
+                    const double frac = sample.frac;
                     if (frac <= 0.0)
                         continue;
-                    if (obj.reflectionPasses > 1) {
+                    if (obj.reflectionPasses == kReflectionPassesAuto || obj.reflectionPasses > 1) {
                         const double oldFrac = static_cast<double>(objectFrac[idx]);
                         objectFrac[idx] = static_cast<float>(1.0 - (1.0 - oldFrac) * (1.0 - frac));
                     }
@@ -350,7 +352,7 @@ int sorStep(const SolverConfig& cfg, double k0, double dx, const std::vector<dou
                         const double oldMask = static_cast<double>(objectMask[idx]);
                         objectMask[idx] = static_cast<float>(1.0 - (1.0 - oldMask) * (1.0 - frac));
                     } else {
-                        objectV[idx] += scale * frac;
+                        objectV[idx] += scale * sample.n2minus1Sum;
                     }
                 }
             }
@@ -378,8 +380,8 @@ int sorStep(const SolverConfig& cfg, double k0, double dx, const std::vector<dou
     // объявлялся сошедшимся, хотя поле уже улетело на сотни дБ.
     double ref2 = 0.0;
     const size_t refCount = u.size();
-#pragma omp parallel for schedule(static) num_threads(workers) reduction(max : ref2) \
-    if (workers > 1)
+#pragma omp parallel for schedule(static) num_threads(workers) \
+    reduction(max : ref2) if (workers > 1)
     for (size_t i = 0; i < refCount; ++i) {
         const double v2 = std::norm(u[i]);
         if (std::isfinite(v2) && v2 > ref2)

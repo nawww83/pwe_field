@@ -90,15 +90,17 @@ TerrainSlopes estimateTerrainSlopes(const TerrainConfig& terrain, double x0, dou
 
 double reflectionTimeMultiplier(int passes, bool enabled)
 {
-    if (!enabled || passes <= 1)
+    if (!enabled || passes == 1)
         return 1.0;
-    // Отражённые проходы (2 и 3) начинаются от первого источника на объекте
-    // и идут только до начала трассы, по базовой сетке и без уточнения
-    // внутри объекта. Замер на «Черновике»: проход 1/2 — 83 с, проход 2/2 —
-    // 16 с (длина ~половины трассы), поэтому вклад дополнительного прохода
-    // берём как половину прямого (верхняя оценка для длинного объекта у
-    // источника).
-    return 1.0 + 0.5 * static_cast<double>(passes - 1);
+    // Отражённые проходы начинаются от первого источника на объекте и идут
+    // по базовой сетке и без уточнения внутри объекта. Замер на «Черновике»:
+    // проход 1/2 — 83 с, проход 2/2 — 16 с (длина ~половины трассы), поэтому
+    // вклад дополнительного прохода берём как половину прямого. Для авто
+    // (passes == 0) это верхняя оценка до kAutoReflectionMaxPasses проходов.
+    const int effective = (passes == kReflectionPassesAuto) ? kAutoReflectionMaxPasses : passes;
+    if (effective <= 1)
+        return 1.0;
+    return 1.0 + 0.5 * static_cast<double>(effective - 1);
 }
 
 SolverAdvice adviseSolver(const SolverConfig& cfg)
@@ -272,9 +274,13 @@ SolverAdvice adviseSolver(const SolverConfig& cfg)
 
             bool anyOutside = false;
             bool anyPml = false;
+            bool anyAutoPasses = false;
             int maxPasses = 1;
             for (const ObjectGeometry& g : objects) {
-                maxPasses = std::max(maxPasses, g.reflectionPasses);
+                if (g.reflectionPasses == kReflectionPassesAuto)
+                    anyAutoPasses = true;
+                else
+                    maxPasses = std::max(maxPasses, g.reflectionPasses);
                 const double limit = objectResolvingStepLimit(g, lambda, cfg.grid.qualityDiv);
                 if (std::isfinite(limit) && limit > 0.0) {
                     if (adv.objectCellLimitM <= 0.0)
@@ -299,7 +305,11 @@ SolverAdvice adviseSolver(const SolverConfig& cfg)
             }
             adv.objectOutsidePhysical = anyOutside;
             adv.objectInPml = anyPml;
-            adv.objectReflectionPasses = (maxPasses > 1) ? std::min(maxPasses, 3) : 1;
+            adv.objectReflectionAuto = anyAutoPasses;
+            adv.objectReflectionPasses =
+                anyAutoPasses
+                    ? kReflectionPassesAuto
+                    : ((maxPasses > 1) ? std::min(maxPasses, kReflectionManualMaxPasses) : 1);
             adv.objectReflectionTimeMultiplier =
                 reflectionTimeMultiplier(adv.objectReflectionPasses, true);
             // Крупный объект в области расчёта рекомендует широкоугольную

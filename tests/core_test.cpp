@@ -387,10 +387,8 @@ void runFftAndSource()
             !isSmoothFftSize(81) && !isSmoothFftSize(100) && isSmoothGridSize(144) &&
             isSmoothGridSize(192) && isSmoothGridSize(432) && isSmoothGridSize(768) &&
             !isSmoothGridSize(24) && !isSmoothGridSize(27) &&
-            nextSmoothGridSize(400, 16, 8192) == 432 &&
-            nextSmoothGridSize(384, 16, 8192) == 384 &&
-            nextSmoothGridSize(16, 16, 8192) == 16 &&
-            nextSmoothGridSize(10000, 16, 8192) == 8192;
+            nextSmoothGridSize(400, 16, 8192) == 432 && nextSmoothGridSize(384, 16, 8192) == 384 &&
+            nextSmoothGridSize(16, 16, 8192) == 16 && nextSmoothGridSize(10000, 16, 8192) == 8192;
         check(sizesOk, "FFT2: допустимые размеры 2^k · 3^l и подбор сетки");
 
         bool rejected81 = false;
@@ -434,8 +432,8 @@ void runFftAndSource()
             std::vector<Complex> z = y;
             fft.inverseAlongZ(z, 1, n);
             for (int j = 0; j < n; ++j)
-                maxRt1 = std::max(maxRt1, std::abs(z[static_cast<size_t>(j)] -
-                                                   x[static_cast<size_t>(j)]));
+                maxRt1 = std::max(maxRt1,
+                                  std::abs(z[static_cast<size_t>(j)] - x[static_cast<size_t>(j)]));
 
             // Параллельные строки: тот же размер, threads = 4.
             Fft2D fft4(n, 4);
@@ -451,8 +449,7 @@ void runFftAndSource()
                 maxRt4 = std::max(maxRt4, std::abs(rows[i] - rows0[i]));
         }
         check(maxRefErr < 1.0e-9, "FFT2 1D смешанные размеры: совпадение с эталонным ДПФ",
-              "макс ошибка " + std::to_string(maxRefErr) + " при N = " +
-                  std::to_string(worstSize));
+              "макс ошибка " + std::to_string(maxRefErr) + " при N = " + std::to_string(worstSize));
         check(maxRt1 < 1.0e-13 && maxRt4 < 1.0e-13,
               "FFT2 1D смешанные размеры: inverse(forward(x)) при 1 и 4 потоках",
               "ошибки " + std::to_string(maxRt1) + " / " + std::to_string(maxRt4));
@@ -471,8 +468,7 @@ void runFftAndSource()
                                 0.5 * std::cos(0.23 * j - 0.11 * m));
             return a;
         };
-        const Pair refPairs[] = {
-            {24, 48}, {48, 96}, {96, 144}, {144, 192}, {27, 27}, {24, 27}};
+        const Pair refPairs[] = {{24, 48}, {48, 96}, {96, 144}, {144, 192}, {27, 27}, {24, 27}};
         double max2dRef = 0.0;
         for (const Pair& p : refPairs) {
             const std::vector<Complex> src = fill2d(p.ny, p.nz);
@@ -509,9 +505,8 @@ void runFftAndSource()
                         sum += rowsRef[static_cast<size_t>(j) * p.nz + qz] *
                                rootsY[static_cast<size_t>(idx)];
                     }
-                    max2dRef = std::max(
-                        max2dRef,
-                        std::abs(got[static_cast<size_t>(qy) * p.nz + qz] - sum));
+                    max2dRef = std::max(max2dRef,
+                                        std::abs(got[static_cast<size_t>(qy) * p.nz + qz] - sum));
                 }
             }
         }
@@ -519,10 +514,9 @@ void runFftAndSource()
               "макс ошибка " + std::to_string(max2dRef));
 
         // 2D: круговой обход на всех смешанных размерах, 1 и 4 потока.
-        const Pair rtPairs[] = {{24, 48},   {48, 96},   {96, 144},   {144, 192},
-                                {192, 256}, {192, 288}, {288, 384},  {384, 432},
-                                {432, 576}, {576, 768}, {768, 1152}, {1152, 1536},
-                                {27, 27},   {24, 27}};
+        const Pair rtPairs[] = {{24, 48},    {48, 96},     {96, 144},  {144, 192}, {192, 256},
+                                {192, 288},  {288, 384},   {384, 432}, {432, 576}, {576, 768},
+                                {768, 1152}, {1152, 1536}, {27, 27},   {24, 27}};
         double max2dRt1 = 0.0;
         double max2dRt4 = 0.0;
         for (const Pair& p : rtPairs) {
@@ -869,8 +863,7 @@ void runFftAndSource()
         wideCfg.wideAngle = true;
         wideCfg.sorMaxIter = 60;
         const SolverResult wideRes = PweSolver().run(wideCfg);
-        bool wideFinite = wideRes.ok && wideRes.slices.size() == 1 &&
-                          wideRes.wideAngleCalls > 0;
+        bool wideFinite = wideRes.ok && wideRes.slices.size() == 1 && wideRes.wideAngleCalls > 0;
         if (wideFinite) {
             for (double v : wideRes.slices[0].values)
                 wideFinite = wideFinite && std::isfinite(v);
@@ -2012,9 +2005,8 @@ void runTerrainAndMarching()
             double maxFDiff = 0.0;
             bool fDefined = false;
             for (size_t i = 0; i < sf.values.size(); ++i) {
-                maxFieldDiff = std::max(
-                    maxFieldDiff,
-                    std::abs(static_cast<double>(sf.values[i]) - st.values[i]));
+                maxFieldDiff = std::max(maxFieldDiff,
+                                        std::abs(static_cast<double>(sf.values[i]) - st.values[i]));
                 if (sf.refDb[i] > -1.0e29 && st.refDb[i] > -1.0e29) {
                     const double ff = sf.values[i] - sf.refDb[i];
                     const double ft = st.values[i] - st.refDb[i];
@@ -2335,6 +2327,97 @@ void runObject()
         const ObjectRefinement tref = planObjectRefinement(refineCfg, gt);
         check(tref.scale >= 2, "Объект: тонкая стенка тоннеля требует уточнения сетки",
               "scale=" + std::to_string(tref.scale));
+
+        // МКД «свечка»: полый многоэтажный дом из стен и перекрытий той же
+        // толщины, высота вычисляется по этажности и потолку, окна
+        // раскладываются автоматически на выбранных фасадах.
+        ObjectConfig tw;
+        tw.enabled = true;
+        tw.shape = ObjectShape::Tower;
+        tw.centerX = 90.0;
+        tw.centerY = 0.0;
+        tw.baseZ = 0.0;
+        tw.sizeX = 10.0;
+        tw.sizeY = 8.0;
+        tw.yawDeg = 0.0;
+        tw.floors = 5;
+        tw.ceilingHeight = 3.0;
+        tw.wallThickness = 0.3;
+        tw.glazing = kTowerGlazingDouble;
+        tw.windowWalls = 2;
+        tw.epsR = 4.0;
+        tw.sigma = 0.001;
+        const ObjectGeometry gw = prepareObject(tw, flat, freq);
+        const double towerH = 5.0 * 3.0 + 6.0 * 0.3;
+        check(gw.enabled && std::abs(gw.minX - 85.0) < 1.0e-9 &&
+                  std::abs(gw.maxX - 95.0) < 1.0e-9 && std::abs(gw.minZ) < 1.0e-9 &&
+                  std::abs(gw.maxZ - towerH) < 1.0e-9 && std::abs(2.0 * gw.halfZ - towerH) < 1.0e-9,
+              "Объект: габариты МКД и высота по этажам/потолку/перекрытиям");
+        check(objectContains(gw, 85.15, 0.0, 1.5) && !objectContains(gw, 90.0, 0.0, 1.5) &&
+                  objectContains(gw, 90.0, 0.0, 0.15) &&
+                  objectContains(gw, 90.0, 0.0, towerH - 0.1),
+              "Объект: МКД — полая оболочка, стены и плиты заняты, внутри воздух");
+        const ObjectXIntervals towerXi = objectXIntervals(gw, 0.0, 1.5, 0.0);
+        const ObjectXIntervals towerSlabXi = objectXIntervals(gw, 0.0, 0.15, 0.0);
+        check(towerXi.size() == 2 && std::abs(towerXi[0].x0 - 85.0) < 1.0e-9 &&
+                  std::abs(towerXi[0].x1 - 85.3) < 1.0e-9 &&
+                  std::abs(towerXi[1].x0 - 94.7) < 1.0e-9 &&
+                  std::abs(towerXi[1].x1 - 95.0) < 1.0e-9 && towerSlabXi.size() == 1 &&
+                  std::abs(towerSlabXi[0].x0 - 85.0) < 1.0e-9 &&
+                  std::abs(towerSlabXi[0].x1 - 95.0) < 1.0e-9,
+              "Объект: МКД — два интервала X через помещение, один через перекрытие");
+
+        const std::vector<TowerWindowRect> winRects = towerWindows(gw);
+        int frontWindows = 0;
+        for (const TowerWindowRect& r : winRects)
+            if (r.facade == 0)
+                ++frontWindows;
+        const bool hasOtherFacade =
+            std::any_of(winRects.begin(), winRects.end(),
+                        [](const TowerWindowRect& r) { return r.facade != 0 && r.facade != 1; });
+        check(!winRects.empty() && !hasOtherFacade && frontWindows == 15 &&
+                  std::abs(winRects.front().z0 - (0.3 + 0.9)) < 1.0e-9,
+              "Объект: МКД — окна только на выбранных фасадах и по этажам",
+              "всего=" + std::to_string(winRects.size()) +
+                  ", передних=" + std::to_string(frontWindows));
+
+        if (!winRects.empty()) {
+            const TowerWindowRect& rw = winRects.front();
+            const double yWin = 0.5 * (rw.along0 + rw.along1);
+            const double zWin = 0.5 * (rw.z0 + rw.z1);
+            Complex nWall(0.0, 0.0);
+            Complex nGlass(0.0, 0.0);
+            bool op = false;
+            const bool wallOk = objectMaterialAt(gw, 85.15, -3.9, zWin, 0.0, nWall, op);
+            const bool glassOk = objectMaterialAt(gw, 85.15, yWin, zWin, 0.0, nGlass, op);
+            check(wallOk && glassOk && nWall.real() > nGlass.real() + 0.5 &&
+                      std::abs(nGlass.real() - 0.22) < 0.05,
+                  "Объект: МКД — стекло окна является эквивалентным слоем, отличным от стены",
+                  "nWall=" + std::to_string(nWall.real()) +
+                      ", nGlass=" + std::to_string(nGlass.real()));
+            const Vec3 nFront{-1.0, 0.0, 0.0};
+            const Vec3 inc{1.0, 0.0, 0.0};
+            const Complex rWall = objectReflectionCoeffAt(gw, 85.0, -3.9, zWin, 0.0,
+                                                          Polarization::Horizontal, nFront, inc);
+            const Complex rGlass = objectReflectionCoeffAt(gw, 85.0, yWin, zWin, 0.0,
+                                                           Polarization::Horizontal, nFront, inc);
+            check(std::abs(rWall) > std::abs(rGlass) + 0.05,
+                  "Объект: МКД — отражение от стены сильнее отражения от окна");
+        }
+
+        ObjectConfig twOne = tw;
+        twOne.windowWalls = 1;
+        twOne.glazing = kTowerGlazingSingle;
+        const ObjectGeometry gwOne = prepareObject(twOne, flat, freq);
+        const std::vector<TowerWindowRect> winOne = towerWindows(gwOne);
+        const bool oneFacade =
+            !winOne.empty() && std::all_of(winOne.begin(), winOne.end(),
+                                           [](const TowerWindowRect& r) { return r.facade == 0; });
+        check(oneFacade && winOne.size() * 2 == winRects.size(),
+              "Объект: МКД — число стен с окнами и одинарное остекление");
+        const ObjectRefinement twRef = planObjectRefinement(refineCfg, gw);
+        check(twRef.scale >= 2, "Объект: МКД — тонкая стена требует уточнения сетки",
+              "scale=" + std::to_string(twRef.scale));
 
         // Предел поперечного шага согласован с качеством сетки: для εr=4
         // черновик требует λ/(4·n), обычная λ/(6·n), точная λ/(8·n), а не
@@ -2709,9 +2792,8 @@ void runObject()
                     if (z < 2.0 || z > 12.0)
                         continue;
                     const size_t idx = static_cast<size_t>(j) * ds180.nz + m;
-                    maxDiff = std::max(
-                        maxDiff,
-                        std::abs(static_cast<double>(ds180.values[idx]) - fs180.values[idx]));
+                    maxDiff = std::max(maxDiff, std::abs(static_cast<double>(ds180.values[idx]) -
+                                                         fs180.values[idx]));
                 }
             }
             check(maxDiff > 0.5, "Объект: диэлектрик меняет поле за собой",
@@ -2844,8 +2926,8 @@ void runObject()
         // прогон с кадрами обязан дать побитово те же срезы.
         {
             std::vector<double> frameX;
-            const SolverResult withLive = PweSolver().run(
-                cfg, nullptr, {}, [&](std::shared_ptr<const FieldSlice> s) {
+            const SolverResult withLive =
+                PweSolver().run(cfg, nullptr, {}, [&](std::shared_ptr<const FieldSlice> s) {
                     frameX.push_back(s->x);
                 });
             bool same = full.ok && withLive.ok && full.steps == withLive.steps &&
@@ -2977,11 +3059,11 @@ void runObject()
                             worst30, std::abs(static_cast<double>(a.values[k]) - b.values[k]));
                 }
             }
-            check(worst30 < 0.1,
-                  "Пакетная широкоугольная коррекция: срезы в/после диэлектрика совпадают с эталоном",
-                  "макс. расхождение в значимой области (30 дБ) " +
-                      std::to_string(worst30) + " дБ, по пику " +
-                      std::to_string(worstPeak) + " дБ");
+            check(
+                worst30 < 0.1,
+                "Пакетная широкоугольная коррекция: срезы в/после диэлектрика совпадают с эталоном",
+                "макс. расхождение в значимой области (30 дБ) " + std::to_string(worst30) +
+                    " дБ, по пику " + std::to_string(worstPeak) + " дБ");
             check(coarse.wideAngleCalls > 0 && coarse.wideAngleCalls < ref.wideAngleCalls &&
                       coarse.wideAngleCalls * 3 <= ref.wideAngleCalls * 2,
                   "Пакетная широкоугольная коррекция: вызовов меньше, чем шагов",
@@ -3032,9 +3114,9 @@ void runObject()
         negBase.object.baseZ = -1.0;
         check(!badResult(negBase).ok, "Объект: низ ниже рельефа отклоняется");
 
-        SolverConfig badPass0 = cfg;
-        badPass0.object.reflectionPasses = 0;
-        check(!badResult(badPass0).ok, "Объект: 0 проходов отражения отклоняется");
+        SolverConfig badPassNeg = cfg;
+        badPassNeg.object.reflectionPasses = -1;
+        check(!badResult(badPassNeg).ok, "Объект: отрицательное число проходов отклоняется");
 
         SolverConfig badPass4 = cfg;
         badPass4.object.reflectionPasses = 4;
@@ -3056,6 +3138,33 @@ void runObject()
         badTunnelWall.object.shape = ObjectShape::Tunnel;
         badTunnelWall.object.wallThickness = 0.0;
         check(!badResult(badTunnelWall).ok, "Объект: нулевая толщина стен тоннеля отклоняется");
+
+        SolverConfig badTowerFloors = cfg;
+        badTowerFloors.object.shape = ObjectShape::Tower;
+        badTowerFloors.object.floors = 0;
+        check(!badResult(badTowerFloors).ok, "Объект: нулевая этажность МКД отклоняется");
+
+        SolverConfig badTowerCeiling = cfg;
+        badTowerCeiling.object.shape = ObjectShape::Tower;
+        badTowerCeiling.object.ceilingHeight = 0.0;
+        check(!badResult(badTowerCeiling).ok, "Объект: нулевая высота потолка МКД отклоняется");
+
+        SolverConfig badTowerWall = cfg;
+        badTowerWall.object.shape = ObjectShape::Tower;
+        badTowerWall.object.sizeX = 10.0;
+        badTowerWall.object.sizeY = 8.0;
+        badTowerWall.object.wallThickness = 4.0;
+        check(!badResult(badTowerWall).ok, "Объект: слишком толстая стена МКД отклоняется");
+
+        SolverConfig badTowerWalls = cfg;
+        badTowerWalls.object.shape = ObjectShape::Tower;
+        badTowerWalls.object.windowWalls = 5;
+        check(!badResult(badTowerWalls).ok, "Объект: число стен МКД с окнами > 4 отклоняется");
+
+        SolverConfig badTowerGlazing = cfg;
+        badTowerGlazing.object.shape = ObjectShape::Tower;
+        badTowerGlazing.object.glazing = 3;
+        check(!badResult(badTowerGlazing).ok, "Объект: неизвестный тип остекления МКД отклоняется");
 
         // Нормали и коэффициент отражения: непрозрачная передняя грань
         // даёт R = −1 при падении на неё и 0 для уходящей волны; диэлектрик
@@ -3092,6 +3201,32 @@ void runObject()
             objectReflectionCoeff(dg, Polarization::Vertical, nFront, Vec3{1.0, 0.0, 0.0});
         check(std::abs(rDiel - Complex(-1.0 / 3.0, 0.0)) < 1.0e-12,
               "Объект: R диэлектрика при нормальном падении");
+        // Внутреннее отражение (диэлектрик → воздух): при нормальном
+        // падении r21 = (n − 1)/(n + 1) = +1/3, обратно по знаку r12.
+        const Complex rInternalH =
+            objectInternalReflectionCoeff(dg, Polarization::Horizontal, nBack, Vec3{1.0, 0.0, 0.0});
+        const Complex rInternalV =
+            objectInternalReflectionCoeff(dg, Polarization::Vertical, nBack, Vec3{1.0, 0.0, 0.0});
+        const Complex rInternalWrong = objectInternalReflectionCoeff(dg, Polarization::Horizontal,
+                                                                     nBack, Vec3{-1.0, 0.0, 0.0});
+        const Complex rInternalOpaque =
+            objectInternalReflectionCoeff(rg, Polarization::Horizontal, nBack, Vec3{1.0, 0.0, 0.0});
+        const Vec3 sOblique{std::sqrt(0.5), std::sqrt(0.5), 0.0};
+        const Complex rTirH =
+            objectInternalReflectionCoeff(dg, Polarization::Horizontal, nBack, sOblique);
+        const Complex rTirV =
+            objectInternalReflectionCoeff(dg, Polarization::Vertical, nBack, sOblique);
+        ObjectConfig lossyCfg = diel;
+        lossyCfg.sigma = 0.01;
+        const ObjectGeometry lgg = prepareObject(lossyCfg, reflCfg.terrain, reflCfg.frequencyHz);
+        const Complex rLossy =
+            objectInternalReflectionCoeff(lgg, Polarization::Horizontal, nBack, sOblique);
+        check(std::abs(rInternalH - Complex(1.0 / 3.0, 0.0)) < 1.0e-12 &&
+                  std::abs(rInternalV - Complex(1.0 / 3.0, 0.0)) < 1.0e-12 &&
+                  std::abs(rInternalWrong) < 1.0e-12 && std::abs(rInternalOpaque) < 1.0e-12 &&
+                  std::abs(std::abs(rTirH) - 1.0) < 1.0e-9 &&
+                  std::abs(std::abs(rTirV) - 1.0) < 1.0e-9 && std::abs(rLossy) < 1.0 + 1.0e-9,
+              "Объект: внутреннее отражение r21, ПВО и пассивность поглощающей среды");
         ObjectConfig sph = reflCfg.object;
         sph.shape = ObjectShape::Sphere;
         sph.radius = 5.0;
@@ -3186,6 +3321,16 @@ void runObject()
         check(std::abs(ar2.objectReflectionTimeMultiplier - 1.5) < 1.0e-12,
               "Объект: множитель времени для двух проходов ≈ ×1,5",
               "множитель=" + std::to_string(ar2.objectReflectionTimeMultiplier));
+        SolverConfig reflAuto = cfg;
+        reflAuto.object.reflectionPasses = 0;
+        const SolverAdvice ara = adviseSolver(reflAuto);
+        check(ara.objectReflectionAuto && ara.objectReflectionPasses == 0 &&
+                  std::abs(ara.objectReflectionTimeMultiplier -
+                           (1.0 + 0.5 * (kAutoReflectionMaxPasses - 1))) < 1.0e-12,
+              "Объект: подсказка распознаёт авто-режим проходов",
+              "авто=" + std::to_string(ara.objectReflectionAuto ? 1 : 0) +
+                  ", проходов=" + std::to_string(ara.objectReflectionPasses) +
+                  ", множитель=" + std::to_string(ara.objectReflectionTimeMultiplier));
         SolverConfig reflOff = refl;
         reflOff.object.enabled = false;
         const SolverAdvice aro = adviseSolver(reflOff);
@@ -3212,8 +3357,8 @@ void runObject()
         const SolverAdvice objAdv = adviseSolver(withObj);
         check(objAdv.wideAngleNeeded && !objAdv.wideAngleCritical,
               "Объект: включённый объект в области рекомендует широкоугольную коррекцию",
-              "угол " + std::to_string(objAdv.maxAngleDeg) + "°, критично=" +
-                  std::to_string(objAdv.wideAngleCritical ? 1 : 0));
+              "угол " + std::to_string(objAdv.maxAngleDeg) +
+                  "°, критично=" + std::to_string(objAdv.wideAngleCritical ? 1 : 0));
 
         SolverConfig objOff = withObj;
         objOff.object.enabled = false;
@@ -3286,6 +3431,19 @@ void runObject()
         const SolverResult two = PweSolver().run(twoCfg);
         check(two.ok && two.slices.size() == 33, "Отражения: два прохода завершены", two.error);
 
+        // Авто-режим на одиночном непрозрачном объекте: источников 2→3 нет,
+        // поэтому он останавливается после двух проходов, а не упирается в
+        // верхний предел.
+        {
+            SolverConfig autoCfg = cfg;
+            autoCfg.object.reflectionPasses = 0;
+            autoCfg.sliceRanges = {15.0};
+            const SolverResult ra = PweSolver().run(autoCfg);
+            check(ra.ok && ra.slices.size() == 1 && ra.reflectionPassesUsed == 2,
+                  "Отражения: авто-режим одиночной непрозрачной стенки — 2 прохода",
+                  "проходов=" + std::to_string(ra.reflectionPassesUsed) + " / " + ra.error);
+        }
+
         // Доля прогресса взвешена по стоимости проходов: второй проход
         // короче (13 м от источника до начала трассы против 30 м первого) и
         // стоит как обычный метр базовой сетки, поэтому после первого шага
@@ -3351,8 +3509,7 @@ void runObject()
             stopCfg.object.reflectionPasses = 2;
             std::atomic_bool cancelStop{false};
             const SolverResult stopped = PweSolver().run(
-                stopCfg, &cancelStop, {},
-                [&](const std::shared_ptr<const FieldSlice>& frame) {
+                stopCfg, &cancelStop, {}, [&](const std::shared_ptr<const FieldSlice>& frame) {
                     if (frame && frame->x >= 18.0 - 1.0e-9)
                         cancelStop.store(true);
                 });
@@ -3453,8 +3610,8 @@ void runObject()
             // Проверяем также S = 4, несимметричные сетки (dNy != dNz) и
             // понижение только по одной оси.
             {
-                auto fillDiskField = [](std::vector<Complex>& f, int fny, int fnz,
-                                        double width, double radius, double phase) {
+                auto fillDiskField = [](std::vector<Complex>& f, int fny, int fnz, double width,
+                                        double radius, double phase) {
                     f.assign(static_cast<size_t>(fny) * fnz, Complex(0.0, 0.0));
                     for (int j = 0; j < fny; ++j) {
                         for (int m = 0; m < fnz; ++m) {
@@ -3465,8 +3622,7 @@ void runObject()
                             const double r2 = y * y + z * z;
                             if (r2 <= radius * radius) {
                                 const double ph =
-                                    phase * std::sqrt(std::max(radius * radius - r2, 0.0)) /
-                                    radius;
+                                    phase * std::sqrt(std::max(radius * radius - r2, 0.0)) / radius;
                                 const double c = std::cos(ph);
                                 const double s = std::sin(ph);
                                 const double nr = re * c;
@@ -3497,16 +3653,13 @@ void runObject()
                                 std::abs((m - cnz / 2) / (0.5 * static_cast<double>(cnz)));
                             if (std::max(ny, nz) >= 0.75)
                                 periph = std::max(
-                                    periph,
-                                    std::abs(coarse[static_cast<size_t>(j) * cnz + m]));
+                                    periph, std::abs(coarse[static_cast<size_t>(j) * cnz + m]));
                         }
                     }
                     const double ratio = (peak > 0.0) ? periph / peak : 1.0;
                     check(ratio < maxRatio,
-                          "Объект: понижение сетки (" + label +
-                              ") не даёт звона Гиббса «крестом»",
-                          "хвост " +
-                              std::to_string(20.0 * std::log10(std::max(ratio, 1.0e-30))) +
+                          "Объект: понижение сетки (" + label + ") не даёт звона Гиббса «крестом»",
+                          "хвост " + std::to_string(20.0 * std::log10(std::max(ratio, 1.0e-30))) +
                               " дБ");
 
                     // Плавный край полосы не должен искажать гладкое поле,
@@ -3534,17 +3687,16 @@ void runObject()
                     // поэтому допуск учитывает лёгкое ослабление хвоста
                     // гауссова спектра (ошибка порядка 1e-4…3e-4).
                     check(smoothErr < 5.0e-4,
-                          "Объект: понижение сетки (" + label +
-                              ") сохраняет гладкое поле",
+                          "Объект: понижение сетки (" + label + ") сохраняет гладкое поле",
                           "ошибка " + std::to_string(smoothErr));
                 };
 
                 checkResample("×2", 64, 64, 32, 32, 10.0, 4.0, 20.0, 0.006);
                 checkResample("S=4", 128, 128, 32, 32, 20.0, 8.0, 20.0, 0.006);
-                checkResample("S=4, 128×64→32×16, несимметричная", 128, 64, 32, 16, 10.0, 8.0,
-                              20.0, 0.04);
-                checkResample("Y×4, Z без изменения, 64×64→16×64", 64, 64, 16, 64, 10.0, 4.0,
-                              20.0, 0.03);
+                checkResample("S=4, 128×64→32×16, несимметричная", 128, 64, 32, 16, 10.0, 8.0, 20.0,
+                              0.04);
+                checkResample("Y×4, Z без изменения, 64×64→16×64", 64, 64, 16, 64, 10.0, 4.0, 20.0,
+                              0.03);
             }
 
             // Чётное продолжение по Z при повышении сетки: поле на земле
@@ -3568,8 +3720,7 @@ void runObject()
                 for (int j = 0; j < cNy; ++j) {
                     const double y = (j - cNy / 2) * dy;
                     for (int m = 0; m < cNz; ++m)
-                        coarse[static_cast<size_t>(j) * cNz + m] =
-                            analytic(y, m * dz);
+                        coarse[static_cast<size_t>(j) * cNz + m] = analytic(y, m * dz);
                 }
                 const int fNy = cNy * S;
                 const int fNz = cNz * S;
@@ -3580,10 +3731,9 @@ void runObject()
                 double nodeErr = 0.0;
                 for (int j = 0; j < cNy; ++j)
                     for (int m = 0; m < cNz; ++m)
-                        nodeErr = std::max(
-                            nodeErr,
-                            std::abs(fine[static_cast<size_t>(S * j) * fNz + S * m] -
-                                     coarse[static_cast<size_t>(j) * cNz + m]));
+                        nodeErr = std::max(nodeErr,
+                                           std::abs(fine[static_cast<size_t>(S * j) * fNz + S * m] -
+                                                    coarse[static_cast<size_t>(j) * cNz + m]));
                 check(nodeErr < 1.0e-9,
                       "Объект: повышение сетки ×" + std::to_string(S) +
                           " сохраняет узлы поля у земли",
@@ -3602,8 +3752,8 @@ void runObject()
                 check(nearErr < 0.05 && nearMax < 1.05,
                       "Объект: повышение сетки ×" + std::to_string(S) +
                           " не даёт краевого звона Гиббса у земли",
-                      "ошибка " + std::to_string(nearErr) + ", макс |u|=" +
-                          std::to_string(nearMax));
+                      "ошибка " + std::to_string(nearErr) +
+                          ", макс |u|=" + std::to_string(nearMax));
             }
 
             // Понижение сетки с физическими параметрами: изотропный
@@ -3626,8 +3776,7 @@ void runObject()
                     const double y = (j - fNy / 2) * fdy;
                     for (int m = 0; m < fNz; ++m) {
                         const double z = (m - fNz / 2) * fdz;
-                        const double env =
-                            std::exp(-(y * y + z * z) / (2.0 * sigma * sigma));
+                        const double env = std::exp(-(y * y + z * z) / (2.0 * sigma * sigma));
                         const double ph = kyCarrier * y;
                         fine[static_cast<size_t>(j) * fNz + m] =
                             env * Complex(std::cos(ph), std::sin(ph));
@@ -3643,12 +3792,12 @@ void runObject()
                 double periph = 0.0;
                 for (int m = 0; m < cNz; ++m)
                     if (std::abs(m - mc) >= 12)
-                        periph = std::max(
-                            periph, std::abs(coarse[static_cast<size_t>(jc) * cNz + m]));
+                        periph =
+                            std::max(periph, std::abs(coarse[static_cast<size_t>(jc) * cNz + m]));
                 for (int j = 0; j < cNy; ++j)
                     if (std::abs(j - jc) >= 12)
-                        periph = std::max(
-                            periph, std::abs(coarse[static_cast<size_t>(j) * cNz + mc]));
+                        periph =
+                            std::max(periph, std::abs(coarse[static_cast<size_t>(j) * cNz + mc]));
                 const double ratio = peak > 0.0 ? periph / peak : 1.0;
                 const double db = 20.0 * std::log10(std::max(ratio, 1.0e-30));
                 check(db < -70.0,
@@ -3684,8 +3833,7 @@ void runObject()
                 double diffDown = 0.0;
                 for (size_t i = 0; i < down1.size(); ++i)
                     diffDown = std::max(diffDown, std::abs(down1[i] - down4[i]));
-                check(diffDown < 1.0e-12,
-                      "Объект: понижение сетки не зависит от числа потоков",
+                check(diffDown < 1.0e-12, "Объект: понижение сетки не зависит от числа потоков",
                       "макс разность " + std::to_string(diffDown));
 
                 std::vector<Complex> up1;
@@ -3695,8 +3843,7 @@ void runObject()
                 double diffUp = 0.0;
                 for (size_t i = 0; i < up1.size(); ++i)
                     diffUp = std::max(diffUp, std::abs(up1[i] - up4[i]));
-                check(diffUp < 1.0e-12,
-                      "Объект: повышение сетки не зависит от числа потоков",
+                check(diffUp < 1.0e-12, "Объект: повышение сетки не зависит от числа потоков",
                       "макс разность " + std::to_string(diffUp));
             }
         }
@@ -3744,8 +3891,8 @@ void runObject()
                 gcLive.object.reflectionPasses = 1;
                 const SolverResult ref = PweSolver().run(gcLive);
                 std::vector<double> frameX;
-                const SolverResult withLive = PweSolver().run(
-                    gcLive, nullptr, {}, [&](std::shared_ptr<const FieldSlice> s) {
+                const SolverResult withLive =
+                    PweSolver().run(gcLive, nullptr, {}, [&](std::shared_ptr<const FieldSlice> s) {
                         frameX.push_back(s->x);
                     });
                 bool same = ref.ok && withLive.ok && ref.steps == withLive.steps &&
@@ -3829,6 +3976,74 @@ void runObject()
                       std::abs(ph12 * phSlice - roundTrip) < 1.0e-12,
                   "Отражения: фазовые множители проходов согласованы");
         }
+
+        // Диэлектрический параллелепипед: внутреннее отражение от задней
+        // грани возвращает волну в обратный проход, а повторное отражение
+        // от передней даёт вклад в проход 3 ЗА объектом. В отличие от
+        // непрозрачной стенки, здесь проход 3 меняет поле за объектом.
+        {
+            SolverConfig dc = cfg;
+            dc.sliceRanges = {8.0, 20.0};
+            dc.xMax = 24.0;
+            dc.antenna.height = 10.0;
+            dc.antenna.beamWidthYDeg = 20.0;
+            dc.antenna.beamWidthZDeg = 20.0;
+            dc.maxCells = static_cast<long long>(dc.grid.ny) * dc.grid.nz;
+            dc.object.opaque = false;
+            dc.object.epsR = 4.0;
+            dc.object.sigma = 0.0;
+            dc.object.sizeZ = 14.0;
+            dc.object.centerX = 14.0;
+            dc.object.sizeX = 2.0;
+            dc.object.sizeY = 8.0;
+
+            SolverConfig d1 = dc;
+            d1.object.reflectionPasses = 1;
+            SolverConfig d2 = dc;
+            d2.object.reflectionPasses = 2;
+            SolverConfig d3 = dc;
+            d3.object.reflectionPasses = 3;
+            const SolverResult r1 = PweSolver().run(d1);
+            const SolverResult r2 = PweSolver().run(d2);
+            const SolverResult r3 = PweSolver().run(d3);
+            SolverConfig dAuto = dc;
+            dAuto.object.reflectionPasses = 0;
+            const SolverResult rAuto = PweSolver().run(dAuto);
+            bool finite = r1.ok && r2.ok && r3.ok && rAuto.ok && r1.slices.size() == 2 &&
+                          r2.slices.size() == 2 && r3.slices.size() == 2 &&
+                          rAuto.slices.size() == 2;
+            if (finite) {
+                for (const SolverResult* rr : {&r1, &r2, &r3, &rAuto}) {
+                    for (const FieldSlice& sl : rr->slices) {
+                        for (double v : sl.values)
+                            finite = finite && std::isfinite(v);
+                    }
+                }
+            }
+            auto valAt = [](const FieldSlice& sl, double y, double z) {
+                int j =
+                    std::clamp(static_cast<int>(std::lround((y - sl.yMin) / sl.dy)), 0, sl.ny - 1);
+                int m =
+                    std::clamp(static_cast<int>(std::lround((z - sl.zMin) / sl.dz)), 0, sl.nz - 1);
+                return static_cast<double>(sl.values[static_cast<size_t>(j) * sl.nz + m]);
+            };
+            double upDiff = 0.0;
+            double behindDiff = 0.0;
+            if (finite) {
+                upDiff = std::abs(valAt(r2.slices[0], 0.0, 10.0) - valAt(r1.slices[0], 0.0, 10.0));
+                behindDiff =
+                    std::abs(valAt(r3.slices[1], 0.0, 10.0) - valAt(r2.slices[1], 0.0, 10.0));
+            }
+            check(finite && upDiff > 0.05 && behindDiff > 0.01,
+                  "Отражения: диэлектрик даёт внутреннее отражение и вклад за объектом",
+                  "разница перед объектом " + std::to_string(upDiff) + " дБ, за объектом " +
+                      std::to_string(behindDiff) + " дБ (" + r1.error + " / " + r2.error + " / " +
+                      r3.error + ")");
+            check(finite && rAuto.reflectionPassesUsed > 3 &&
+                      rAuto.reflectionPassesUsed <= kAutoReflectionMaxPasses,
+                  "Отражения: авто-режим диэлектрика продолжает циклы Фабри–Перо",
+                  "проходов=" + std::to_string(rAuto.reflectionPassesUsed) + " / " + rAuto.error);
+        }
     }
 
     // ------------------------------------------------------------------
@@ -3884,7 +4099,7 @@ void runObject()
             both.slices[0].values.size() == one.slices[0].values.size()) {
             for (size_t i = 0; i < both.slices[0].values.size(); ++i)
                 diff = std::max(diff, std::abs(static_cast<double>(both.slices[0].values[i]) -
-                                                one.slices[0].values[i]));
+                                               one.slices[0].values[i]));
         }
         check(both.ok && one.ok && both.slices.size() == 1 && one.slices.size() == 1 &&
                   diff > 1.0e-6,
@@ -3925,14 +4140,62 @@ void runObject()
         if (tunRes.ok && emptyRes.ok && tunRes.slices.size() == 1 && emptyRes.slices.size() == 1 &&
             tunRes.slices[0].values.size() == emptyRes.slices[0].values.size()) {
             for (size_t i = 0; i < tunRes.slices[0].values.size(); ++i)
-                tunDiff = std::max(
-                    tunDiff, std::abs(static_cast<double>(tunRes.slices[0].values[i]) -
-                                      emptyRes.slices[0].values[i]));
+                tunDiff =
+                    std::max(tunDiff, std::abs(static_cast<double>(tunRes.slices[0].values[i]) -
+                                               emptyRes.slices[0].values[i]));
         }
         check(tunRes.ok && emptyRes.ok && tunRes.objectRefineFactor >= 2 && tunDiff > 1.0e-6,
               "Объекты: расчёт с тоннелем учитывает оболочку и уточняет сетку",
               "разница=" + std::to_string(tunDiff) +
                   ", factor=" + std::to_string(tunRes.objectRefineFactor) + " / " + tunRes.error);
+
+        // МКД «свечка»: полый дом с перекрытиями и стеклянными окнами
+        // проходит тот же шаг поля, что и остальные диэлектрические объекты.
+        SolverConfig twCfg = baseConfig();
+        twCfg.grid.ny = 64;
+        twCfg.grid.nz = 64;
+        twCfg.grid.dy = 0.2;
+        twCfg.grid.dz = 0.2;
+        twCfg.xMax = 40.0;
+        twCfg.dx = 1.0;
+        twCfg.antenna.height = 8.0;
+        twCfg.antenna.elevationDeg = 0.0;
+        twCfg.antenna.beamWidthYDeg = 20.0;
+        twCfg.antenna.beamWidthZDeg = 20.0;
+        twCfg.sorMaxIter = 80;
+        twCfg.sliceRanges = {35.0};
+        twCfg.frequencyHz = 5.0e8;
+        twCfg.maxCells = twCfg.grid.ny * twCfg.grid.nz;
+        ObjectConfig towerObj;
+        towerObj.enabled = true;
+        towerObj.shape = ObjectShape::Tower;
+        towerObj.centerX = 20.0;
+        towerObj.centerY = 0.0;
+        towerObj.baseZ = 0.0;
+        towerObj.sizeX = 6.0;
+        towerObj.sizeY = 6.0;
+        towerObj.floors = 4;
+        towerObj.ceilingHeight = 2.5;
+        towerObj.wallThickness = 0.3;
+        towerObj.glazing = kTowerGlazingDouble;
+        towerObj.windowWalls = 2;
+        towerObj.epsR = 2.0;
+        towerObj.sigma = 0.001;
+        twCfg.objects = {towerObj};
+        const SolverResult twRes = PweSolver().run(twCfg);
+        twCfg.objects.clear();
+        twCfg.object.enabled = false;
+        const SolverResult twEmpty = PweSolver().run(twCfg);
+        double twDiff = 0.0;
+        if (twRes.ok && twEmpty.ok && twRes.slices.size() == 1 && twEmpty.slices.size() == 1 &&
+            twRes.slices[0].values.size() == twEmpty.slices[0].values.size()) {
+            for (size_t i = 0; i < twRes.slices[0].values.size(); ++i)
+                twDiff = std::max(twDiff, std::abs(static_cast<double>(twRes.slices[0].values[i]) -
+                                                   twEmpty.slices[0].values[i]));
+        }
+        check(twRes.ok && twEmpty.ok && twDiff > 1.0e-6,
+              "Объекты: расчёт с МКД «свечка» учитывает стены, перекрытия и окна",
+              "разница=" + std::to_string(twDiff) + " / " + twRes.error);
 
         // Отражения от тоннеля с фундаментом на наклонном рельефе:
         // проверяем уточнение точки входа xHit и нормали с наклоном земли
@@ -4455,9 +4718,8 @@ void runWideAngleAndSlope()
                 for (int m = 0; m < s.nz; ++m) {
                     const double z = s.zMin + m * s.dz;
                     if (z > 31.0)
-                        topMax = std::max(
-                            topMax,
-                            static_cast<double>(s.values[static_cast<size_t>(j) * s.nz + m]));
+                        topMax = std::max(topMax, static_cast<double>(
+                                                      s.values[static_cast<size_t>(j) * s.nz + m]));
                 }
             const double relTop = topMax - s.maxDb;
             check(relTop < -110.0,
@@ -4534,12 +4796,13 @@ void runWideAngleAndSlope()
             edgesZero = edgesZero && std::norm(field[static_cast<size_t>(m)]) == 0.0 &&
                         std::norm(field[static_cast<size_t>(ny - 1) * nz + m]) == 0.0;
         for (int j = 0; j < ny; ++j)
-            edgesZero = edgesZero && std::norm(field[static_cast<size_t>(j) * nz + (nz - 1)]) == 0.0;
+            edgesZero =
+                edgesZero && std::norm(field[static_cast<size_t>(j) * nz + (nz - 1)]) == 0.0;
         check(edgesZero, "Широкоугольный перенос источника: внешние края обнулены");
         const int jc = ny / 2;
         const int mc = nz / 2;
-        const Complex ratio = field[static_cast<size_t>(jc) * nz + mc] /
-                              before[static_cast<size_t>(jc) * nz + mc];
+        const Complex ratio =
+            field[static_cast<size_t>(jc) * nz + mc] / before[static_cast<size_t>(jc) * nz + mc];
         double phaseDiff = std::arg(ratio) - expectedPhase;
         while (phaseDiff > kPi)
             phaseDiff -= 2.0 * kPi;
@@ -4547,8 +4810,8 @@ void runWideAngleAndSlope()
             phaseDiff += 2.0 * kPi;
         check(std::abs(phaseDiff) < 0.05 && std::abs(std::abs(ratio) - 1.0) < 0.05,
               "Широкоугольный перенос источника: фаза гармоники совпадает с Δkx·d",
-              "фаза " + std::to_string(phaseDiff) + " рад, |ratio|=" +
-                  std::to_string(std::abs(ratio)));
+              "фаза " + std::to_string(phaseDiff) +
+                  " рад, |ratio|=" + std::to_string(std::abs(ratio)));
 
         // Конечный сценарий: наклонённый непрозрачный параллелепипед и
         // наклонное падение с широкоугольной коррекцией.
@@ -4586,8 +4849,7 @@ void runWideAngleAndSlope()
             for (double v : rr.slices[0].values)
                 finite = finite && std::isfinite(v);
         }
-        check(finite, "Отражения: широкоугольная поправка на наклонной грани устойчива",
-              rr.error);
+        check(finite, "Отражения: широкоугольная поправка на наклонной грани устойчива", rr.error);
     }
 }
 
@@ -5063,8 +5325,8 @@ void runThreadingAndPerf()
                     break;
                 }
                 for (size_t k = 0; k < a.values.size(); ++k)
-                    maxDiff = std::max(
-                        maxDiff, std::abs(static_cast<double>(a.values[k]) - b.values[k]));
+                    maxDiff =
+                        std::max(maxDiff, std::abs(static_cast<double>(a.values[k]) - b.values[k]));
             }
             // Сравнение по значениям имеет смысл, только если наборы ячеек
             // совпали: иначе maxDiff остался бы нулём и замаскировал разницу.
@@ -5288,9 +5550,8 @@ void runPmlAndAdvice()
                 double maxDiff = 0.0;
                 for (int i = 0; i < count; ++i)
                     maxDiff = std::max(
-                        maxDiff,
-                        std::abs(static_cast<double>(a.values[static_cast<size_t>(i)]) -
-                                 b.values[static_cast<size_t>(i)]));
+                        maxDiff, std::abs(static_cast<double>(a.values[static_cast<size_t>(i)]) -
+                                          b.values[static_cast<size_t>(i)]));
                 check(maxDiff < 1.0e-9, "M₀ не меняет |u|: карта совпадает с M₀ = 0",
                       "макс. отличие " + std::to_string(maxDiff) + " дБ");
             }
@@ -5446,9 +5707,9 @@ void runPmlAndAdvice()
             double maxPhysDb = -1.0e300;
             for (int j = jIn; j < jOut; ++j)
                 for (int m = 2; m < mTop; ++m)
-                    maxPhysDb = std::max(
-                        maxPhysDb,
-                        static_cast<double>(a.values[static_cast<size_t>(j) * a.nz + m]));
+                    maxPhysDb =
+                        std::max(maxPhysDb,
+                                 static_cast<double>(a.values[static_cast<size_t>(j) * a.nz + m]));
 
             const double floorDb = maxPhysDb - 30.0;
             double maxDiff = 0.0;

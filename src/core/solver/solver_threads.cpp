@@ -168,8 +168,10 @@ void validate(const SolverConfig& cfg)
     if (!(std::isfinite(cfg.sigma) && cfg.sigma >= 0.0))
         throw std::invalid_argument("Проводимость почвы не может быть отрицательной");
     auto validateObject = [](const ObjectConfig& o) {
-        if (o.reflectionPasses < 1 || o.reflectionPasses > 3)
-            throw std::invalid_argument("Число проходов отражения должно быть 1, 2 или 3");
+        if (o.reflectionPasses < kReflectionPassesAuto ||
+            o.reflectionPasses > kReflectionManualMaxPasses)
+            throw std::invalid_argument(
+                "Число проходов отражения должно быть 0 (авто), 1, 2 или 3");
         if (!o.enabled)
             return;
         if (!std::isfinite(o.centerX) || !std::isfinite(o.centerY) || !std::isfinite(o.baseZ))
@@ -190,6 +192,26 @@ void validate(const SolverConfig& cfg)
             if (o.archHeight > o.tunnelHeight + 1.0e-12)
                 throw std::invalid_argument(
                     "Высота арки тоннеля не может быть больше высоты тоннеля");
+            if (!std::isfinite(o.yawDeg))
+                throw std::invalid_argument("Угол поворота объекта должен быть конечным");
+        } else if (o.shape == ObjectShape::Tower) {
+            if (!(std::isfinite(o.sizeX) && o.sizeX > 0.0) ||
+                !(std::isfinite(o.sizeY) && o.sizeY > 0.0))
+                throw std::invalid_argument("Размеры основания МКД должны быть положительными");
+            if (o.floors < 1)
+                throw std::invalid_argument("Этажность МКД должна быть не меньше 1");
+            if (!(std::isfinite(o.ceilingHeight) && o.ceilingHeight > 0.0))
+                throw std::invalid_argument("Высота потолка МКД должна быть положительной");
+            if (!(std::isfinite(o.wallThickness) && o.wallThickness > 0.0))
+                throw std::invalid_argument(
+                    "Толщина стен и перекрытий МКД должна быть положительной");
+            if (o.wallThickness >= 0.5 * std::min(o.sizeX, o.sizeY))
+                throw std::invalid_argument(
+                    "Толщина стен МКД должна быть меньше половины меньшего размера основания");
+            if (o.glazing < kTowerGlazingNone || o.glazing > kTowerGlazingDouble)
+                throw std::invalid_argument("Тип остекления МКД должен быть 0, 1 или 2");
+            if (o.windowWalls < 0 || o.windowWalls > 4)
+                throw std::invalid_argument("Число стен МКД с окнами должно быть от 0 до 4");
             if (!std::isfinite(o.yawDeg))
                 throw std::invalid_argument("Угол поворота объекта должен быть конечным");
         } else {

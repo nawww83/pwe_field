@@ -154,7 +154,18 @@ inline pwe::ObjectShape objectShapeFromKey(const QString& key)
         return pwe::ObjectShape::Sphere;
     if (key == QLatin1String("tunnel"))
         return pwe::ObjectShape::Tunnel;
+    if (key == QLatin1String("tower"))
+        return pwe::ObjectShape::Tower;
     return pwe::ObjectShape::Box;
+}
+
+inline int glazingFromKey(const QString& key)
+{
+    if (key == QLatin1String("none"))
+        return pwe::kTowerGlazingNone;
+    if (key == QLatin1String("single"))
+        return pwe::kTowerGlazingSingle;
+    return pwe::kTowerGlazingDouble;
 }
 
 // Крупный объект в области расчёта — те же ключи и значения по умолчанию,
@@ -178,10 +189,14 @@ inline pwe::ObjectConfig objectConfig(const QVariantMap& p, int defaultPasses = 
     c.archWidth = number(p, "objectArchWidth", 6.0);
     c.archHeight = number(p, "objectArchHeight", 3.0);
     c.wallThickness = number(p, "objectWallThickness", 0.5);
+    c.floors = std::max(integer(p, "objectFloors", 9), 1);
+    c.ceilingHeight = number(p, "objectCeilingHeight", 3.0);
+    c.glazing = glazingFromKey(text(p, "objectGlazing", QStringLiteral("double")));
+    c.windowWalls = std::clamp(integer(p, "objectWindowWalls", 2), 0, 4);
     c.epsR = number(p, "objectEpsR", 4.0);
     c.sigma = number(p, "objectSigma", 0.001);
     c.opaque = flag(p, "objectOpaque", false);
-    c.reflectionPasses = std::clamp(integer(p, "objectReflectionPasses", defaultPasses), 1, 3);
+    c.reflectionPasses = std::clamp(integer(p, "objectReflectionPasses", defaultPasses), 0, 3);
     return c;
 }
 
@@ -227,11 +242,15 @@ inline pwe::ObjectConfig objectConfigFromItem(const QVariantMap& item, int defau
     c.archWidth = num("archWidth", "objectArchWidth", 6.0);
     c.archHeight = num("archHeight", "objectArchHeight", 3.0);
     c.wallThickness = num("wallThickness", "objectWallThickness", 0.5);
+    c.floors = std::max(intVal("floors", "objectFloors", 9), 1);
+    c.ceilingHeight = num("ceilingHeight", "objectCeilingHeight", 3.0);
+    c.glazing = glazingFromKey(str("glazing", "objectGlazing", QStringLiteral("double")));
+    c.windowWalls = std::clamp(intVal("windowWalls", "objectWindowWalls", 2), 0, 4);
     c.epsR = num("epsR", "objectEpsR", 4.0);
     c.sigma = num("sigma", "objectSigma", 0.001);
     c.opaque = boolVal("opaque", "objectOpaque", false);
     c.reflectionPasses =
-        std::clamp(intVal("reflectionPasses", "objectReflectionPasses", defaultPasses), 1, 3);
+        std::clamp(intVal("reflectionPasses", "objectReflectionPasses", defaultPasses), 0, 3);
     return c;
 }
 

@@ -197,6 +197,170 @@ Vec3 tunnelNormal(const ObjectGeometry& g, double x, double y, double z, double 
         return Vec3{0.0, 0.0, 1.0};
     return Vec3{nx / nlen, ny / nlen, nw / nlen};
 }
+
+// Параметры автоматической раскладки окон МКД «свечка». Типовое окно
+// 1,5 × 1,5 м с подоконником 0,9 м; шаг между окнами 0,6 м; отступ от
+// углов не меньше толщины стены. Горизонтальная и вертикальная раскладка
+// детерминированы и одинаковы для расчёта, 3D-вида и проверок.
+constexpr double kTowerWindowWidth = 1.5;
+constexpr double kTowerWindowHeight = 1.5;
+constexpr double kTowerWindowSill = 0.9;
+constexpr double kTowerWindowSpacing = 0.6;
+constexpr double kTowerWindowHeadMargin = 0.3;
+constexpr double kTowerWindowMinHeight = 0.4;
+constexpr double kTowerGlassEpsR = 6.5;
+constexpr double kTowerGlassSigma = 0.001;
+constexpr double kTowerGlassPaneThickness = 0.006;
+
+struct TowerWindowRow {
+    bool valid = false;
+    int count = 0;
+    double winW = kTowerWindowWidth;
+    double first = 0.0;
+    double totalSpan = 0.0;
+    double z0 = 0.0;
+    double z1 = 0.0;
+};
+
+double towerPitch(const ObjectGeometry& g)
+{
+    return g.ceilingHeight + g.wallThickness;
+}
+
+bool towerSlabAt(const ObjectGeometry& g, double zRel)
+{
+    if (g.floors <= 0 || !(g.ceilingHeight > 0.0) || !(g.wallThickness >= 0.0))
+        return false;
+    const double pitch = towerPitch(g);
+    if (!(pitch > 0.0))
+        return false;
+    const double total = g.floors * g.ceilingHeight + (g.floors + 1) * g.wallThickness;
+    if (zRel < -1.0e-9 || zRel > total + 1.0e-9)
+        return false;
+    const int k = static_cast<int>(std::floor(zRel / pitch + 1.0e-12));
+    if (k < 0 || k > g.floors)
+        return false;
+    const double local = zRel - k * pitch;
+    return local >= -1.0e-9 && local <= g.wallThickness + 1.0e-9;
+}
+
+// Раскладка одного ряда окон на фасаде facade (0 — −X, 1 — +X, 2 — −Y,
+// 3 — +Y) для этажа floor (0…floors−1).
+TowerWindowRow towerWindowRow(const ObjectGeometry& g, int facade, int floor)
+{
+    TowerWindowRow row;
+    if (!g.enabled || g.shape != ObjectShape::Tower || g.glazing == kTowerGlazingNone)
+        return row;
+    if (facade < 0 || facade >= g.windowWalls || facade < 0 || facade > 3)
+        return row;
+    if (floor < 0 || floor >= g.floors || !(g.ceilingHeight > 0.0))
+        return row;
+
+    const double facadeLength = (facade <= 1) ? 2.0 * g.halfY : 2.0 * g.halfX;
+    const double margin = std::max(g.wallThickness, 0.1);
+    const double usable = facadeLength - 2.0 * margin;
+    if (usable < kTowerWindowWidth - 1.0e-9)
+        return row;
+    const double pitchStep = kTowerWindowWidth + kTowerWindowSpacing;
+    int count = static_cast<int>(std::floor((usable + kTowerWindowSpacing) / pitchStep + 1.0e-9));
+    if (count < 1)
+        return row;
+
+    const double winH =
+        std::min(kTowerWindowHeight, g.ceilingHeight - kTowerWindowSill - kTowerWindowHeadMargin);
+    if (winH < kTowerWindowMinHeight)
+        return row;
+
+    row.winW = kTowerWindowWidth;
+    row.count = count;
+    row.totalSpan = count * row.winW + (count - 1) * kTowerWindowSpacing;
+    // Ряд центрируется в пределах доступной ширины фасада.
+    row.first = -usable * 0.5 + (usable - row.totalSpan) * 0.5;
+    const double roomBottomRel = floor * towerPitch(g) + g.wallThickness;
+    row.z0 = roomBottomRel + kTowerWindowSill;
+    row.z1 = row.z0 + winH;
+    row.valid = true;
+    return row;
+}
+
+bool towerWindowAt(const ObjectGeometry& g, int facade, int floor, double along, double zRel)
+{
+    const TowerWindowRow row = towerWindowRow(g, facade, floor);
+    if (!row.valid)
+        return false;
+    if (zRel < row.z0 - 1.0e-9 || zRel > row.z1 + 1.0e-9)
+        return false;
+    const double local = along - row.first;
+    if (local < -1.0e-9 || local > row.totalSpan + 1.0e-9)
+        return false;
+    const double step = row.winW + kTowerWindowSpacing;
+    int idx = static_cast<int>(std::floor(local / step + 1.0e-12));
+    if (idx < 0)
+        idx = 0;
+    if (idx >= row.count)
+        idx = row.count - 1;
+    const double offset = local - idx * step;
+    return offset >= -1.0e-9 && offset <= row.winW + 1.0e-9;
+}
+
+// Материал МКД в точке: стены/перекрытия — основной материал объекта,
+// окна — эквивалентный стеклянный слой, внутренние помещения — воздух.
+bool towerMaterialAt(const ObjectGeometry& g, double x, double y, double z, double terrainH,
+                     Complex& n2minus1, bool& opaque)
+{
+    if (!g.enabled || g.shape != ObjectShape::Tower)
+        return false;
+    const double bottom = g.terrainFoundation ? (terrainH + g.terrainGapM) : g.zBase;
+    if (z < bottom - 1.0e-9 || z > g.zTop + 1.0e-9)
+        return false;
+
+    const double du = x - g.centerX;
+    const double dv = y - g.centerY;
+    const double u = g.cosYaw * du + g.sinYaw * dv;
+    const double v = -g.sinYaw * du + g.cosYaw * dv;
+    if (std::abs(u) > g.halfX + 1.0e-9 || std::abs(v) > g.halfY + 1.0e-9)
+        return false;
+
+    const double zRel = z - g.zBase;
+    // Горизонтальные плиты полов, перекрытий и кровли.
+    if (towerSlabAt(g, zRel)) {
+        n2minus1 = g.n2minus1;
+        opaque = g.opaque;
+        return true;
+    }
+
+    const double t = g.wallThickness;
+    if (!(t > 0.0))
+        return false;
+    const bool frontBack = std::abs(u) >= g.halfX - t - 1.0e-9;
+    const bool side = std::abs(v) >= g.halfY - t - 1.0e-9;
+    if (!frontBack && !side)
+        return false;
+
+    int facade = 0;
+    double along = 0.0;
+    if (frontBack) {
+        facade = (u < 0.0) ? 0 : 1;
+        along = v;
+    } else {
+        facade = (v < 0.0) ? 2 : 3;
+        along = u;
+    }
+
+    const double pitch = towerPitch(g);
+    if (pitch > 0.0) {
+        const int floor = static_cast<int>(std::floor((zRel - t) / pitch + 1.0e-9));
+        if (floor >= 0 && floor < g.floors && towerWindowAt(g, facade, floor, along, zRel)) {
+            n2minus1 = g.glassN2minus1;
+            opaque = g.opaque;
+            return true;
+        }
+    }
+    n2minus1 = g.n2minus1;
+    opaque = g.opaque;
+    return true;
+}
+
 } // namespace
 
 ObjectGeometry prepareObject(const ObjectConfig& obj, const TerrainConfig& terrain,
@@ -283,9 +447,32 @@ ObjectGeometry prepareObject(const ObjectConfig& obj, const TerrainConfig& terra
         return g;
     }
 
+    double height = std::max(obj.sizeZ, 0.0);
+    if (obj.shape == ObjectShape::Tower) {
+        g.floors = std::max(obj.floors, 1);
+        g.ceilingHeight = std::max(obj.ceilingHeight, 0.01);
+        g.wallThickness = std::max(obj.wallThickness, 0.0);
+        g.glazing = std::clamp(obj.glazing, kTowerGlazingNone, kTowerGlazingDouble);
+        g.windowWalls = std::clamp(obj.windowWalls, 0, 4);
+        height = g.floors * g.ceilingHeight + (g.floors + 1) * g.wallThickness;
+
+        // Эквивалентный стеклянный слой в пределах толщины стены: стекло
+        // (одно или два) плюс воздушный зазор двойного стеклопакета.
+        double paneTotal = 0.0;
+        if (g.glazing == kTowerGlazingSingle)
+            paneTotal = kTowerGlassPaneThickness;
+        else if (g.glazing == kTowerGlazingDouble)
+            paneTotal = 2.0 * kTowerGlassPaneThickness;
+        double glassFraction = 0.0;
+        if (g.wallThickness > 1.0e-9)
+            glassFraction = std::clamp(paneTotal / g.wallThickness, 0.0, 1.0);
+        const double epsGlassEff = 1.0 + (kTowerGlassEpsR - 1.0) * glassFraction;
+        const double sigmaGlassEff = kTowerGlassSigma * glassFraction;
+        g.glassN2minus1 = Complex(epsGlassEff - 1.0, sigmaGlassEff / (omega * kEps0));
+    }
     g.halfX = 0.5 * std::max(obj.sizeX, 0.0);
     g.halfY = 0.5 * std::max(obj.sizeY, 0.0);
-    g.halfZ = 0.5 * std::max(obj.sizeZ, 0.0);
+    g.halfZ = 0.5 * height;
     const double yaw = obj.yawDeg * kPi / 180.0;
     g.yawDeg = obj.yawDeg;
     g.cosYaw = std::cos(yaw);
@@ -329,6 +516,11 @@ bool objectContains(const ObjectGeometry& g, double x, double y, double z)
 {
     if (!g.enabled)
         return false;
+    if (g.shape == ObjectShape::Tower) {
+        Complex n2;
+        bool opaque = false;
+        return towerMaterialAt(g, x, y, z, g.zBase - g.terrainGapM, n2, opaque);
+    }
     if (g.terrainFoundation)
         return objectContains(g, x, y, z, g.zBase - g.terrainGapM);
     if (x < g.minX || x > g.maxX || y < g.minY || y > g.maxY || z < g.minZ || z > g.maxZ)
@@ -344,6 +536,11 @@ bool objectContains(const ObjectGeometry& g, double x, double y, double z, doubl
 {
     if (!g.enabled)
         return false;
+    if (g.shape == ObjectShape::Tower) {
+        Complex n2;
+        bool opaque = false;
+        return towerMaterialAt(g, x, y, z, terrainH, n2, opaque);
+    }
     if (!g.terrainFoundation)
         return objectContains(g, x, y, z);
     if (g.shape == ObjectShape::Tunnel)
@@ -354,6 +551,22 @@ bool objectContains(const ObjectGeometry& g, double x, double y, double z, doubl
         return false;
     const double bottom = terrainH + g.terrainGapM;
     return z >= bottom - 1.0e-12 && z <= g.zTop + 1.0e-12;
+}
+
+bool objectMaterialAt(const ObjectGeometry& g, double x, double y, double z, double terrainH,
+                      Complex& n2minus1, bool& opaque)
+{
+    if (!g.enabled)
+        return false;
+    if (g.shape == ObjectShape::Tower)
+        return towerMaterialAt(g, x, y, z, terrainH, n2minus1, opaque);
+    // Для простых форм материал один; проверка входит в объект по обычной
+    // геометрии. Точка на самой границе тоже считается материалом.
+    if (!objectContains(g, x, y, z, terrainH))
+        return false;
+    n2minus1 = g.n2minus1;
+    opaque = g.opaque;
+    return true;
 }
 
 namespace {
@@ -486,6 +699,59 @@ ObjectXIntervals objectXIntervals(const ObjectGeometry& g, double y, double z, d
         return tLo <= tHi + eps;
     };
 
+    if (g.shape == ObjectShape::Tower) {
+        const double zBottom = g.terrainFoundation ? (terrainH + g.terrainGapM) : g.zBase;
+        if (z < zBottom - eps || z > g.zTop + eps)
+            return out;
+        const double zRel = z - g.zBase;
+        const double dv = y - g.centerY;
+        auto addLocalBox = [&](double u0, double u1, double v0, double v1) {
+            double tLo = -std::numeric_limits<double>::infinity();
+            double tHi = std::numeric_limits<double>::infinity();
+            const double uc = 0.5 * (u0 + u1);
+            const double uh = 0.5 * (u1 - u0);
+            if (!clipAbs(tLo, tHi, g.cosYaw, g.sinYaw * dv - uc, uh))
+                return;
+            const double vc = 0.5 * (v0 + v1);
+            const double vh = 0.5 * (v1 - v0);
+            if (!clipAbs(tLo, tHi, -g.sinYaw, g.cosYaw * dv - vc, vh))
+                return;
+            if (!(tLo <= tHi + eps) || !std::isfinite(tLo) || !std::isfinite(tHi))
+                return;
+            double x0 = g.centerX + tLo;
+            double x1 = g.centerX + tHi;
+            if (x1 < g.minX - eps || x0 > g.maxX + eps)
+                return;
+            x0 = std::max(x0, g.minX);
+            x1 = std::min(x1, g.maxX);
+            if (x1 >= x0 - eps)
+                out.push(ObjectXInterval{std::min(x0, x1), std::max(x0, x1)});
+        };
+
+        if (towerSlabAt(g, zRel)) {
+            addLocalBox(-g.halfX, g.halfX, -g.halfY, g.halfY);
+        } else if (g.wallThickness > 0.0 && z >= zBottom - eps) {
+            const double t = g.wallThickness;
+            addLocalBox(g.halfX - t, g.halfX, -g.halfY, g.halfY);
+            addLocalBox(-g.halfX, -g.halfX + t, -g.halfY, g.halfY);
+            addLocalBox(-g.halfX, g.halfX, g.halfY - t, g.halfY);
+            addLocalBox(-g.halfX, g.halfX, -g.halfY, -g.halfY + t);
+        }
+
+        std::sort(out.items, out.items + out.count,
+                  [](const ObjectXInterval& a, const ObjectXInterval& b) { return a.x0 < b.x0; });
+        int mergedCount = 0;
+        for (int i = 0; i < out.count; ++i) {
+            const ObjectXInterval iv = out.items[i];
+            if (mergedCount > 0 && iv.x0 <= out.items[mergedCount - 1].x1 + 1.0e-9)
+                out.items[mergedCount - 1].x1 = std::max(out.items[mergedCount - 1].x1, iv.x1);
+            else
+                out.items[mergedCount++] = iv;
+        }
+        out.count = mergedCount;
+        return out;
+    }
+
     if (g.shape == ObjectShape::Sphere) {
         const double dy = y - g.centerY;
         const double dz = z - g.zBase; // для сферы zBase — центр по Z
@@ -614,8 +880,7 @@ ObjectXIntervals objectXIntervals(const ObjectGeometry& g, double y, double z, d
         for (int i = 0; i < out.count; ++i) {
             const ObjectXInterval iv = out.items[i];
             if (mergedCount > 0 && iv.x0 <= out.items[mergedCount - 1].x1 + 1.0e-9)
-                out.items[mergedCount - 1].x1 =
-                    std::max(out.items[mergedCount - 1].x1, iv.x1);
+                out.items[mergedCount - 1].x1 = std::max(out.items[mergedCount - 1].x1, iv.x1);
             else
                 out.items[mergedCount++] = iv;
         }
@@ -736,7 +1001,7 @@ double objectResolvingStepLimit(const ObjectGeometry& g, double lambda, double q
     const double extY = g.maxY - g.minY;
     const double extZ = g.maxZ - g.minZ;
     double minExt = std::min(extY, extZ);
-    if (g.shape == ObjectShape::Tunnel)
+    if (g.shape == ObjectShape::Tunnel || g.shape == ObjectShape::Tower)
         minExt = std::min(minExt, g.wallThickness);
     if (minExt > 1.0e-9)
         limit = std::min(limit, minExt / 6.0);
@@ -781,7 +1046,8 @@ double objectMarchWorkFactor(const std::vector<ObjectGeometry>& objects, double 
             insideDielectric = true;
             stepLimit = std::min(stepLimit, objectAxialStepLimit(g, lambda, qualityDiv));
         }
-        if (includeCurvature && g.reflectionPasses > 1) {
+        if (includeCurvature &&
+            (g.reflectionPasses == kReflectionPassesAuto || g.reflectionPasses > 1)) {
             const double radius = objectCurvatureRadiusAlongX(g);
             if (std::isfinite(radius) && radius > 0.0) {
                 const double curved =
@@ -819,6 +1085,65 @@ double objectFraction(const ObjectGeometry& g, double x, double y, double h, dou
             if (objectContains(g, x, ys[iy], h + zs[iz], h))
                 ++hit;
     return 0.25 * static_cast<double>(hit);
+}
+
+ObjectCellSample objectCellSample(const ObjectGeometry& g, double x, double y, double h,
+                                  double zPrime, double dy, double dz)
+{
+    ObjectCellSample out;
+    if (!g.enabled)
+        return out;
+    if (g.shape != ObjectShape::Tower) {
+        out.frac = objectFraction(g, x, y, h, zPrime, dy, dz);
+        if (!g.opaque)
+            out.n2minus1Sum = g.n2minus1 * out.frac;
+        return out;
+    }
+
+    const double oy = 0.25 * dy;
+    const double oz = 0.25 * dz;
+    const double ys[2] = {y - oy, y + oy};
+    const double zs[2] = {zPrime - oz, zPrime + oz};
+    int hit = 0;
+    Complex sum(0.0, 0.0);
+    for (int iy = 0; iy < 2; ++iy) {
+        for (int iz = 0; iz < 2; ++iz) {
+            Complex n2(0.0, 0.0);
+            bool opaque = false;
+            if (towerMaterialAt(g, x, ys[iy], h + zs[iz], h, n2, opaque)) {
+                ++hit;
+                if (!opaque)
+                    sum += n2;
+            }
+        }
+    }
+    out.frac = 0.25 * static_cast<double>(hit);
+    out.n2minus1Sum = sum * 0.25;
+    return out;
+}
+
+std::vector<TowerWindowRect> towerWindows(const ObjectGeometry& g)
+{
+    std::vector<TowerWindowRect> out;
+    if (!g.enabled || g.shape != ObjectShape::Tower || g.glazing == kTowerGlazingNone)
+        return out;
+    for (int facade = 0; facade < g.windowWalls && facade < 4; ++facade) {
+        for (int floor = 0; floor < g.floors; ++floor) {
+            const TowerWindowRow row = towerWindowRow(g, facade, floor);
+            if (!row.valid)
+                continue;
+            for (int i = 0; i < row.count; ++i) {
+                TowerWindowRect r;
+                r.facade = facade;
+                r.along0 = row.first + i * (row.winW + kTowerWindowSpacing);
+                r.along1 = r.along0 + row.winW;
+                r.z0 = g.zBase + row.z0;
+                r.z1 = g.zBase + row.z1;
+                out.push_back(r);
+            }
+        }
+    }
+    return out;
 }
 
 namespace {
@@ -905,21 +1230,19 @@ Vec3 objectNormal(const ObjectGeometry& g, double x, double y, double z, double 
                 local.z};
 }
 
-Complex objectReflectionCoeff(const ObjectGeometry& g, Polarization polarization,
-                              const Vec3& normal, const Vec3& incidentDir)
+Complex reflectionCoeffN2(const Complex& n2minus1, bool opaque, Polarization polarization,
+                          const Vec3& normal, const Vec3& incidentDir)
 {
-    if (!g.enabled)
-        return Complex(0.0, 0.0);
     const Vec3 n = vecNormalize(normal);
     const Vec3 s = vecNormalize(incidentDir);
     const double cosTheta = -vecDot(n, s);
     if (!(cosTheta > 0.0))
         return Complex(0.0, 0.0);
-    if (g.opaque)
+    if (opaque)
         return Complex(-1.0, 0.0);
 
     const double sin2 = std::max(0.0, 1.0 - cosTheta * cosTheta);
-    const Complex eps = g.n2minus1 + Complex(1.0, 0.0);
+    const Complex eps = n2minus1 + Complex(1.0, 0.0);
     Complex q = std::sqrt(eps - sin2);
     if (q.imag() < 0.0)
         q = -q; // ветвь Im√(ε − sin²θ) ≥ 0
@@ -927,12 +1250,9 @@ Complex objectReflectionCoeff(const ObjectGeometry& g, Polarization polarization
     const Complex rPerp = (cosTheta - q) / (cosTheta + q);
     const Complex rPar = (q - eps * cosTheta) / (q + eps * cosTheta);
 
-    // Базис поляризаций в плоскости, перпендикулярной направлению
-    // распространения: e_te — перпендикулярно плоскости падения (s-волна),
-    // e_tm — в плоскости падения (p-волна).
     Vec3 eTe = vecCross(s, n);
     if (vecNorm(eTe) < 1.0e-12)
-        return rPerp; // нормальное падение: R_⊥ = R_∥
+        return rPerp;
     eTe = vecNormalize(eTe);
     const Vec3 eTm = vecNormalize(vecCross(eTe, s));
 
@@ -941,19 +1261,108 @@ Complex objectReflectionCoeff(const ObjectGeometry& g, Polarization polarization
         eH = Vec3{0.0, 1.0, 0.0};
     eH = vecNormalize(eH);
     Vec3 ePol;
-    if (polarization == Polarization::Horizontal) {
-        // Горизонтальная поляризация: E перпендикулярно вертикальной
-        // плоскости распространения (для волны вдоль X — вдоль Y).
+    if (polarization == Polarization::Horizontal)
         ePol = eH;
-    } else {
+    else
         ePol = vecNormalize(vecCross(s, eH));
-    }
 
     const double aTe = vecDot(ePol, eTe);
     const double aTm = vecDot(ePol, eTm);
     const double wTe = aTe * aTe;
     const double wTm = aTm * aTm;
     return rPerp * wTe + rPar * wTm;
+}
+
+Complex internalReflectionCoeffN2(const Complex& n2minus1, bool opaque, Polarization polarization,
+                                  const Vec3& normal, const Vec3& incidentDir)
+{
+    if (opaque)
+        return Complex(0.0, 0.0);
+    const Vec3 n = vecNormalize(normal);
+    const Vec3 s = vecNormalize(incidentDir);
+    const double cosI = vecDot(n, s);
+    if (!(cosI > 0.0))
+        return Complex(0.0, 0.0);
+
+    const Complex eps = n2minus1 + Complex(1.0, 0.0);
+    const Complex nMat = std::sqrt(eps);
+    const double sin2I = std::max(0.0, 1.0 - cosI * cosI);
+    Complex cosT = std::sqrt(Complex(1.0, 0.0) - eps * sin2I);
+    if (cosT.real() < 0.0 || (cosT.real() == 0.0 && cosT.imag() < 0.0))
+        cosT = -cosT;
+
+    const Complex rPerp = (nMat * cosI - cosT) / (nMat * cosI + cosT);
+    const Complex rPar = (nMat * cosT - cosI) / (nMat * cosT + cosI);
+
+    Vec3 eTe = vecCross(s, n);
+    if (vecNorm(eTe) < 1.0e-12)
+        return rPerp;
+    eTe = vecNormalize(eTe);
+    const Vec3 eTm = vecNormalize(vecCross(eTe, s));
+
+    Vec3 eH = vecCross(Vec3{0.0, 0.0, 1.0}, s);
+    if (vecNorm(eH) < 1.0e-9)
+        eH = Vec3{0.0, 1.0, 0.0};
+    eH = vecNormalize(eH);
+    Vec3 ePol;
+    if (polarization == Polarization::Horizontal)
+        ePol = eH;
+    else
+        ePol = vecNormalize(vecCross(s, eH));
+
+    const double aTe = vecDot(ePol, eTe);
+    const double aTm = vecDot(ePol, eTm);
+    const double wTe = aTe * aTe;
+    const double wTm = aTm * aTm;
+    return rPerp * wTe + rPar * wTm;
+}
+
+Complex objectReflectionCoeff(const ObjectGeometry& g, Polarization polarization,
+                              const Vec3& normal, const Vec3& incidentDir)
+{
+    if (!g.enabled)
+        return Complex(0.0, 0.0);
+    return reflectionCoeffN2(g.n2minus1, g.opaque, polarization, normal, incidentDir);
+}
+
+Complex objectReflectionCoeffAt(const ObjectGeometry& g, double x, double y, double z,
+                                double terrainH, Polarization polarization, const Vec3& normal,
+                                const Vec3& incidentDir)
+{
+    if (!g.enabled)
+        return Complex(0.0, 0.0);
+    if (g.shape == ObjectShape::Tower) {
+        Complex n2 = g.n2minus1;
+        bool opaque = g.opaque;
+        if (!objectMaterialAt(g, x, y, z, terrainH, n2, opaque))
+            return Complex(0.0, 0.0);
+        return reflectionCoeffN2(n2, opaque, polarization, normal, incidentDir);
+    }
+    return objectReflectionCoeff(g, polarization, normal, incidentDir);
+}
+
+Complex objectInternalReflectionCoeff(const ObjectGeometry& g, Polarization polarization,
+                                      const Vec3& normal, const Vec3& incidentDir)
+{
+    if (!g.enabled || g.opaque)
+        return Complex(0.0, 0.0);
+    return internalReflectionCoeffN2(g.n2minus1, g.opaque, polarization, normal, incidentDir);
+}
+
+Complex objectInternalReflectionCoeffAt(const ObjectGeometry& g, double x, double y, double z,
+                                        double terrainH, Polarization polarization,
+                                        const Vec3& normal, const Vec3& incidentDir)
+{
+    if (!g.enabled || g.opaque)
+        return Complex(0.0, 0.0);
+    if (g.shape == ObjectShape::Tower) {
+        Complex n2 = g.n2minus1;
+        bool opaque = g.opaque;
+        if (!objectMaterialAt(g, x, y, z, terrainH, n2, opaque))
+            return Complex(0.0, 0.0);
+        return internalReflectionCoeffN2(n2, opaque, polarization, normal, incidentDir);
+    }
+    return objectInternalReflectionCoeff(g, polarization, normal, incidentDir);
 }
 
 } // namespace pwe

@@ -176,6 +176,15 @@ int main()
     check(saved.count("xMax") > 0 && applied.count("xMax") > 0,
           "Сеанс сохраняет и восстанавливает xMax");
 
+    // Параметры МКД «свечка» входят и в запись объекта, и в восстановление.
+    check(text.find("\"floors\"") != std::string::npos &&
+              text.find("\"ceilingHeight\"") != std::string::npos &&
+              text.find("\"glazing\"") != std::string::npos &&
+              text.find("\"windowWalls\"") != std::string::npos &&
+              text.find("p.objectFloors = firstObject.floors") != std::string::npos &&
+              text.find("p.objectWindowWalls = firstObject.windowWalls") != std::string::npos,
+          "Сеанс сохраняет и восстанавливает параметры МКД «свечка»");
+
     // Сглаживание профилей — настройка вида: состояние окон сохраняется в
     // сеансе и восстанавливается при открытии.
     check(text.find("\"verticalProfileSmooth\"") != std::string::npos &&
@@ -215,7 +224,8 @@ int main()
     // (*.pwefield — без сжатия, *.pwefieldz — сжатый без потерь).
     check(text.find("saveFieldCompressedDialog") == std::string::npos &&
               text.find("backend.fieldSaveTarget") != std::string::npos &&
-              text.find("backend.saveFieldByExtension") != std::string::npos,
+              text.find("backend.startFieldSaveByExtension") != std::string::npos &&
+              text.find("fieldSaveProgressDialog") != std::string::npos,
           "Main.qml: сохранение поля одной кнопкой, формат по расширению");
 
     // После загрузки сеанса на карте остаётся прежний результат, но входные

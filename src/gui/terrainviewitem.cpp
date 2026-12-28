@@ -371,8 +371,10 @@ void TerrainViewItem::paint(QPainter* painter)
     for (const pwe::ObjectGeometry& object : objects) {
         const QColor objectBase = object.opaque ? QColor(186, 194, 210) : QColor(82, 190, 214);
 
-        auto addObjectQuad = [&](const std::array<double, 3>& p0, const std::array<double, 3>& p1,
-                                 const std::array<double, 3>& p2, const std::array<double, 3>& p3) {
+        auto addObjectQuadColor = [&](const std::array<double, 3>& p0,
+                                      const std::array<double, 3>& p1,
+                                      const std::array<double, 3>& p2,
+                                      const std::array<double, 3>& p3, const QColor& base) {
             const auto w0 = worldFromPhysical(p0[0], p0[1], p0[2]);
             const auto w1 = worldFromPhysical(p1[0], p1[1], p1[2]);
             const auto w2 = worldFromPhysical(p2[0], p2[1], p2[2]);
@@ -402,13 +404,17 @@ void TerrainViewItem::paint(QPainter* painter)
                       << toScreen(project(w1[0], w1[1], w1[2]))
                       << toScreen(project(w2[0], w2[1], w2[2]))
                       << toScreen(project(w3[0], w3[1], w3[2]));
-            cell.color = QColor(static_cast<int>(objectBase.red() * shade),
-                                static_cast<int>(objectBase.green() * shade),
-                                static_cast<int>(objectBase.blue() * shade));
+            cell.color =
+                QColor(static_cast<int>(base.red() * shade), static_cast<int>(base.green() * shade),
+                       static_cast<int>(base.blue() * shade));
             cells.push_back(cell);
         };
+        auto addObjectQuad = [&](const std::array<double, 3>& p0, const std::array<double, 3>& p1,
+                                 const std::array<double, 3>& p2, const std::array<double, 3>& p3) {
+            addObjectQuadColor(p0, p1, p2, p3, objectBase);
+        };
 
-        if (object.shape == pwe::ObjectShape::Box) {
+        if (object.shape == pwe::ObjectShape::Box || object.shape == pwe::ObjectShape::Tower) {
             const double hx = object.halfX;
             const double hy = object.halfY;
             const double topZ = object.zTop;
@@ -489,6 +495,28 @@ void TerrainViewItem::paint(QPainter* painter)
                 u = -hx;
                 v = -hy + 2.0 * hy * s;
             });
+
+            // Окна МКД: прямоугольники на наружных фасадах, слегка
+            // вынесенные наружу, чтобы не спорить с гранью стены.
+            if (object.shape == pwe::ObjectShape::Tower) {
+                const QColor windowColor =
+                    object.opaque ? QColor(145, 155, 175) : QColor(54, 122, 170);
+                const double off = 0.04;
+                for (const pwe::TowerWindowRect& w : pwe::towerWindows(object)) {
+                    auto facadePoint = [&](double along, double z) {
+                        if (w.facade == 0)
+                            return boxPoint(-hx - off, along, z);
+                        if (w.facade == 1)
+                            return boxPoint(hx + off, along, z);
+                        if (w.facade == 2)
+                            return boxPoint(along, -hy - off, z);
+                        return boxPoint(along, hy + off, z);
+                    };
+                    addObjectQuadColor(facadePoint(w.along0, w.z0), facadePoint(w.along1, w.z0),
+                                       facadePoint(w.along1, w.z1), facadePoint(w.along0, w.z1),
+                                       windowColor);
+                }
+            }
         } else if (object.shape == pwe::ObjectShape::Sphere && object.radius > 0.0) {
             constexpr int kLon = 28;
             constexpr int kLat = 14;
@@ -676,11 +704,11 @@ void TerrainViewItem::paint(QPainter* painter)
 
             painter->save();
             painter->setBrush(Qt::NoBrush);
-            painter->setPen(QPen(QColor(16, 18, 22, 220), 5.0, Qt::SolidLine, Qt::RoundCap,
-                                 Qt::RoundJoin));
+            painter->setPen(
+                QPen(QColor(16, 18, 22, 220), 5.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
             painter->drawPolyline(line);
-            painter->setPen(QPen(QColor(255, 232, 140), 2.4, Qt::SolidLine, Qt::RoundCap,
-                                 Qt::RoundJoin));
+            painter->setPen(
+                QPen(QColor(255, 232, 140), 2.4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
             painter->drawPolyline(line);
 
             const QPointF end = centerPoint;
@@ -793,11 +821,10 @@ void TerrainViewItem::paint(QPainter* painter)
     const QString planScaleText = m_equalPlanScale ? QStringLiteral("X и Y — 1:1 в плане")
                                                    : QStringLiteral("X и Y — независимый масштаб");
     const QString caption =
-        source +
-        QStringLiteral("h = %1…%2 м · антенна h_a = %3 м (z = %4 м) · Z ×%5 · %6")
-            .arg(QString::number(hMin, 'f', 1), QString::number(hMax, 'f', 1),
-                 QString::number(antennaHeight, 'f', 1), QString::number(hAntTop, 'f', 1),
-                 QString::number(zExag, 'f', 1), planScaleText);
+        source + QStringLiteral("h = %1…%2 м · антенна h_a = %3 м (z = %4 м) · Z ×%5 · %6")
+                     .arg(QString::number(hMin, 'f', 1), QString::number(hMax, 'f', 1),
+                          QString::number(antennaHeight, 'f', 1), QString::number(hAntTop, 'f', 1),
+                          QString::number(zExag, 'f', 1), planScaleText);
     painter->setPen(kTextDim);
     painter->drawText(QRectF(16.0, height() - 30.0, width() - 32.0, 18.0),
                       Qt::AlignLeft | Qt::AlignVCenter, caption);
@@ -824,7 +851,8 @@ void TerrainViewItem::paint(QPainter* painter)
                                                           QString::number(object.sigma, 'g', 4));
         const QString foundation =
             (object.terrainFoundation &&
-             (object.shape == pwe::ObjectShape::Box || object.shape == pwe::ObjectShape::Tunnel))
+             (object.shape == pwe::ObjectShape::Box || object.shape == pwe::ObjectShape::Tunnel ||
+              object.shape == pwe::ObjectShape::Tower))
                 ? QStringLiteral(", фундамент по рельефу")
                 : QString();
         QString info;
@@ -846,6 +874,27 @@ void TerrainViewItem::paint(QPainter* painter)
                                   QString::number(object.centerX, 'g', 5),
                                   QString::number(object.centerY, 'g', 5),
                                   QString::number(object.yawDeg, 'g', 4), material, foundation);
+        } else if (object.shape == pwe::ObjectShape::Tower) {
+            const char* glazingText =
+                object.glazing == pwe::kTowerGlazingNone
+                    ? "без остекления"
+                    : (object.glazing == pwe::kTowerGlazingSingle ? "одинарное остекление"
+                                                                  : "двойное остекление");
+            info = prefix + QStringLiteral(
+                                "МКД свечка %1×%2×%3 м, этажей %4, потолок %5 м, стены/перекрытия "
+                                "%6 м, %7, оконных стен %8, центр (x = %9, y = %10), поворот "
+                                "%11°, %12%13")
+                                .arg(QString::number(2.0 * object.halfX, 'g', 4),
+                                     QString::number(2.0 * object.halfY, 'g', 4),
+                                     QString::number(2.0 * object.halfZ, 'g', 4))
+                                .arg(object.floors)
+                                .arg(QString::number(object.ceilingHeight, 'g', 4),
+                                     QString::number(object.wallThickness, 'g', 4),
+                                     QString::fromUtf8(glazingText))
+                                .arg(object.windowWalls)
+                                .arg(QString::number(object.centerX, 'g', 5),
+                                     QString::number(object.centerY, 'g', 5),
+                                     QString::number(object.yawDeg, 'g', 4), material, foundation);
         } else {
             info = prefix +
                    QStringLiteral("параллелепипед %1×%2×%3 м, центр (x = %4, y = %5), поворот %6°, "
