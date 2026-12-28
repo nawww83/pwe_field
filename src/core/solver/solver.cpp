@@ -657,6 +657,7 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
         // пара типичных проходов; дальше оценка уточняется по спаду нормы.
         int autoEstimatedLeft = 2;
         double autoPrevRatio = 0.0;
+        auto tPassWall = Clock::now();
         auto emitProgress = [&](double fraction, const std::string& message, double passFraction) {
             const double f = std::clamp(fraction, 0.0, 1.0);
             const double pf = std::clamp(passFraction, 0.0, 1.0);
@@ -669,6 +670,8 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                 info.passCount = requestedPasses;
                 info.autoPasses = autoPasses;
                 info.passFraction = pf;
+                info.passElapsedSec =
+                    std::chrono::duration<double>(Clock::now() - tPassWall).count();
                 const int left = autoPasses ? autoEstimatedLeft : requestedPasses - passIndex;
                 info.estimatedPassesLeft =
                     std::clamp(left, 0, std::max(0, requestedPasses - passIndex));
@@ -958,9 +961,9 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
         // несимметричной, и мелкий шаг нужен только там, где этот наклон есть.
         // Уточнение с начала трассы остаётся крайней мерой (см. ниже).
         // Возвращает true, если не помогло и дробление.
-        // Для динамического учёта живой карты в прогрессе: начало прохода и
-        // число кадров, которые будут построены (заполняются в цикле проходов).
-        auto tPassWall = Clock::now();
+        // Для динамического учёта живой карты в прогрессе: начало прохода
+        // (tPassWall объявлен выше для passElapsedSec) и число кадров, которые
+        // будут построены (заполняются в цикле проходов).
         bool passHasLive = false;
         long passLiveFramesTotal = 0;
         auto march = [&](double dxStep) -> bool {

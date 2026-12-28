@@ -482,6 +482,9 @@ struct SolverProgressInfo {
     int passCount = 1;
     bool autoPasses = false;
     double passFraction = 0.0;
+    // Время с начала текущего прохода по часам решателя: ETA не зависит от
+    // задержек очереди событий и учитывает первый шаг прохода.
+    double passElapsedSec = 0.0;
     int estimatedPassesLeft = 0;
 };
 

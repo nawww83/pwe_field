@@ -1727,7 +1727,10 @@ void FieldBackend::start(const QVariantMap& params)
     m_etaAnchored = false;
     m_etaPassIndex = 0;
     m_etaPassStartSec = 0.0;
+    m_etaPassElapsed = 0.0;
     m_etaPassFraction = 0.0;
+    m_etaSegElapsed = 0.0;
+    m_etaSegFraction = 0.0;
     m_etaPassTotalSec = -1.0;
     m_etaLastPassSec = 0.0;
     m_etaReflectedAvgSec = 0.0;
@@ -1823,7 +1826,10 @@ void FieldBackend::start(const QVariantMap& params)
                             m_etaBaseFraction = info.fraction;
                             m_etaLastFraction = info.fraction;
                             m_etaPassStartSec = elapsedSeconds();
+                            m_etaPassElapsed = info.passElapsedSec;
                             m_etaPassFraction = info.passFraction;
+                            m_etaSegElapsed = info.passElapsedSec;
+                            m_etaSegFraction = info.passFraction;
                             m_etaPassTotalSec = -1.0;
                             m_etaSec = -1.0;
                             m_etaAnchored = true;
@@ -3594,7 +3600,9 @@ void FieldBackend::updateEta(double fraction, const pwe::SolverProgressInfo* inf
     // прогноз для будущих отражённых проходов.
     if (info->passIndex != m_etaPassIndex) {
         if (m_etaPassIndex > 0) {
-            const double dur = std::max(0.0, now - m_etaPassStartSec);
+            const double dur = (m_etaPassElapsed > 0.5)
+                                   ? m_etaPassElapsed
+                                   : std::max(0.0, now - m_etaPassStartSec);
             if (dur > 0.5) {
                 m_etaLastPassSec = dur;
                 if (m_etaPassIndex >= 2) {
@@ -3606,19 +3614,28 @@ void FieldBackend::updateEta(double fraction, const pwe::SolverProgressInfo* inf
         }
         m_etaPassIndex = info->passIndex;
         m_etaPassStartSec = now;
+        m_etaPassElapsed = std::max(0.0, info->passElapsedSec);
         m_etaPassFraction = info->passFraction;
+        m_etaSegElapsed = 0.0;
+        m_etaSegFraction = 0.0;
         m_etaPassTotalSec = -1.0;
         m_etaSec = -1.0;
     }
+    m_etaPassElapsed = std::max(0.0, info->passElapsedSec);
     m_etaPassFraction = info->passFraction;
-    const double elapsedInPass = std::max(0.0, now - m_etaPassStartSec);
+    const double elapsedInPass = m_etaPassElapsed;
 
     // Полная длительность текущего прохода по его собственной доле работы.
-    // Доля прохода теперь взвешена по шагам (включая слои-источники), поэтому
-    // внутри длинного прохода оценка устойчива; сглаживаем её на случай
-    // неравномерных первых шагов.
-    if (info->passFraction >= 0.01 && elapsedInPass >= 1.0) {
-        const double raw = elapsedInPass / info->passFraction;
+    // Считаем по отрезку от начала прохода (или от последнего дробления шага):
+    // пока отрезок слишком короткий или доля почти нулевая, оценку не выдаём —
+    // иначе первые шаги дают ложно малые «Осталось ~N с». Доля прохода
+    // взвешена по шагам (включая слои-источники), поэтому внутри длинного
+    // прохода оценка устойчива; сглаживаем её на случай неравномерных шагов.
+    const double segElapsed = elapsedInPass - m_etaSegElapsed;
+    const double segFraction = info->passFraction - m_etaSegFraction;
+    if (segElapsed >= 0.5 && segFraction >= 1.0e-4 && info->passFraction < 1.0) {
+        const double rate = segFraction / segElapsed;
+        const double raw = elapsedInPass + (1.0 - info->passFraction) / rate;
         if (std::isfinite(raw) && raw > 0.0) {
             m_etaPassTotalSec =
                 (m_etaPassTotalSec > 0.0) ? 0.7 * m_etaPassTotalSec + 0.3 * raw : raw;
@@ -3628,10 +3645,10 @@ void FieldBackend::updateEta(double fraction, const pwe::SolverProgressInfo* inf
     if (!(estPassSec > 0.0)) {
         if (info->passIndex >= 2 && m_etaReflectedCompleted > 0)
             estPassSec = m_etaReflectedAvgSec;
-        else if (m_etaLastPassSec > 0.0)
+        else if (m_etaLastPassSec > 0.5)
             estPassSec = m_etaLastPassSec;
         else
-            estPassSec = elapsedInPass;
+            return;
     }
     if (!(estPassSec > 0.0) || !std::isfinite(estPassSec))
         return;

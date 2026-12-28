@@ -390,7 +390,13 @@ private:
     // проходов заранее неизвестно; его даёт решатель (estimatedPassesLeft).
     int m_etaPassIndex = 0;
     double m_etaPassStartSec = 0.0;
+    double m_etaPassElapsed = 0.0;
     double m_etaPassFraction = 0.0;
+    // Начало текущего отрезка установившегося темпа внутри прохода: после
+    // дробления шага оценка строится только по приросту passFraction и
+    // passElapsedSec от этой точки.
+    double m_etaSegElapsed = 0.0;
+    double m_etaSegFraction = 0.0;
     double m_etaPassTotalSec = -1.0;
     double m_etaLastPassSec = 0.0;
     double m_etaReflectedAvgSec = 0.0;
