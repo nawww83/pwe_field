@@ -469,9 +469,27 @@ struct SolverResult {
 // системы. Без OpenMP — 1.
 int defaultThreadCount();
 
+// Структурированные сведения о прогрессе прохода. Доля fraction — общая
+// доля прогресса (для полосы прогресса и журнала), passFraction — доля
+// текущего прохода от его собственной работы. В авто-режиме число будущих
+// проходов заранее неизвестно: estimatedPassesLeft — оценка числа проходов
+// ПОСЛЕ текущего по норме источников отражения. Интерфейсу эта оценка нужна
+// для честной оценки остатка времени, пока общая доля ещё резервирует
+// запланированный максимум проходов.
+struct SolverProgressInfo {
+    double fraction = 0.0;
+    int passIndex = 1;
+    int passCount = 1;
+    bool autoPasses = false;
+    double passFraction = 0.0;
+    int estimatedPassesLeft = 0;
+};
+
 class PweSolver {
 public:
     using ProgressFn = std::function<void(double fraction, const std::string& message)>;
+    using ProgressInfoFn =
+        std::function<void(const SolverProgressInfo& info, const std::string& message)>;
     // Промежуточный срез для живой карты во время счёта. Вызывается из
     // потока решателя примерно каждый метр марша (точный шаг см. solver.cpp);
     // срез уже обрезан по PML и готов к выводу. shared_ptr — чтобы не копировать
@@ -484,7 +502,8 @@ public:
     SolverResult run(const SolverConfig& cfg, const std::atomic_bool* cancel = nullptr,
                      const ProgressFn& progress = {}, const LiveFn& live = {},
                      const std::atomic_bool* pause = nullptr,
-                     std::atomic<double>* currentX = nullptr) const;
+                     std::atomic<double>* currentX = nullptr,
+                     const ProgressInfoFn& progressInfo = {}) const;
 };
 
 } // namespace pwe

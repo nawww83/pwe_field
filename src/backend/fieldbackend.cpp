@@ -1725,6 +1725,13 @@ void FieldBackend::start(const QVariantMap& params)
     m_etaBaseFraction = 0.0;
     m_etaLastFraction = 0.0;
     m_etaAnchored = false;
+    m_etaPassIndex = 0;
+    m_etaPassStartSec = 0.0;
+    m_etaPassFraction = 0.0;
+    m_etaPassTotalSec = -1.0;
+    m_etaLastPassSec = 0.0;
+    m_etaReflectedAvgSec = 0.0;
+    m_etaReflectedCompleted = 0;
     m_etaTimer.start();
     setEtaText(QString());
     setElapsedText(QStringLiteral("Прошло 0 с"));
@@ -1769,9 +1776,10 @@ void FieldBackend::start(const QVariantMap& params)
         double lastLogSeconds = 0.0;
 
         auto result = std::make_shared<pwe::SolverResult>(m_solver.run(
-            cfg, &m_cancel,
-            [this, wallStart, &lastLogFraction, &lastLogSeconds](double fraction,
-                                                                 const std::string& message) {
+            cfg, &m_cancel, {}, liveFrame, &m_pause, &m_currentX,
+            [this, wallStart, &lastLogFraction,
+             &lastLogSeconds](const pwe::SolverProgressInfo& info, const std::string& message) {
+                const double fraction = info.fraction;
                 const QString text = QString::fromStdString(message);
                 const double elapsed =
                     std::chrono::duration<double>(std::chrono::steady_clock::now() - wallStart)
@@ -1797,7 +1805,7 @@ void FieldBackend::start(const QVariantMap& params)
 
                 QMetaObject::invokeMethod(
                     this,
-                    [this, fraction, text]() {
+                    [this, info, text]() {
                         const double cx = m_currentX.load(std::memory_order_relaxed);
                         if (std::abs(cx - m_currentXNotified) > 1.0e-9) {
                             m_currentXNotified = cx;
@@ -1812,18 +1820,20 @@ void FieldBackend::start(const QVariantMap& params)
                         // темп прохода: оценку остатка начинаем заново.
                         if (text.contains(QStringLiteral("продолжаю"))) {
                             m_etaBaseSec = elapsedSeconds();
-                            m_etaBaseFraction = fraction;
-                            m_etaLastFraction = fraction;
+                            m_etaBaseFraction = info.fraction;
+                            m_etaLastFraction = info.fraction;
+                            m_etaPassStartSec = elapsedSeconds();
+                            m_etaPassFraction = info.passFraction;
+                            m_etaPassTotalSec = -1.0;
                             m_etaSec = -1.0;
                             m_etaAnchored = true;
                             setEtaText(QString());
                         }
-                        setProgress(fraction);
+                        setProgress(info.fraction, &info);
                         setStatus(text);
                     },
                     Qt::QueuedConnection);
-            },
-            liveFrame, &m_pause, &m_currentX));
+            }));
 
         QMetaObject::invokeMethod(
             this, [this, result]() mutable { onFinished(std::move(*result)); },
@@ -3509,14 +3519,18 @@ void FieldBackend::setPaused(bool value)
     emit pausedChanged();
 }
 
-void FieldBackend::setProgress(double value)
+void FieldBackend::setProgress(double value, const pwe::SolverProgressInfo* info)
 {
     value = std::clamp(value, 0.0, 1.0);
-    if (std::abs(m_progress - value) < 1.0e-9)
-        return;
-    m_progress = value;
-    emit progressChanged();
-    updateEta(value);
+    const bool changed = std::abs(m_progress - value) >= 1.0e-9;
+    if (changed) {
+        m_progress = value;
+        emit progressChanged();
+    }
+    if (info)
+        updateEta(value, info);
+    else if (changed)
+        updateEta(value, nullptr);
 }
 
 void FieldBackend::setFieldSaving(bool saving)
@@ -3544,65 +3558,96 @@ void FieldBackend::setFieldSaveStatus(const QString& text)
     emit fieldSaveStatusChanged();
 }
 
-void FieldBackend::updateEta(double fraction)
+void FieldBackend::updateEta(double fraction, const pwe::SolverProgressInfo* info)
 {
     if (!m_running || !m_etaTimer.isValid())
         return;
-
-    // Решатель при дроблении шага по X продолжает с того же места, но темп
-    // меняется. Прошедшее время продолжает копиться: это время всего прогона,
-    // и в конце оно совпадёт с итогом в сведениях о расчёте. Заново начинается
-    // только оценка остатка — при уменьшении доли или по сообщению о
-    // продолжении с новым шагом.
-    if (fraction + 0.02 < m_etaLastFraction) {
-        m_etaBaseSec = elapsedSeconds();
-        m_etaBaseFraction = fraction;
-        m_etaLastFraction = fraction;
-        m_etaSec = -1.0;
-        m_etaAnchored = true;
-        setEtaText(QString());
-        updateElapsed();
+    // Без структурированных сведений (вызовы setProgress(0/1) из start и
+    // onFinished) оценку не строим — ею управляет ход проходов.
+    if (!info) {
+        if (fraction >= 1.0) {
+            m_etaSec = -1.0;
+            setEtaText(QString());
+        }
         return;
     }
 
-    // По первым процентам оценка слишком шумная: сказываются подготовка
-    // сетки/источника и первые кадры живой карты. После ~2 с фиксируем
-    // начало установившегося темпа и дальше считаем остаток только по
-    // приросту доли от этой точки. Раньше базой оставался t = 0, и
-    // постоянная накладная часть (подготовка, ПМЛ, первые кадры) навсегда
-    // завышала оценку — на короткой трассе до 10–25 %.
+    const double now = elapsedSeconds();
+    // Начало новых проходов и подготовка сетки/источника не должны попадать
+    // в оценку темпа: после ~2 с фиксируем якорь, как и раньше.
     if (!m_etaAnchored) {
-        const double now = elapsedSeconds();
         if (now < 2.0)
             return;
+        m_etaAnchored = true;
         m_etaBaseSec = now;
         m_etaBaseFraction = fraction;
-        m_etaLastFraction = fraction;
-        m_etaAnchored = true;
+    }
+    if (fraction >= 1.0) {
+        m_etaSec = -1.0;
+        setEtaText(QString());
         return;
     }
-    m_etaLastFraction = fraction;
 
-    // Не требуем «заметного» прироста доли: веса прогресса учитывают
-    // стоимость объекта, и вне тяжёлого объекта доля может расти на сотые
-    // процента за минуты. После стартовой привязки достаточно любого
-    // положительного прироста — формула усредняет темп по всему пройденному
-    // участку от m_etaBaseFraction, поэтому отдельные неравномерные шаги
-    // сами по себе не раскачивают оценку.
-    const double deltaFrac = fraction - m_etaBaseFraction;
-    const double passSec = std::max(0.0, elapsedSeconds() - m_etaBaseSec);
-    if (!(deltaFrac > 0.0) || fraction >= 1.0 || !(passSec > 0.0))
+    // Смена прохода: запоминаем фактическую длительность завершённого
+    // прохода. Отражённые проходы (2,3,…) в среднем идут дольше/иначе
+    // первого из-за плотности слоёв-источников; их длительность — лучший
+    // прогноз для будущих отражённых проходов.
+    if (info->passIndex != m_etaPassIndex) {
+        if (m_etaPassIndex > 0) {
+            const double dur = std::max(0.0, now - m_etaPassStartSec);
+            if (dur > 0.5) {
+                m_etaLastPassSec = dur;
+                if (m_etaPassIndex >= 2) {
+                    ++m_etaReflectedCompleted;
+                    m_etaReflectedAvgSec +=
+                        (dur - m_etaReflectedAvgSec) / static_cast<double>(m_etaReflectedCompleted);
+                }
+            }
+        }
+        m_etaPassIndex = info->passIndex;
+        m_etaPassStartSec = now;
+        m_etaPassFraction = info->passFraction;
+        m_etaPassTotalSec = -1.0;
+        m_etaSec = -1.0;
+    }
+    m_etaPassFraction = info->passFraction;
+    const double elapsedInPass = std::max(0.0, now - m_etaPassStartSec);
+
+    // Полная длительность текущего прохода по его собственной доле работы.
+    // Доля прохода теперь взвешена по шагам (включая слои-источники), поэтому
+    // внутри длинного прохода оценка устойчива; сглаживаем её на случай
+    // неравномерных первых шагов.
+    if (info->passFraction >= 0.01 && elapsedInPass >= 1.0) {
+        const double raw = elapsedInPass / info->passFraction;
+        if (std::isfinite(raw) && raw > 0.0) {
+            m_etaPassTotalSec =
+                (m_etaPassTotalSec > 0.0) ? 0.7 * m_etaPassTotalSec + 0.3 * raw : raw;
+        }
+    }
+    double estPassSec = m_etaPassTotalSec;
+    if (!(estPassSec > 0.0)) {
+        if (info->passIndex >= 2 && m_etaReflectedCompleted > 0)
+            estPassSec = m_etaReflectedAvgSec;
+        else if (m_etaLastPassSec > 0.0)
+            estPassSec = m_etaLastPassSec;
+        else
+            estPassSec = elapsedInPass;
+    }
+    if (!(estPassSec > 0.0) || !std::isfinite(estPassSec))
         return;
+    estPassSec = std::max(estPassSec, elapsedInPass);
 
-    const double eta = passSec * (1.0 - fraction) / deltaFrac;
+    const double currentRemain = std::max(0.0, estPassSec - elapsedInPass);
+    const int left = std::max(0, info->estimatedPassesLeft);
+    // Длительность будущего отражённого прохода: для первого прохода своих
+    // отражённых замеров ещё нет, берём длительность текущего; дальше —
+    // среднее уже пройденных отражённых.
+    double futurePassSec = estPassSec;
+    if (info->passIndex >= 2 && m_etaReflectedCompleted > 0)
+        futurePassSec = m_etaReflectedAvgSec;
+    const double eta = currentRemain + static_cast<double>(left) * futurePassSec;
     if (!std::isfinite(eta) || eta < 0.0)
         return;
-
-    // Лёгкое сглаживание (половина веса новому значению): шаги по X идут
-    // неравномерно (SOR на сложном рельефе требует разное число итераций),
-    // но прежний коэффициент 0.2 давал заметное отставание при уменьшении
-    // остатка — на редких вне объекта сообщениях прогрессе (раз в 1 м)
-    // задержка достигала 0.3 с и завышала «Осталось» ещё на 10 %.
     m_etaSec = (m_etaSec < 0.0) ? eta : 0.5 * m_etaSec + 0.5 * eta;
     setEtaText(QStringLiteral("Осталось ~%1").arg(formatEta(m_etaSec)));
 }

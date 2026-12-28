@@ -3450,6 +3450,56 @@ void runObject()
                   "проходов=" + std::to_string(ra.reflectionPassesUsed) + " / " + ra.error);
         }
 
+        // Структурированный прогресс для ETA: сообщает номер прохода, его
+        // собственную долю и оценку числа проходов после текущего. В авто-
+        // режиме до первой нормы отражения закладывается типичный запас, а
+        // на одиночной непрозрачной стенке requestedPasses = 2, поэтому
+        // после прохода 1 остаётся 1, после начала прохода 2 — 0.
+        {
+            SolverConfig infoCfg = cfg;
+            infoCfg.object.reflectionPasses = 0;
+            infoCfg.sliceRanges = {15.0};
+            bool seen1 = false;
+            bool seen2 = false;
+            bool fieldsOk = true;
+            bool passFracOk = true;
+            double lastPf = 0.0;
+            int lastPass = 0;
+            int left1 = -1;
+            int left2 = -1;
+            const SolverResult infoRun = PweSolver().run(
+                infoCfg, nullptr, {}, {}, nullptr, nullptr,
+                [&](const SolverProgressInfo& info, const std::string&) {
+                    if (info.passIndex != lastPass) {
+                        lastPass = info.passIndex;
+                        lastPf = 0.0;
+                    }
+                    if (info.passFraction + 1.0e-12 < lastPf)
+                        passFracOk = false;
+                    lastPf = info.passFraction;
+                    if (info.passFraction < -1.0e-12 || info.passFraction > 1.0 + 1.0e-12)
+                        fieldsOk = false;
+                    if (!info.autoPasses || info.passCount != 2 || info.passIndex < 1 ||
+                        info.passIndex > 2)
+                        fieldsOk = false;
+                    if (info.passIndex == 1) {
+                        seen1 = true;
+                        left1 = info.estimatedPassesLeft;
+                    } else if (info.passIndex == 2) {
+                        seen2 = true;
+                        left2 = info.estimatedPassesLeft;
+                    }
+                });
+            check(infoRun.ok && seen1 && seen2 && fieldsOk && passFracOk && left1 == 1 &&
+                      left2 == 0,
+                  "Отражения: структурированный прогресс сообщает проход и остаток",
+                  "проход1=" + std::to_string(seen1 ? 1 : 0) +
+                      ", проход2=" + std::to_string(seen2 ? 1 : 0) +
+                      ", left1=" + std::to_string(left1) + ", left2=" + std::to_string(left2) +
+                      ", поля=" + std::to_string(fieldsOk ? 1 : 0) +
+                      ", доля=" + std::to_string(passFracOk ? 1 : 0));
+        }
+
         // Доля прогресса взвешена по стоимости проходов: второй проход
         // короче (13 м от источника до начала трассы против 30 м первого) и
         // стоит как обычный метр базовой сетки, поэтому после первого шага

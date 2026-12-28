@@ -317,10 +317,10 @@ private:
 
     void setRunning(bool value);
     void setPaused(bool value);
-    void setProgress(double value);
-    // Пересчитывает оценку остатка по новой доле марша. Вызывается из GUI-
-    // потока вместе с setProgress; таймер запускается в start().
-    void updateEta(double fraction);
+    void setProgress(double value, const pwe::SolverProgressInfo* info = nullptr);
+    // Пересчитывает оценку остатка по сведениям о текущем проходе. Вызывается
+    // из GUI-потока вместе с setProgress; таймер запускается в start().
+    void updateEta(double fraction, const pwe::SolverProgressInfo* info = nullptr);
     void setEtaText(const QString& value);
     // Обновляет счётчик прошедшего времени по тому же таймеру, что и оценка
     // остатка. Вызывается раз в секунду, пока идёт расчёт.
@@ -384,6 +384,17 @@ private:
     // true — начало установившегося темпа уже зафиксировано (после стартовой
     // паузы ~2 с): оценка остатка не включает подготовку сетки и источника.
     bool m_etaAnchored = false;
+    // Оценка остатка по проходам: длительность текущего прохода по его
+    // собственной доле (passFraction) и средняя длительность уже пройденных
+    // отражённых проходов для оценки будущих. В авто-режиме число будущих
+    // проходов заранее неизвестно; его даёт решатель (estimatedPassesLeft).
+    int m_etaPassIndex = 0;
+    double m_etaPassStartSec = 0.0;
+    double m_etaPassFraction = 0.0;
+    double m_etaPassTotalSec = -1.0;
+    double m_etaLastPassSec = 0.0;
+    double m_etaReflectedAvgSec = 0.0;
+    int m_etaReflectedCompleted = 0;
     QString m_etaText;
     // Счётчик прошедшего времени: тикает раз в секунду, пока идёт расчёт.
     QTimer m_clockTimer;

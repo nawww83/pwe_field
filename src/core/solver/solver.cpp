@@ -104,7 +104,8 @@ struct SourceLayer {
 
 SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* cancel,
                             const ProgressFn& progress, const LiveFn& live,
-                            const std::atomic_bool* pause, std::atomic<double>* currentX) const
+                            const std::atomic_bool* pause, std::atomic<double>* currentX,
+                            const ProgressInfoFn& progressInfo) const
 {
     SolverResult res;
     const auto tStart = std::chrono::steady_clock::now();
@@ -642,6 +643,38 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
         std::vector<SourceLayer>* passNextSources = nullptr;
         const std::vector<SourceLayer>* passInjLayers = nullptr;
         size_t passInjIdx = 0;
+        // Куски и накопленная вычислительная работа текущего прохода в его
+        // локальной координате s. В проходе 1 это pass1WorkCuts/Cum; в
+        // отражённых проходах к границам объектов добавляются координаты
+        // впрыска слоёв-источников: каждый слой заставляет марш сделать
+        // отдельный шаг по X, поэтому стоимость прохода растёт с числом
+        // слоёв, а не только с длиной трассы. По этой же шкале считается
+        // доля текущего прохода passFraction (для оценки остатка времени).
+        std::vector<double> passWorkCuts;
+        std::vector<double> passWorkCum;
+        // Оценка числа проходов после текущего в авто-режиме. До получения
+        // первой нормы отражения (после прохода 2) считаем, что впереди ещё
+        // пара типичных проходов; дальше оценка уточняется по спаду нормы.
+        int autoEstimatedLeft = 2;
+        double autoPrevRatio = 0.0;
+        auto emitProgress = [&](double fraction, const std::string& message, double passFraction) {
+            const double f = std::clamp(fraction, 0.0, 1.0);
+            const double pf = std::clamp(passFraction, 0.0, 1.0);
+            if (progress)
+                progress(f, message);
+            if (progressInfo) {
+                SolverProgressInfo info;
+                info.fraction = f;
+                info.passIndex = passIndex;
+                info.passCount = requestedPasses;
+                info.autoPasses = autoPasses;
+                info.passFraction = pf;
+                const int left = autoPasses ? autoEstimatedLeft : requestedPasses - passIndex;
+                info.estimatedPassesLeft =
+                    std::clamp(left, 0, std::max(0, requestedPasses - passIndex));
+                progressInfo(info, message);
+            }
+        };
         // Объекты для шага SOR в текущем проходе. В прямом проходе это все
         // включённые объекты. В отражённых проходах (2 и 3) объекты для поля
         // прозрачны: источник стоит у их поверхности, и маска/объёмный член
@@ -656,15 +689,32 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
         auto passPhysX = [&](double s) {
             return passBackward ? (cfg.xMax - s) : s;
         };
-        // Доля текущего прохода в его собственном времени: в первом проходе
-        // она взвешена по objectMarchWorkFactor (вход в тоннель и шаг в
-        // диэлектрике), в отражённых проходах идёт по длине базовой сетки.
+        // Доля текущего прохода по его вычислительной стоимости. В первом
+        // проходе — интеграл objectMarchWorkFactor, в отражённых — та же
+        // шкала с учётом шагов-границ на впрыске слоёв-источников.
         auto passLocalFraction = [&](int idx, double localX) {
             if (idx == 1)
                 return pass1WorkFraction(localX);
-            return (passSEnd > passSStart)
-                       ? std::clamp((localX - passSStart) / (passSEnd - passSStart), 0.0, 1.0)
-                       : 1.0;
+            if (passWorkCuts.size() < 2)
+                return (passSEnd > passSStart)
+                           ? std::clamp((localX - passSStart) / (passSEnd - passSStart), 0.0, 1.0)
+                           : 1.0;
+            const double total = passWorkCum.back();
+            if (!(total > 0.0))
+                return 0.0;
+            const double x = std::clamp(localX, passWorkCuts.front(), passWorkCuts.back());
+            const auto it = std::upper_bound(passWorkCuts.begin(), passWorkCuts.end(), x);
+            const size_t hi = static_cast<size_t>(it - passWorkCuts.begin());
+            if (hi == 0)
+                return 0.0;
+            if (hi >= passWorkCuts.size())
+                return 1.0;
+            const size_t lo = hi - 1;
+            const double a = passWorkCuts[lo];
+            const double b = passWorkCuts[hi];
+            const double inner = (b > a) ? std::clamp((x - a) / (b - a), 0.0, 1.0) : 0.0;
+            const double done = passWorkCum[lo] + inner * (passWorkCum[hi] - passWorkCum[lo]);
+            return std::clamp(done / total, 0.0, 1.0);
         };
         // Накопленное комплексное поле на каждой запрошенной дальности
         // (базовая сетка): сумма вкладов всех проходов.
@@ -1872,7 +1922,7 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                     }
                 }
 
-                if (progress) {
+                if (progress || progressInfo) {
                     // Динамический вес кадров живой карты: измеряем темп
                     // не-живых шагов на единицу статической работы и
                     // переводим потраченное/оставшееся время кадров в те же
@@ -1898,7 +1948,9 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                             }
                         }
                     }
-                    char note[192];
+                    char note[224];
+                    const double avgIter = (steps > 0) ? totalIterations / steps : 0.0;
+                    const double localFrac = passLocalFraction(passIndex, x);
                     if (!multiPass) {
                         double fraction = pass1WorkFraction(x);
                         if (liveWorkTotal > 0.0 || liveWorkNow > 0.0) {
@@ -1906,10 +1958,10 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                             const double total = passWeight[1] + liveWorkTotal;
                             fraction = (wDone1 + liveWorkNow) / std::max(total, 1.0e-12);
                         }
-                        std::snprintf(note, sizeof(note), "Марш по X: %d м, поле %.1f дБ",
-                                      static_cast<int>(std::lround(x)),
-                                      20.0 * std::log10(std::max(maxAbs, 1.0e-30)));
-                        progress(std::clamp(fraction, 0.0, 1.0), note);
+                        std::snprintf(note, sizeof(note),
+                                      "Марш по X: %.1f м, поле %.1f дБ, ср. %.0f итер./шаг", x,
+                                      20.0 * std::log10(std::max(maxAbs, 1.0e-30)), avgIter);
+                        emitProgress(fraction, note, localFrac);
                     } else {
                         double fraction;
                         if (passIndex == 1 && (liveWorkTotal > 0.0 || liveWorkNow > 0.0)) {
@@ -1917,20 +1969,21 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                             const double total = totalPassWeight + liveWorkTotal;
                             fraction = (wDone1 + liveWorkNow) / std::max(total, 1.0e-12);
                         } else {
-                            const double localFrac = passLocalFraction(passIndex, x);
                             fraction = weightedFraction(passIndex, localFrac);
                         }
                         const double xNote = passPhysX(x);
                         if (autoPasses)
-                            std::snprintf(note, sizeof(note), "Проход %d/авто: %d м, поле %.1f дБ",
-                                          passIndex, static_cast<int>(std::lround(xNote)),
-                                          20.0 * std::log10(std::max(maxAbs, 1.0e-30)));
+                            std::snprintf(
+                                note, sizeof(note),
+                                "Проход %d/авто: %.1f м, поле %.1f дБ, ср. %.0f итер./шаг",
+                                passIndex, xNote, 20.0 * std::log10(std::max(maxAbs, 1.0e-30)),
+                                avgIter);
                         else
-                            std::snprintf(note, sizeof(note), "Проход %d/%d: %d м, поле %.1f дБ",
-                                          passIndex, requestedPasses,
-                                          static_cast<int>(std::lround(xNote)),
-                                          20.0 * std::log10(std::max(maxAbs, 1.0e-30)));
-                        progress(std::clamp(fraction, 0.0, 1.0), note);
+                            std::snprintf(note, sizeof(note),
+                                          "Проход %d/%d: %.1f м, поле %.1f дБ, ср. %.0f итер./шаг",
+                                          passIndex, requestedPasses, xNote,
+                                          20.0 * std::log10(std::max(maxAbs, 1.0e-30)), avgIter);
+                        emitProgress(fraction, note, localFrac);
                     }
                 }
             }
@@ -2044,6 +2097,88 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                     }
                 }
             }
+            // Стоимость отражённого прохода по участкам: каждая точка
+            // впрыска слоя-источника заставляет марш сделать отдельный шаг,
+            // даже если соседние слои стоят ближе фазового лимита dx. Без
+            // этого веса проходы 2…N с тысячами слоёв выглядели в прогрессе
+            // в разы дешевле реального времени и ETA уезжала на десятки
+            // минут. Первый проход уже взвешен своим pass1WorkCum.
+            if (passIndex > 1) {
+                passWorkCuts.clear();
+                passWorkCum.clear();
+                std::vector<double> cuts;
+                cuts.reserve(2 + 2 * objects.size() + (passInjLayers ? passInjLayers->size() : 0));
+                cuts.push_back(passSStart);
+                cuts.push_back(passSEnd);
+                for (const ObjectGeometry& o : objects) {
+                    if (!o.enabled)
+                        continue;
+                    double a = passBackward ? (cfg.xMax - o.maxX) : o.minX;
+                    double b = passBackward ? (cfg.xMax - o.minX) : o.maxX;
+                    a = std::clamp(a, passSStart, passSEnd);
+                    b = std::clamp(b, passSStart, passSEnd);
+                    if (a > passSStart + epsX && a < passSEnd - epsX)
+                        cuts.push_back(a);
+                    if (b > passSStart + epsX && b < passSEnd - epsX)
+                        cuts.push_back(b);
+                }
+                if (passInjLayers) {
+                    for (const SourceLayer& layer : *passInjLayers) {
+                        const double s = layer.injectS;
+                        if (s > passSStart + epsX && s < passSEnd - epsX)
+                            cuts.push_back(s);
+                    }
+                }
+                std::sort(cuts.begin(), cuts.end());
+                cuts.erase(
+                    std::unique(cuts.begin(), cuts.end(),
+                                [](double a, double b) { return std::abs(a - b) < 1.0e-12; }),
+                    cuts.end());
+                passWorkCuts = cuts;
+                passWorkCum.assign(cuts.size(), 0.0);
+                const auto reflectedStepLimit = [&](double xPhys) {
+                    double lim = cfg.dx;
+                    for (const ObjectGeometry& o : objects) {
+                        if (!o.enabled || o.opaque || !(std::norm(o.n2minus1) > 0.0))
+                            continue;
+                        if (xPhys < o.minX - 1.0e-9 || xPhys > o.maxX + 1.0e-9)
+                            continue;
+                        lim = std::min(
+                            lim, objectAxialStepLimit(o, res.wavelength, cfg.grid.qualityDiv));
+                    }
+                    if (multiPass) {
+                        for (const ObjectGeometry& o : objects) {
+                            if (!o.enabled || !objectNeedsPass(o, passIndex))
+                                continue;
+                            if (xPhys < o.minX - 1.0e-9 || xPhys > o.maxX + 1.0e-9)
+                                continue;
+                            const double radius = objectCurvatureRadiusAlongX(o);
+                            if (!std::isfinite(radius) || !(radius > 0.0))
+                                continue;
+                            double stepCurv = radius * (1.0 - std::cos(0.22));
+                            stepCurv = std::max(stepCurv, res.wavelength / 30.0);
+                            lim = std::min(lim, stepCurv);
+                        }
+                    }
+                    return std::max(lim, 1.0e-12);
+                };
+                for (size_t k = 1; k < passWorkCuts.size(); ++k) {
+                    const double a = passWorkCuts[k - 1];
+                    const double b = passWorkCuts[k];
+                    const double length = b - a;
+                    double work = 0.0;
+                    if (length > 0.0) {
+                        const double xPhys = passPhysX(0.5 * (a + b));
+                        const double stepLimit = reflectedStepLimit(xPhys);
+                        const double factor =
+                            objectMarchWorkFactor(objects, xPhys, res.wavelength, cfg.dx, 1.0,
+                                                  multiPass, cfg.grid.qualityDiv);
+                        work = std::max(length, stepLimit) * factor;
+                    }
+                    passWorkCum[k] = passWorkCum[k - 1] + work;
+                }
+            }
+
             x = passSStart;
             publishX(passPhysX(x));
             steps = 0;
@@ -2098,6 +2233,30 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
             if (passAdaptive && !fineActive && x <= passSStart + epsX && insidePassObject(x))
                 switchToFine();
 
+            // Начало прохода — отдельная строка журнала: между «проход N
+            // завершён» и первым «Прогресс ...» следующего прохода может
+            // пройти заметное время (сортировка источников, марш внутри
+            // диэлектрика до первого изменения доли прогресса), и без неё
+            // журнал выглядит так, будто расчёт завис.
+            {
+                std::ostringstream os;
+                os << "Решатель: проход " << passIndex;
+                if (autoPasses)
+                    os << " (авто)";
+                else if (requestedPasses > 1)
+                    os << "/" << requestedPasses;
+                os << " начат: " << (passBackward ? "обратный" : "прямой") << ", x "
+                   << passPhysX(passSStart) << " → " << passPhysX(passSEnd) << " м";
+                if (passInjLayers) {
+                    size_t points = 0;
+                    for (const SourceLayer& layer : *passInjLayers)
+                        points += layer.entries.size();
+                    os << "; слоёв-источников=" << passInjLayers->size() << " (точек=" << points
+                       << ")";
+                }
+                pwe::logging::event(os.str());
+            }
+
             // Живая карта строится только в прямом первом проходе. Считаем
             // полное число кадров и время прохода, чтобы доля прогресса
             // включала их реальную стоимость, а не только шаги SOR.
@@ -2151,7 +2310,7 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                 fieldFailures = 0;
                 maxFieldSeen = 0.0;
 
-                if (progress) {
+                if (progress || progressInfo) {
                     char note[192];
                     if (!multiPass) {
                         std::snprintf(note, sizeof(note),
@@ -2168,7 +2327,7 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                             "Проход %d/%d: шаг по X уменьшен до %.3f м, продолжаю с %.1f м",
                             passIndex, requestedPasses, res.effectiveDx, failedAt);
                     }
-                    progress(std::clamp(failedFraction, 0.0, 1.0), note);
+                    emitProgress(failedFraction, note, failedLocalFrac);
                 }
             }
 
@@ -2225,8 +2384,7 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                         for (int k = 2; k <= requestedPasses; ++k)
                             passWeight[static_cast<size_t>(k)] = 0.0;
                         refreshTotalPassWeight();
-                        if (progress)
-                            progress(1.0, "Отражения: источников не возникло");
+                        emitProgress(1.0, "Отражения: источников не возникло", 1.0);
                     } else {
                         std::ostringstream skip;
                         skip << "Решатель: источников следующего отражения не возникло; проход "
@@ -2237,14 +2395,12 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                         for (int k = passIndex + 1; k <= requestedPasses; ++k)
                             passWeight[static_cast<size_t>(k)] = 0.0;
                         refreshTotalPassWeight();
-                        if (progress) {
-                            if (autoPasses)
-                                progress(1.0, "Авто: источников отражения больше нет");
-                            else if (passIndex == 2 && requestedPasses == 3)
-                                progress(1.0, "Повторное отражение: источников не возникло");
-                            else
-                                progress(1.0, "Отражения: источников не возникло");
-                        }
+                        if (autoPasses)
+                            emitProgress(1.0, "Авто: источников отражения больше нет", 1.0);
+                        else if (passIndex == 2 && requestedPasses == 3)
+                            emitProgress(1.0, "Повторное отражение: источников не возникло", 1.0);
+                        else
+                            emitProgress(1.0, "Отражения: источников не возникло", 1.0);
                     }
                     break;
                 }
@@ -2264,10 +2420,31 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                         for (int k = passIndex + 1; k <= requestedPasses; ++k)
                             passWeight[static_cast<size_t>(k)] = 0.0;
                         refreshTotalPassWeight();
-                        if (progress)
-                            progress(1.0, "Авто: отражения сошлись");
+                        autoEstimatedLeft = 0;
+                        emitProgress(1.0, "Авто: отражения сошлись", 1.0);
                         break;
                     }
+                    // Оценка числа оставшихся проходов по спаду нормы
+                    // источников. После прохода 2 спада ещё не с чем
+                    // сравнить, поэтому берём типичный шаг ~0,25; дальше
+                    // отношение соседних норм уточняется по факту. Это
+                    // только подсказка для ETA: расчёт по-прежнему идёт до
+                    // порога 2 % или предела проходов.
+                    double q = 0.25;
+                    if (autoPrevRatio > 0.0 && ratio > 0.0) {
+                        q = std::clamp(ratio / autoPrevRatio, 0.05, 0.95);
+                    }
+                    int m = 1;
+                    if (ratio > kAutoReflectionNormRatio) {
+                        const double v = std::log(kAutoReflectionNormRatio / ratio) / std::log(q);
+                        m = std::max(1, static_cast<int>(std::ceil(v - 1.0e-12)));
+                    }
+                    const int remainingPasses = std::max(0, requestedPasses - passIndex);
+                    m = std::clamp(m, 1, std::max(1, remainingPasses));
+                    // m — сколько ещё проходов включая ближайший; после
+                    // ближайшего останется m - 1.
+                    autoEstimatedLeft = std::max(0, m - 1);
+                    autoPrevRatio = ratio;
                 }
                 if (autoPasses && passIndex == requestedPasses) {
                     std::ostringstream cap;
