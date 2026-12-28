@@ -88,13 +88,16 @@ using namespace detail;
 
 namespace {
 
-// Слой источников отражённого прохода: поле на базовой сетке, которое
-// добавляется к полю следующего прохода в локальной координате injectS
-// (локальная координата следующего прохода: для обратного — xMax − x,
-// для прямого — x).
+// Слой источников отражённого прохода: разреженное поле на базовой сетке,
+// которое добавляется к полю следующего прохода в локальной координате
+// injectS (локальная координата следующего прохода: для обратного — xMax − x,
+// для прямого — x). Источник рождается на границе объекта, поэтому после
+// понижения сетки ненулевых точек остаются сотни, а не ny·nz: плотный массив
+// на каждый шаг марша внутри крупного объекта (тоннель под углом, МКД) давал
+// гигабайты памяти уже на первом проходе.
 struct SourceLayer {
     double injectS = 0.0;
-    std::vector<Complex> field;
+    std::vector<std::pair<size_t, Complex>> entries;
 };
 
 } // namespace
@@ -627,8 +630,8 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
         auto sourceLayersNorm = [](const std::vector<SourceLayer>& layers) {
             double sum = 0.0;
             for (const SourceLayer& layer : layers)
-                for (const Complex& v : layer.field)
-                    sum += std::norm(v);
+                for (const std::pair<size_t, Complex>& e : layer.entries)
+                    sum += std::norm(e.second);
             return std::sqrt(sum);
         };
         int passIndex = 1;
@@ -985,36 +988,50 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
             };
 
             // Впрыск источников отражённого прохода в текущей локальной
-            // координате: слои приходят с базовой сетки, при активной
-            // уточнённой — переносятся на неё спектрально.
+            // координате: слои разреженные, собираются в переиспользуемый
+            // плотный буфер; сглаживание линейно, поэтому все слои,
+            // попавшие на один узел, сглаживаются один раз.
+            std::vector<Complex> injectBase(static_cast<size_t>(baseBlock.ny) *
+                                                static_cast<size_t>(baseBlock.nz),
+                                            Complex(0.0, 0.0));
+            std::vector<Complex> injectFine;
             auto injectAtCurrent = [&]() {
                 if (!multiPass || !passInjLayers)
                     return;
                 if (passInjIdx < passInjLayers->size() &&
                     (*passInjLayers)[passInjIdx].injectS <= x + epsX)
                     flushWideAngle();
+                bool any = false;
                 while (passInjIdx < passInjLayers->size() &&
                        (*passInjLayers)[passInjIdx].injectS <= x + epsX) {
+                    if (!any) {
+                        std::fill(injectBase.begin(), injectBase.end(), Complex(0.0, 0.0));
+                        any = true;
+                    }
                     const SourceLayer& layer = (*passInjLayers)[passInjIdx];
-                    const std::vector<Complex>& baseSrc = layer.field;
-                    if (fineActive) {
-                        std::vector<Complex> fineSrc;
-                        resampleGridField(baseSrc, baseBlock.ny, baseBlock.nz, fineSrc,
-                                          fineBlock.ny, fineBlock.nz, std::max(1, liveWorkers()));
-                        zeroFieldEdges(fineSrc, fineBlock.ny, fineBlock.nz);
-                        for (size_t i = 0; i < u.size(); ++i)
-                            u[i] += fineSrc[i];
-                    } else {
-                        for (size_t i = 0; i < u.size(); ++i)
-                            u[i] += baseSrc[i];
-                    }
-                    for (size_t i = 0; i < baseCurr.size(); ++i)
-                        baseCurr[i] += baseSrc[i];
-                    if (x <= passSStart + epsX) {
-                        for (size_t i = 0; i < basePrev.size(); ++i)
-                            basePrev[i] += baseSrc[i];
-                    }
+                    for (const std::pair<size_t, Complex>& e : layer.entries)
+                        injectBase[e.first] += e.second;
                     ++passInjIdx;
+                }
+                if (!any)
+                    return;
+                smoothSourceField(injectBase, baseBlock.ny, baseBlock.nz);
+                zeroFieldEdges(injectBase, baseBlock.ny, baseBlock.nz);
+                if (fineActive) {
+                    resampleGridField(injectBase, baseBlock.ny, baseBlock.nz, injectFine,
+                                      fineBlock.ny, fineBlock.nz, std::max(1, liveWorkers()));
+                    zeroFieldEdges(injectFine, fineBlock.ny, fineBlock.nz);
+                    for (size_t i = 0; i < u.size(); ++i)
+                        u[i] += injectFine[i];
+                } else {
+                    for (size_t i = 0; i < u.size(); ++i)
+                        u[i] += injectBase[i];
+                }
+                for (size_t i = 0; i < baseCurr.size(); ++i)
+                    baseCurr[i] += injectBase[i];
+                if (x <= passSStart + epsX) {
+                    for (size_t i = 0; i < basePrev.size(); ++i)
+                        basePrev[i] += injectBase[i];
                 }
             };
 
@@ -1417,6 +1434,7 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                         const double xLayerPhys =
                             binWeight[b] > 0.0 ? binXWeight[b] / binWeight[b] : middle;
                         layer.injectS = passBackward ? xLayerPhys : (cfg.xMax - xLayerPhys);
+                        std::vector<Complex> dense;
                         if (wideReflectCorr) {
                             // Поле в точке границы внутри шага получаем
                             // широкоугольным переносом поля узла на расстояние
@@ -1444,10 +1462,9 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                                 srcField[i] = (*inc)[i] * srcSub[b][i];
                             if (stepOnFine) {
                                 downsampleSourceConservative(srcField, fineBlock.ny, fineBlock.nz,
-                                                             layer.field, baseBlock.ny,
-                                                             baseBlock.nz);
+                                                             dense, baseBlock.ny, baseBlock.nz);
                             } else {
-                                layer.field = std::move(srcField);
+                                dense = std::move(srcField);
                             }
                         } else if (stepOnFine) {
                             // Источник с тонкой границы объекта переносим
@@ -1455,13 +1472,16 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                             // спектральное обрезание давало звон Гиббса по
                             // всей плоскости на уровне −40…−50 дБ.
                             downsampleSourceConservative(srcSub[b], fineBlock.ny, fineBlock.nz,
-                                                         layer.field, baseBlock.ny, baseBlock.nz);
+                                                         dense, baseBlock.ny, baseBlock.nz);
                         } else {
-                            layer.field = std::move(srcSub[b]);
+                            dense = std::move(srcSub[b]);
                         }
-                        smoothSourceField(layer.field, baseBlock.ny, baseBlock.nz);
-                        zeroFieldEdges(layer.field, baseBlock.ny, baseBlock.nz);
-                        passNextSources->push_back(std::move(layer));
+                        for (size_t i = 0; i < dense.size(); ++i) {
+                            if (std::norm(dense[i]) > 0.0)
+                                layer.entries.emplace_back(i, dense[i]);
+                        }
+                        if (!layer.entries.empty())
+                            passNextSources->push_back(std::move(layer));
                     }
                 }
 
@@ -1635,22 +1655,29 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                         const double xLayerPhys =
                             binWeight[ub] > 0.0 ? binXWeight[ub] / binWeight[ub] : middle;
                         layer.injectS = passBackward ? xLayerPhys : (cfg.xMax - xLayerPhys);
-                        std::vector<Complex> srcField(cells);
+                        std::vector<Complex> dense;
                         if (wideReflectCorr) {
+                            std::vector<Complex> srcField(cells);
                             for (size_t i = 0; i < cells; ++i)
                                 srcField[i] = (*inc)[i] * srcSub[ub][i];
+                            if (stepOnFine) {
+                                downsampleSourceConservative(srcField, fineBlock.ny, fineBlock.nz,
+                                                             dense, baseBlock.ny, baseBlock.nz);
+                            } else {
+                                dense = std::move(srcField);
+                            }
+                        } else if (stepOnFine) {
+                            downsampleSourceConservative(srcSub[ub], fineBlock.ny, fineBlock.nz,
+                                                         dense, baseBlock.ny, baseBlock.nz);
                         } else {
-                            srcField = std::move(srcSub[ub]);
+                            dense = std::move(srcSub[ub]);
                         }
-                        if (stepOnFine) {
-                            downsampleSourceConservative(srcField, fineBlock.ny, fineBlock.nz,
-                                                         layer.field, baseBlock.ny, baseBlock.nz);
-                        } else {
-                            layer.field = std::move(srcField);
+                        for (size_t i = 0; i < dense.size(); ++i) {
+                            if (std::norm(dense[i]) > 0.0)
+                                layer.entries.emplace_back(i, dense[i]);
                         }
-                        smoothSourceField(layer.field, baseBlock.ny, baseBlock.nz);
-                        zeroFieldEdges(layer.field, baseBlock.ny, baseBlock.nz);
-                        passNextSources->push_back(std::move(layer));
+                        if (!layer.entries.empty())
+                            passNextSources->push_back(std::move(layer));
                     }
                 }
 
