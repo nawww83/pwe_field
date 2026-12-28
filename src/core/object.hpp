@@ -222,6 +222,17 @@ ObjectCellSample objectCellSample(const ObjectGeometry& g, double x, double y, d
 bool objectMaterialAt(const ObjectGeometry& g, double x, double y, double z, double terrainH,
                       Complex& n2minus1, bool& opaque);
 
+// Класс материала объекта в точке для визуализации сечения: вне объекта,
+// основной материал (бетон/диэлектрик/непрозрачная маска) или оконное стекло
+// МКД. Позволяет рисовать бетон и окна разными стилями на 2D-срезе.
+enum class ObjectMaterialClass {
+    Outside = 0,
+    Main = 1,
+    Glass = 2
+};
+ObjectMaterialClass objectMaterialClassAt(const ObjectGeometry& g, double x, double y, double z,
+                                          double terrainH);
+
 // Интервалы по X, на которых луч (y, z) при фиксированной высоте рельефа
 // terrainH находится внутри объекта. Интервалы упорядочены по возрастанию X и
 // не пересекаются. Нужны для привязки источника отражения к реальной границе

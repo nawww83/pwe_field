@@ -3229,6 +3229,80 @@ int main(int argc, char* argv[])
         }
     }
 
+    // Сечение МКД через фасад: бетон и стекло окон дают отдельные контуры,
+    // чтобы 2D-карта показывала вырезы под окна, а не сплошную стену.
+    {
+        QVariantMap tp;
+        tp[QStringLiteral("ny")] = 64;
+        tp[QStringLiteral("nz")] = 64;
+        tp[QStringLiteral("dy")] = 0.5;
+        tp[QStringLiteral("dz")] = 0.5;
+        tp[QStringLiteral("frequencyMHz")] = 1000.0;
+        tp[QStringLiteral("xMax")] = 20.0;
+        tp[QStringLiteral("dx")] = 2.0;
+        tp[QStringLiteral("antennaHeight")] = 8.0;
+        tp[QStringLiteral("beamWidthYDeg")] = 10.0;
+        tp[QStringLiteral("beamWidthZDeg")] = 10.0;
+        tp[QStringLiteral("terrainKind")] = QStringLiteral("flat");
+        tp[QStringLiteral("pmlWidth")] = 8;
+        tp[QStringLiteral("slices")] = QStringLiteral("7.65");
+        tp[QStringLiteral("mode")] = QStringLiteral("attenuation");
+        tp[QStringLiteral("liveMap")] = 0;
+        tp[QStringLiteral("sorMaxIter")] = 30;
+        tp[QStringLiteral("sorTol")] = 1.0e-4;
+
+        QVariantMap tower;
+        tower[QStringLiteral("enabled")] = true;
+        tower[QStringLiteral("shape")] = QStringLiteral("tower");
+        tower[QStringLiteral("centerX")] = 10.0;
+        tower[QStringLiteral("centerY")] = 0.0;
+        tower[QStringLiteral("baseZ")] = 0.0;
+        tower[QStringLiteral("sizeX")] = 5.0;
+        tower[QStringLiteral("sizeY")] = 4.0;
+        tower[QStringLiteral("floors")] = 1;
+        tower[QStringLiteral("ceilingHeight")] = 3.0;
+        tower[QStringLiteral("wallThickness")] = 0.3;
+        tower[QStringLiteral("glazing")] = QStringLiteral("double");
+        tower[QStringLiteral("windowWalls")] = 1;
+        tower[QStringLiteral("epsR")] = 2.0;
+        tower[QStringLiteral("sigma")] = 0.0;
+        tower[QStringLiteral("opaque")] = false;
+        tower[QStringLiteral("reflectionPasses")] = 1;
+        tp[QStringLiteral("objects")] = QVariantList{tower};
+
+        FieldBackend towerBackend;
+        const bool ran = runBackend(towerBackend, tp);
+        const QVariantList objs =
+            towerBackend.sliceData().value(QStringLiteral("objects")).toList();
+        bool splitOk = false;
+        if (!objs.isEmpty()) {
+            const QVariantMap om = objs.first().toMap();
+            const QVariantList cs = om.value(QStringLiteral("contours")).toList();
+            const QVariantList gs = om.value(QStringLiteral("glassContours")).toList();
+            splitOk = om.value(QStringLiteral("shape")).toString() == QStringLiteral("tower") &&
+                      !cs.isEmpty() && !gs.isEmpty();
+        }
+        const QString fieldPath =
+            QDir::temp().filePath(QStringLiteral("pwe_field_tower_slice.pwefield"));
+        const QVariantMap saved = towerBackend.saveField(fieldPath);
+        FieldBackend restoredTower;
+        const QVariantMap loaded = restoredTower.loadField(fieldPath);
+        const QVariantList loadedObjs =
+            restoredTower.sliceData().value(QStringLiteral("objects")).toList();
+        const bool glassRoundtrip =
+            saved.value(QStringLiteral("ok")).toBool() &&
+            loaded.value(QStringLiteral("ok")).toBool() && !loadedObjs.isEmpty() &&
+            !loadedObjs.first().toMap().value(QStringLiteral("glassContours")).toList().isEmpty();
+        QFile::remove(fieldPath);
+        if (!ran || !splitOk || !glassRoundtrip) {
+            std::cout << "objects: FAIL контуры МКД: ran=" << ran << ", split=" << splitOk
+                      << ", file=" << glassRoundtrip << "\n";
+            ++failures;
+        } else {
+            std::cout << "objects: МКД — бетон и окна разделены на срезе и в файле поля\n";
+        }
+    }
+
     // Файл высот использовался основным прогоном (рельеф из файла): не
     // оставляем его в %TEMP%.
     if (!heightFile.isEmpty())

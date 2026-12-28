@@ -118,6 +118,9 @@ private:
         QString title;
         bool opaque = false;
         QVector<ObjectContour> contours;
+        // Оконное стекло МКД «свечка» на срезе: рисуется отдельно от бетона,
+        // чтобы на фасадной плоскости были видны оконные проёмы/стёкла.
+        QVector<ObjectContour> glassContours;
     };
 
     QVariantMap m_slice;

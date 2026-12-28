@@ -303,39 +303,39 @@ bool towerWindowAt(const ObjectGeometry& g, int facade, int floor, double along,
     return offset >= -1.0e-9 && offset <= row.winW + 1.0e-9;
 }
 
-// Материал МКД в точке: стены/перекрытия — основной материал объекта,
-// окна — эквивалентный стеклянный слой, внутренние помещения — воздух.
-bool towerMaterialAt(const ObjectGeometry& g, double x, double y, double z, double terrainH,
-                     Complex& n2minus1, bool& opaque)
+// Материал МКД в точке: 0 — воздух, 1 — стены/перекрытия, 2 — окно
+// (эквивалентный стеклянный слой). Заполняет оптические свойства материала.
+int towerMaterialClassAt(const ObjectGeometry& g, double x, double y, double z, double terrainH,
+                         Complex& n2minus1, bool& opaque)
 {
     if (!g.enabled || g.shape != ObjectShape::Tower)
-        return false;
+        return 0;
     const double bottom = g.terrainFoundation ? (terrainH + g.terrainGapM) : g.zBase;
     if (z < bottom - 1.0e-9 || z > g.zTop + 1.0e-9)
-        return false;
+        return 0;
 
     const double du = x - g.centerX;
     const double dv = y - g.centerY;
     const double u = g.cosYaw * du + g.sinYaw * dv;
     const double v = -g.sinYaw * du + g.cosYaw * dv;
     if (std::abs(u) > g.halfX + 1.0e-9 || std::abs(v) > g.halfY + 1.0e-9)
-        return false;
+        return 0;
 
     const double zRel = z - g.zBase;
     // Горизонтальные плиты полов, перекрытий и кровли.
     if (towerSlabAt(g, zRel)) {
         n2minus1 = g.n2minus1;
         opaque = g.opaque;
-        return true;
+        return 1;
     }
 
     const double t = g.wallThickness;
     if (!(t > 0.0))
-        return false;
+        return 0;
     const bool frontBack = std::abs(u) >= g.halfX - t - 1.0e-9;
     const bool side = std::abs(v) >= g.halfY - t - 1.0e-9;
     if (!frontBack && !side)
-        return false;
+        return 0;
 
     int facade = 0;
     double along = 0.0;
@@ -353,12 +353,20 @@ bool towerMaterialAt(const ObjectGeometry& g, double x, double y, double z, doub
         if (floor >= 0 && floor < g.floors && towerWindowAt(g, facade, floor, along, zRel)) {
             n2minus1 = g.glassN2minus1;
             opaque = g.opaque;
-            return true;
+            return 2;
         }
     }
     n2minus1 = g.n2minus1;
     opaque = g.opaque;
-    return true;
+    return 1;
+}
+
+// Материал МКД в точке: стены/перекрытия — основной материал объекта,
+// окна — эквивалентный стеклянный слой, внутренние помещения — воздух.
+bool towerMaterialAt(const ObjectGeometry& g, double x, double y, double z, double terrainH,
+                     Complex& n2minus1, bool& opaque)
+{
+    return towerMaterialClassAt(g, x, y, z, terrainH, n2minus1, opaque) != 0;
 }
 
 } // namespace
@@ -567,6 +575,27 @@ bool objectMaterialAt(const ObjectGeometry& g, double x, double y, double z, dou
     n2minus1 = g.n2minus1;
     opaque = g.opaque;
     return true;
+}
+
+ObjectMaterialClass objectMaterialClassAt(const ObjectGeometry& g, double x, double y, double z,
+                                          double terrainH)
+{
+    if (!g.enabled)
+        return ObjectMaterialClass::Outside;
+    if (g.shape == ObjectShape::Tower) {
+        Complex n2;
+        bool opaque = false;
+        const int cls = towerMaterialClassAt(g, x, y, z, terrainH, n2, opaque);
+        if (cls == 2)
+            return ObjectMaterialClass::Glass;
+        if (cls == 1)
+            return ObjectMaterialClass::Main;
+        return ObjectMaterialClass::Outside;
+    }
+    // Для простых форм материал один; проверка входит в объект по обычной
+    // геометрии. Точка на самой границе тоже считается материалом.
+    return objectContains(g, x, y, z, terrainH) ? ObjectMaterialClass::Main
+                                                : ObjectMaterialClass::Outside;
 }
 
 namespace {

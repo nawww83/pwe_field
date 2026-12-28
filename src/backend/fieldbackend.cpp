@@ -241,227 +241,240 @@ QVariantList buildSliceObjectContours(const pwe::FieldSlice& slice, const pwe::S
         if (nY <= 1 || nZ <= 1)
             continue;
 
-        auto insideAt = [&](double y, double zp) {
-            const double h = terrainAtY(y);
-            return pwe::objectContains(g, slice.x, y, h + zp, h);
-        };
+        // Ищем контуры отдельно для каждого класса материала: у МКД
+        // «свечка» бетон стен/перекрытий и стекло окон — разные материалы.
+        // Основной контур рисуется штриховкой, окна — отдельным стилем,
+        // поэтому на срезе через фасад видны вырезы под окна.
+        auto buildClassContours = [&](pwe::ObjectMaterialClass targetClass) {
+            auto insideAt = [&](double y, double zp) {
+                const double h = terrainAtY(y);
+                return pwe::objectMaterialClassAt(g, slice.x, y, h + zp, h) == targetClass;
+            };
 
-        const int stride = nZ + 1;
-        auto maskAt = [&](int iy, int iz) {
-            return ((iy * stride) + iz);
-        };
-        std::vector<quint8> mask(static_cast<size_t>(nY + 1) * static_cast<size_t>(nZ + 1), 0);
-        bool anyInside = false;
-        for (int iy = 0; iy <= nY; ++iy) {
-            const double y = yLo + (yHi - yLo) * static_cast<double>(iy) / nY;
-            for (int iz = 0; iz <= nZ; ++iz) {
-                const double zp = zLo + (zHi - zLo) * static_cast<double>(iz) / nZ;
-                const bool in = insideAt(y, zp);
-                mask[static_cast<size_t>(maskAt(iy, iz))] = in ? 1 : 0;
-                anyInside = anyInside || in;
+            const int stride = nZ + 1;
+            auto maskAt = [&](int iy, int iz) {
+                return ((iy * stride) + iz);
+            };
+            std::vector<quint8> mask(static_cast<size_t>(nY + 1) * static_cast<size_t>(nZ + 1), 0);
+            bool anyInside = false;
+            for (int iy = 0; iy <= nY; ++iy) {
+                const double y = yLo + (yHi - yLo) * static_cast<double>(iy) / nY;
+                for (int iz = 0; iz <= nZ; ++iz) {
+                    const double zp = zLo + (zHi - zLo) * static_cast<double>(iz) / nZ;
+                    const bool in = insideAt(y, zp);
+                    mask[static_cast<size_t>(maskAt(iy, iz))] = in ? 1 : 0;
+                    anyInside = anyInside || in;
+                }
             }
-        }
-        if (!anyInside)
-            continue;
+            if (!anyInside)
+                return QVariantList{};
 
-        struct Point {
-            double y = 0.0;
-            double zp = 0.0;
-        };
-        std::vector<Point> pts;
-        const size_t edgeSlots = 2u * static_cast<size_t>(nY + 1) * static_cast<size_t>(nZ + 1);
-        std::vector<int> edgePoint(edgeSlots, -1);
-        auto edgeKeyH = [&](int iy, int iz) {
-            return 2u * (static_cast<size_t>(iz) * static_cast<size_t>(nY + 1) +
-                         static_cast<size_t>(iy));
-        };
-        auto edgeKeyV = [&](int iy, int iz) {
-            return 2u * (static_cast<size_t>(iz) * static_cast<size_t>(nY + 1) +
-                         static_cast<size_t>(iy)) +
-                   1u;
-        };
-        auto crossingPoint = [&](size_t key, double y0, double z0, double y1, double z1, bool in0) {
-            if (edgePoint[key] >= 0)
-                return edgePoint[key];
-            double lo = 0.0;
-            double hi = 1.0;
-            for (int it = 0; it < 14; ++it) {
-                const double mid = 0.5 * (lo + hi);
-                const bool inMid = insideAt(y0 + mid * (y1 - y0), z0 + mid * (z1 - z0));
-                if (inMid == in0)
-                    lo = mid;
-                else
-                    hi = mid;
-            }
-            const double t = 0.5 * (lo + hi);
-            const int idx = static_cast<int>(pts.size());
-            pts.push_back(Point{y0 + t * (y1 - y0), z0 + t * (z1 - z0)});
-            edgePoint[key] = idx;
-            return idx;
-        };
+            struct Point {
+                double y = 0.0;
+                double zp = 0.0;
+            };
+            std::vector<Point> pts;
+            const size_t edgeSlots = 2u * static_cast<size_t>(nY + 1) * static_cast<size_t>(nZ + 1);
+            std::vector<int> edgePoint(edgeSlots, -1);
+            auto edgeKeyH = [&](int iy, int iz) {
+                return 2u * (static_cast<size_t>(iz) * static_cast<size_t>(nY + 1) +
+                             static_cast<size_t>(iy));
+            };
+            auto edgeKeyV = [&](int iy, int iz) {
+                return 2u * (static_cast<size_t>(iz) * static_cast<size_t>(nY + 1) +
+                             static_cast<size_t>(iy)) +
+                       1u;
+            };
+            auto crossingPoint = [&](size_t key, double y0, double z0, double y1, double z1,
+                                     bool in0) {
+                if (edgePoint[key] >= 0)
+                    return edgePoint[key];
+                double lo = 0.0;
+                double hi = 1.0;
+                for (int it = 0; it < 14; ++it) {
+                    const double mid = 0.5 * (lo + hi);
+                    const bool inMid = insideAt(y0 + mid * (y1 - y0), z0 + mid * (z1 - z0));
+                    if (inMid == in0)
+                        lo = mid;
+                    else
+                        hi = mid;
+                }
+                const double t = 0.5 * (lo + hi);
+                const int idx = static_cast<int>(pts.size());
+                pts.push_back(Point{y0 + t * (y1 - y0), z0 + t * (z1 - z0)});
+                edgePoint[key] = idx;
+                return idx;
+            };
 
-        std::vector<std::pair<int, int>> segments;
-        for (int iy = 0; iy < nY; ++iy) {
-            const double y0 = yLo + (yHi - yLo) * static_cast<double>(iy) / nY;
-            const double y1 = yLo + (yHi - yLo) * static_cast<double>(iy + 1) / nY;
-            for (int iz = 0; iz < nZ; ++iz) {
-                const double z0 = zLo + (zHi - zLo) * static_cast<double>(iz) / nZ;
-                const double z1 = zLo + (zHi - zLo) * static_cast<double>(iz + 1) / nZ;
-                const bool c0 = mask[static_cast<size_t>(maskAt(iy, iz))] != 0;
-                const bool c1 = mask[static_cast<size_t>(maskAt(iy + 1, iz))] != 0;
-                const bool c2 = mask[static_cast<size_t>(maskAt(iy + 1, iz + 1))] != 0;
-                const bool c3 = mask[static_cast<size_t>(maskAt(iy, iz + 1))] != 0;
-                int e[4] = {-1, -1, -1, -1}; // bottom, right, top, left
-                if (c0 != c1)
-                    e[0] = crossingPoint(edgeKeyH(iy, iz), y0, z0, y1, z0, c0);
-                if (c1 != c2)
-                    e[1] = crossingPoint(edgeKeyV(iy + 1, iz), y1, z0, y1, z1, c1);
-                if (c2 != c3)
-                    e[2] = crossingPoint(edgeKeyH(iy, iz + 1), y1, z1, y0, z1, c2);
-                if (c3 != c0)
-                    e[3] = crossingPoint(edgeKeyV(iy, iz), y0, z1, y0, z0, c3);
+            std::vector<std::pair<int, int>> segments;
+            for (int iy = 0; iy < nY; ++iy) {
+                const double y0 = yLo + (yHi - yLo) * static_cast<double>(iy) / nY;
+                const double y1 = yLo + (yHi - yLo) * static_cast<double>(iy + 1) / nY;
+                for (int iz = 0; iz < nZ; ++iz) {
+                    const double z0 = zLo + (zHi - zLo) * static_cast<double>(iz) / nZ;
+                    const double z1 = zLo + (zHi - zLo) * static_cast<double>(iz + 1) / nZ;
+                    const bool c0 = mask[static_cast<size_t>(maskAt(iy, iz))] != 0;
+                    const bool c1 = mask[static_cast<size_t>(maskAt(iy + 1, iz))] != 0;
+                    const bool c2 = mask[static_cast<size_t>(maskAt(iy + 1, iz + 1))] != 0;
+                    const bool c3 = mask[static_cast<size_t>(maskAt(iy, iz + 1))] != 0;
+                    int e[4] = {-1, -1, -1, -1}; // bottom, right, top, left
+                    if (c0 != c1)
+                        e[0] = crossingPoint(edgeKeyH(iy, iz), y0, z0, y1, z0, c0);
+                    if (c1 != c2)
+                        e[1] = crossingPoint(edgeKeyV(iy + 1, iz), y1, z0, y1, z1, c1);
+                    if (c2 != c3)
+                        e[2] = crossingPoint(edgeKeyH(iy, iz + 1), y1, z1, y0, z1, c2);
+                    if (c3 != c0)
+                        e[3] = crossingPoint(edgeKeyV(iy, iz), y0, z1, y0, z0, c3);
 
-                int active = 0;
-                for (int s = 0; s < 4; ++s)
-                    active += (e[s] >= 0) ? 1 : 0;
-                if (active == 2) {
-                    int a = -1;
-                    int b = -1;
-                    for (int s = 0; s < 4; ++s) {
-                        if (e[s] < 0)
-                            continue;
-                        if (a < 0)
-                            a = e[s];
-                        else
-                            b = e[s];
-                    }
-                    if (a >= 0 && b >= 0)
-                        segments.push_back({a, b});
-                } else if (active == 4) {
-                    const bool centerInside = insideAt(0.5 * (y0 + y1), 0.5 * (z0 + z1));
-                    auto addPair = [&](int sa, int sb) {
-                        if (e[sa] >= 0 && e[sb] >= 0)
-                            segments.push_back({e[sa], e[sb]});
-                    };
-                    if (centerInside) {
-                        // Внутри центра изолированы внешние углы.
-                        if (!c0)
-                            addPair(0, 3);
-                        if (!c1)
-                            addPair(0, 1);
-                        if (!c2)
-                            addPair(1, 2);
-                        if (!c3)
-                            addPair(2, 3);
-                    } else {
-                        // Снаружи центра изолированы внутренние углы.
-                        if (c0)
-                            addPair(0, 3);
-                        if (c1)
-                            addPair(0, 1);
-                        if (c2)
-                            addPair(1, 2);
-                        if (c3)
-                            addPair(2, 3);
+                    int active = 0;
+                    for (int s = 0; s < 4; ++s)
+                        active += (e[s] >= 0) ? 1 : 0;
+                    if (active == 2) {
+                        int a = -1;
+                        int b = -1;
+                        for (int s = 0; s < 4; ++s) {
+                            if (e[s] < 0)
+                                continue;
+                            if (a < 0)
+                                a = e[s];
+                            else
+                                b = e[s];
+                        }
+                        if (a >= 0 && b >= 0)
+                            segments.push_back({a, b});
+                    } else if (active == 4) {
+                        const bool centerInside = insideAt(0.5 * (y0 + y1), 0.5 * (z0 + z1));
+                        auto addPair = [&](int sa, int sb) {
+                            if (e[sa] >= 0 && e[sb] >= 0)
+                                segments.push_back({e[sa], e[sb]});
+                        };
+                        if (centerInside) {
+                            // Внутри центра изолированы внешние углы.
+                            if (!c0)
+                                addPair(0, 3);
+                            if (!c1)
+                                addPair(0, 1);
+                            if (!c2)
+                                addPair(1, 2);
+                            if (!c3)
+                                addPair(2, 3);
+                        } else {
+                            // Снаружи центра изолированы внутренние углы.
+                            if (c0)
+                                addPair(0, 3);
+                            if (c1)
+                                addPair(0, 1);
+                            if (c2)
+                                addPair(1, 2);
+                            if (c3)
+                                addPair(2, 3);
+                        }
                     }
                 }
             }
-        }
-        if (segments.empty())
-            continue;
+            if (segments.empty())
+                return QVariantList{};
 
-        std::vector<std::vector<int>> incident(pts.size());
-        for (int si = 0; si < static_cast<int>(segments.size()); ++si) {
-            const auto [a, b] = segments[static_cast<size_t>(si)];
-            if (a == b)
-                continue;
-            incident[static_cast<size_t>(a)].push_back(si);
-            incident[static_cast<size_t>(b)].push_back(si);
-        }
-        std::vector<quint8> usedSeg(segments.size(), 0);
-        auto otherEnd = [&](int si, int p) {
-            const auto [a, b] = segments[static_cast<size_t>(si)];
-            return a == p ? b : a;
-        };
-        QVariantList contours;
-        auto emitContour = [&](const std::vector<int>& chain, bool closed) {
-            if (chain.size() < 2)
-                return;
-            QVariantList ptsList;
-            ptsList.reserve(static_cast<int>(chain.size()));
-            for (int id : chain) {
-                const Point& p = pts[static_cast<size_t>(id)];
-                QVariantList pair;
-                pair << round6(p.y) << round6(p.zp);
-                ptsList.append(QVariant(pair));
+            std::vector<std::vector<int>> incident(pts.size());
+            for (int si = 0; si < static_cast<int>(segments.size()); ++si) {
+                const auto [a, b] = segments[static_cast<size_t>(si)];
+                if (a == b)
+                    continue;
+                incident[static_cast<size_t>(a)].push_back(si);
+                incident[static_cast<size_t>(b)].push_back(si);
             }
-            QVariantMap contour;
-            contour.insert(QStringLiteral("closed"), closed);
-            contour.insert(QStringLiteral("points"), ptsList);
-            contours << contour;
-        };
-
-        // Открытые цепочки (контур обрезан краем среза).
-        for (int p = 0; p < static_cast<int>(incident.size()); ++p) {
-            if (incident[static_cast<size_t>(p)].size() != 1)
-                continue;
-            int si = incident[static_cast<size_t>(p)].front();
-            if (usedSeg[static_cast<size_t>(si)])
-                continue;
-            std::vector<int> chain;
-            int cur = p;
-            chain.push_back(cur);
-            for (;;) {
-                int nextSeg = -1;
-                for (int candidate : incident[static_cast<size_t>(cur)]) {
-                    if (!usedSeg[static_cast<size_t>(candidate)]) {
-                        nextSeg = candidate;
-                        break;
-                    }
+            std::vector<quint8> usedSeg(segments.size(), 0);
+            auto otherEnd = [&](int si, int p) {
+                const auto [a, b] = segments[static_cast<size_t>(si)];
+                return a == p ? b : a;
+            };
+            QVariantList contours;
+            auto emitContour = [&](const std::vector<int>& chain, bool closed) {
+                if (chain.size() < 2)
+                    return;
+                QVariantList ptsList;
+                ptsList.reserve(static_cast<int>(chain.size()));
+                for (int id : chain) {
+                    const Point& p = pts[static_cast<size_t>(id)];
+                    QVariantList pair;
+                    pair << round6(p.y) << round6(p.zp);
+                    ptsList.append(QVariant(pair));
                 }
-                if (nextSeg < 0)
-                    break;
-                usedSeg[static_cast<size_t>(nextSeg)] = 1;
-                cur = otherEnd(nextSeg, cur);
+                QVariantMap contour;
+                contour.insert(QStringLiteral("closed"), closed);
+                contour.insert(QStringLiteral("points"), ptsList);
+                contours << contour;
+            };
+
+            // Открытые цепочки (контур обрезан краем среза).
+            for (int p = 0; p < static_cast<int>(incident.size()); ++p) {
+                if (incident[static_cast<size_t>(p)].size() != 1)
+                    continue;
+                int si = incident[static_cast<size_t>(p)].front();
+                if (usedSeg[static_cast<size_t>(si)])
+                    continue;
+                std::vector<int> chain;
+                int cur = p;
                 chain.push_back(cur);
-            }
-            emitContour(chain, false);
-        }
-        // Замкнутые контуры.
-        for (int si = 0; si < static_cast<int>(segments.size()); ++si) {
-            if (usedSeg[static_cast<size_t>(si)])
-                continue;
-            const int start = segments[static_cast<size_t>(si)].first;
-            std::vector<int> chain;
-            chain.push_back(start);
-            int cur = start;
-            int seg = si;
-            for (;;) {
-                if (usedSeg[static_cast<size_t>(seg)])
-                    break;
-                usedSeg[static_cast<size_t>(seg)] = 1;
-                const int next = otherEnd(seg, cur);
-                if (next == start) {
-                    emitContour(chain, true);
-                    break;
+                for (;;) {
+                    int nextSeg = -1;
+                    for (int candidate : incident[static_cast<size_t>(cur)]) {
+                        if (!usedSeg[static_cast<size_t>(candidate)]) {
+                            nextSeg = candidate;
+                            break;
+                        }
+                    }
+                    if (nextSeg < 0)
+                        break;
+                    usedSeg[static_cast<size_t>(nextSeg)] = 1;
+                    cur = otherEnd(nextSeg, cur);
+                    chain.push_back(cur);
                 }
-                chain.push_back(next);
-                cur = next;
-                int nextSeg = -1;
-                for (int candidate : incident[static_cast<size_t>(cur)]) {
-                    if (!usedSeg[static_cast<size_t>(candidate)]) {
-                        nextSeg = candidate;
+                emitContour(chain, false);
+            }
+            // Замкнутые контуры.
+            for (int si = 0; si < static_cast<int>(segments.size()); ++si) {
+                if (usedSeg[static_cast<size_t>(si)])
+                    continue;
+                const int start = segments[static_cast<size_t>(si)].first;
+                std::vector<int> chain;
+                chain.push_back(start);
+                int cur = start;
+                int seg = si;
+                for (;;) {
+                    if (usedSeg[static_cast<size_t>(seg)])
+                        break;
+                    usedSeg[static_cast<size_t>(seg)] = 1;
+                    const int next = otherEnd(seg, cur);
+                    if (next == start) {
+                        emitContour(chain, true);
                         break;
                     }
+                    chain.push_back(next);
+                    cur = next;
+                    int nextSeg = -1;
+                    for (int candidate : incident[static_cast<size_t>(cur)]) {
+                        if (!usedSeg[static_cast<size_t>(candidate)]) {
+                            nextSeg = candidate;
+                            break;
+                        }
+                    }
+                    if (nextSeg < 0) {
+                        emitContour(chain, false);
+                        break;
+                    }
+                    seg = nextSeg;
                 }
-                if (nextSeg < 0) {
-                    emitContour(chain, false);
-                    break;
-                }
-                seg = nextSeg;
             }
-        }
-        if (contours.isEmpty())
+            return contours;
+        };
+
+        const QVariantList contours = buildClassContours(pwe::ObjectMaterialClass::Main);
+        QVariantList glassContours;
+        if (g.shape == pwe::ObjectShape::Tower)
+            glassContours = buildClassContours(pwe::ObjectMaterialClass::Glass);
+        if (contours.isEmpty() && glassContours.isEmpty())
             continue;
 
         QVariantMap objMap;
@@ -476,6 +489,8 @@ QVariantList buildSliceObjectContours(const pwe::FieldSlice& slice, const pwe::S
         objMap.insert(QStringLiteral("title"), objectShapeTitle(g.shape));
         objMap.insert(QStringLiteral("opaque"), g.opaque);
         objMap.insert(QStringLiteral("contours"), contours);
+        if (!glassContours.isEmpty())
+            objMap.insert(QStringLiteral("glassContours"), glassContours);
         result << objMap;
     }
     return result;
@@ -490,28 +505,34 @@ QJsonArray sliceObjectsToJson(const QVariantList& objects)
         o.insert(QStringLiteral("shape"), obj.value(QStringLiteral("shape")).toString());
         o.insert(QStringLiteral("title"), obj.value(QStringLiteral("title")).toString());
         o.insert(QStringLiteral("opaque"), obj.value(QStringLiteral("opaque")).toBool());
-        QJsonArray contours;
-        const QVariantList contourList = obj.value(QStringLiteral("contours")).toList();
-        for (const QVariant& cVar : contourList) {
-            const QVariantMap cm = cVar.toMap();
-            QJsonArray pts;
-            const QVariantList ptList = cm.value(QStringLiteral("points")).toList();
-            for (const QVariant& pVar : ptList) {
-                const QVariantList p = pVar.toList();
-                if (p.size() < 2)
-                    continue;
-                QJsonArray arr;
-                arr.append(p[0].toDouble());
-                arr.append(p[1].toDouble());
-                pts.append(arr);
+        auto contoursToJson = [](const QVariantList& contourList) {
+            QJsonArray contours;
+            for (const QVariant& cVar : contourList) {
+                const QVariantMap cm = cVar.toMap();
+                QJsonArray pts;
+                const QVariantList ptList = cm.value(QStringLiteral("points")).toList();
+                for (const QVariant& pVar : ptList) {
+                    const QVariantList p = pVar.toList();
+                    if (p.size() < 2)
+                        continue;
+                    QJsonArray arr;
+                    arr.append(p[0].toDouble());
+                    arr.append(p[1].toDouble());
+                    pts.append(arr);
+                }
+                QJsonObject c;
+                c.insert(QStringLiteral("closed"), !cm.contains(QStringLiteral("closed")) ||
+                                                       cm.value(QStringLiteral("closed")).toBool());
+                c.insert(QStringLiteral("points"), pts);
+                contours.append(c);
             }
-            QJsonObject c;
-            c.insert(QStringLiteral("closed"), !cm.contains(QStringLiteral("closed")) ||
-                                                   cm.value(QStringLiteral("closed")).toBool());
-            c.insert(QStringLiteral("points"), pts);
-            contours.append(c);
-        }
-        o.insert(QStringLiteral("contours"), contours);
+            return contours;
+        };
+        o.insert(QStringLiteral("contours"),
+                 contoursToJson(obj.value(QStringLiteral("contours")).toList()));
+        const QVariantList glassList = obj.value(QStringLiteral("glassContours")).toList();
+        if (!glassList.isEmpty())
+            o.insert(QStringLiteral("glassContours"), contoursToJson(glassList));
         out.append(o);
     }
     return out;
@@ -524,40 +545,47 @@ QVariantList sliceObjectsFromJson(const QJsonArray& array)
         if (!objVal.isObject())
             continue;
         const QJsonObject o = objVal.toObject();
-        QVariantList contours;
-        const QJsonArray contourArr = o.value(QStringLiteral("contours")).toArray();
-        for (const QJsonValue& cVal : contourArr) {
-            if (!cVal.isObject())
-                continue;
-            const QJsonObject c = cVal.toObject();
-            const QJsonArray ptsArr = c.value(QStringLiteral("points")).toArray();
-            QVariantList pts;
-            for (const QJsonValue& pVal : ptsArr) {
-                const QJsonArray p = pVal.toArray();
-                if (p.size() < 2)
+        auto parseContours = [](const QJsonArray& contourArr) {
+            QVariantList contours;
+            for (const QJsonValue& cVal : contourArr) {
+                if (!cVal.isObject())
                     continue;
-                const double y = p.at(0).toDouble();
-                const double zp = p.at(1).toDouble();
-                if (!std::isfinite(y) || !std::isfinite(zp))
+                const QJsonObject c = cVal.toObject();
+                const QJsonArray ptsArr = c.value(QStringLiteral("points")).toArray();
+                QVariantList pts;
+                for (const QJsonValue& pVal : ptsArr) {
+                    const QJsonArray p = pVal.toArray();
+                    if (p.size() < 2)
+                        continue;
+                    const double y = p.at(0).toDouble();
+                    const double zp = p.at(1).toDouble();
+                    if (!std::isfinite(y) || !std::isfinite(zp))
+                        continue;
+                    QVariantList pair;
+                    pair << y << zp;
+                    pts.append(QVariant(pair));
+                }
+                if (pts.size() < 2)
                     continue;
-                QVariantList pair;
-                pair << y << zp;
-                pts.append(QVariant(pair));
+                QVariantMap cm;
+                cm.insert(QStringLiteral("closed"), c.value(QStringLiteral("closed")).toBool(true));
+                cm.insert(QStringLiteral("points"), pts);
+                contours << cm;
             }
-            if (pts.size() < 2)
-                continue;
-            QVariantMap cm;
-            cm.insert(QStringLiteral("closed"), c.value(QStringLiteral("closed")).toBool(true));
-            cm.insert(QStringLiteral("points"), pts);
-            contours << cm;
-        }
-        if (contours.isEmpty())
+            return contours;
+        };
+        const QVariantList contours = parseContours(o.value(QStringLiteral("contours")).toArray());
+        const QVariantList glassContours =
+            parseContours(o.value(QStringLiteral("glassContours")).toArray());
+        if (contours.isEmpty() && glassContours.isEmpty())
             continue;
         QVariantMap obj;
         obj.insert(QStringLiteral("shape"), o.value(QStringLiteral("shape")).toString());
         obj.insert(QStringLiteral("title"), o.value(QStringLiteral("title")).toString());
         obj.insert(QStringLiteral("opaque"), o.value(QStringLiteral("opaque")).toBool(false));
         obj.insert(QStringLiteral("contours"), contours);
+        if (!glassContours.isEmpty())
+            obj.insert(QStringLiteral("glassContours"), glassContours);
         out << obj;
     }
     return out;

@@ -2403,6 +2403,12 @@ void runObject()
                                                            Polarization::Horizontal, nFront, inc);
             check(std::abs(rWall) > std::abs(rGlass) + 0.05,
                   "Объект: МКД — отражение от стены сильнее отражения от окна");
+            const ObjectMaterialClass wallCls = objectMaterialClassAt(gw, 85.15, -3.9, zWin, 0.0);
+            const ObjectMaterialClass glassCls = objectMaterialClassAt(gw, 85.15, yWin, zWin, 0.0);
+            const ObjectMaterialClass airCls = objectMaterialClassAt(gw, 90.0, 0.0, 1.5, 0.0);
+            check(wallCls == ObjectMaterialClass::Main && glassCls == ObjectMaterialClass::Glass &&
+                      airCls == ObjectMaterialClass::Outside,
+                  "Объект: МКД — класс материала различает бетон, стекло и воздух");
         }
 
         ObjectConfig twOne = tw;

@@ -138,24 +138,29 @@ void FieldMapItem::setSlice(const QVariantMap& slice)
         so.shape = obj.value(QStringLiteral("shape")).toString();
         so.title = obj.value(QStringLiteral("title")).toString();
         so.opaque = obj.value(QStringLiteral("opaque")).toBool();
-        const QVariantList contourList = obj.value(QStringLiteral("contours")).toList();
-        for (const QVariant& cVar : contourList) {
-            const QVariantMap cm = cVar.toMap();
-            ObjectContour oc;
-            oc.closed = !cm.contains(QStringLiteral("closed")) ||
-                        cm.value(QStringLiteral("closed")).toBool();
-            const QVariantList ptList = cm.value(QStringLiteral("points")).toList();
-            oc.points.reserve(ptList.size());
-            for (const QVariant& pVar : ptList) {
-                const QVariantList p = pVar.toList();
-                if (p.size() < 2)
-                    continue;
-                oc.points.append(QPointF(p[0].toDouble(), p[1].toDouble()));
+        auto parseContours = [](const QVariantList& contourList) {
+            QVector<ObjectContour> out;
+            for (const QVariant& cVar : contourList) {
+                const QVariantMap cm = cVar.toMap();
+                ObjectContour oc;
+                oc.closed = !cm.contains(QStringLiteral("closed")) ||
+                            cm.value(QStringLiteral("closed")).toBool();
+                const QVariantList ptList = cm.value(QStringLiteral("points")).toList();
+                oc.points.reserve(ptList.size());
+                for (const QVariant& pVar : ptList) {
+                    const QVariantList p = pVar.toList();
+                    if (p.size() < 2)
+                        continue;
+                    oc.points.append(QPointF(p[0].toDouble(), p[1].toDouble()));
+                }
+                if (oc.points.size() >= 2)
+                    out.append(oc);
             }
-            if (oc.points.size() >= 2)
-                so.contours.append(oc);
-        }
-        if (!so.contours.isEmpty())
+            return out;
+        };
+        so.contours = parseContours(obj.value(QStringLiteral("contours")).toList());
+        so.glassContours = parseContours(obj.value(QStringLiteral("glassContours")).toList());
+        if (!so.contours.isEmpty() || !so.glassContours.isEmpty())
             m_objects.append(so);
     }
 
@@ -776,10 +781,10 @@ void FieldMapItem::drawObjects(QPainter* painter, const QRectF& plot) const
 
     painter->save();
     painter->setClipRect(plot.adjusted(0.0, 0.0, 1.0, 1.0));
-    for (const SliceObject& obj : m_objects) {
+    auto buildPath = [&](const QVector<ObjectContour>& contours, bool& allClosed) {
         QPainterPath path;
-        bool allClosed = true;
-        for (const ObjectContour& c : obj.contours) {
+        allClosed = true;
+        for (const ObjectContour& c : contours) {
             if (c.points.size() < 2)
                 continue;
             allClosed = allClosed && c.closed;
@@ -789,36 +794,62 @@ void FieldMapItem::drawObjects(QPainter* painter, const QRectF& plot) const
             if (c.closed)
                 path.closeSubpath();
         }
-        if (path.isEmpty())
-            continue;
-        if (allClosed) {
-            path.setFillRule(Qt::OddEvenFill);
-            painter->setPen(Qt::NoPen);
-            // Лёгкая тёмная тонировка и диагональная штриховка отделяют
-            // материал стен от воздуха внутри арки и снаружи, не перекрывая
-            // цвета шкалы Turbo под объектом.
-            painter->setBrush(obj.opaque ? QColor(12, 16, 22, 65) : QColor(12, 16, 22, 35));
+        return path;
+    };
+    for (const SliceObject& obj : m_objects) {
+        bool allClosed = true;
+        QPainterPath path = buildPath(obj.contours, allClosed);
+        if (!path.isEmpty()) {
+            if (allClosed) {
+                path.setFillRule(Qt::OddEvenFill);
+                painter->setPen(Qt::NoPen);
+                // Лёгкая тёмная тонировка и диагональная штриховка отделяют
+                // материал стен от воздуха внутри арки и снаружи, не перекрывая
+                // цвета шкалы Turbo под объектом.
+                painter->setBrush(obj.opaque ? QColor(12, 16, 22, 65) : QColor(12, 16, 22, 35));
+                painter->drawPath(path);
+                QBrush hatch(obj.opaque ? QColor(255, 220, 160, 75) : QColor(255, 255, 255, 65),
+                             Qt::BDiagPattern);
+                painter->setBrush(hatch);
+                painter->drawPath(path);
+            }
+            // Двухслойный контрастный контур (как у перекрестия и маркеров):
+            // тёмная подложка 3 px + яркая линия 1.5 px поверх читаются на
+            // любом участке шкалы, включая ярко-красный и жёлтый.
+            painter->setBrush(Qt::NoBrush);
+            QPen haloPen(QColor(10, 14, 20, 215), 3.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
+            painter->setPen(haloPen);
             painter->drawPath(path);
-            QBrush hatch(obj.opaque ? QColor(255, 220, 160, 75) : QColor(255, 255, 255, 65),
-                         Qt::BDiagPattern);
-            painter->setBrush(hatch);
+
+            const QColor stroke =
+                obj.opaque ? QColor(255, 214, 140, 245) : QColor(245, 250, 255, 245);
+            QPen strokePen(stroke, 1.5, obj.opaque ? Qt::SolidLine : Qt::DashLine, Qt::RoundCap,
+                           Qt::RoundJoin);
+            if (!obj.opaque)
+                strokePen.setDashPattern({5.0, 3.0});
+            painter->setPen(strokePen);
             painter->drawPath(path);
         }
-        // Двухслойный контрастный контур (как у перекрестия и маркеров):
-        // тёмная подложка 3 px + яркая линия 1.5 px поверх читаются на
-        // любом участке шкалы, включая ярко-красный и жёлтый.
-        painter->setBrush(Qt::NoBrush);
-        QPen haloPen(QColor(10, 14, 20, 215), 3.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
-        painter->setPen(haloPen);
-        painter->drawPath(path);
 
-        const QColor stroke = obj.opaque ? QColor(255, 214, 140, 245) : QColor(245, 250, 255, 245);
-        QPen strokePen(stroke, 1.5, obj.opaque ? Qt::SolidLine : Qt::DashLine, Qt::RoundCap,
-                       Qt::RoundJoin);
-        if (!obj.opaque)
-            strokePen.setDashPattern({5.0, 3.0});
-        painter->setPen(strokePen);
-        painter->drawPath(path);
+        // Окна МКД — отдельные прямоугольники/стёкла: полупрозрачная
+        // голубая заливка и сплошной контур, чтобы на срезе через фасад
+        // читались вырезы в бетоне, а не сплошная штриховка стены.
+        bool glassClosed = true;
+        QPainterPath glassPath = buildPath(obj.glassContours, glassClosed);
+        if (!glassPath.isEmpty()) {
+            glassPath.setFillRule(Qt::OddEvenFill);
+            painter->setPen(Qt::NoPen);
+            painter->setBrush(QColor(120, 200, 255, 78));
+            painter->drawPath(glassPath);
+            QPen glassHalo(QColor(8, 24, 40, 210), 2.6, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
+            painter->setBrush(Qt::NoBrush);
+            painter->setPen(glassHalo);
+            painter->drawPath(glassPath);
+            QPen glassPen(QColor(155, 225, 255, 245), 1.4, Qt::SolidLine, Qt::RoundCap,
+                          Qt::RoundJoin);
+            painter->setPen(glassPen);
+            painter->drawPath(glassPath);
+        }
     }
     painter->restore();
 }
