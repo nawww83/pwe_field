@@ -87,11 +87,23 @@ constexpr char kFieldMagic[8] = {'P', 'W', 'E', 'F', 'I', 'E', 'L', 'D'};
 // заголовок поля, а мусор.
 constexpr qint64 kFieldMaxHeaderBytes = 64LL * 1024 * 1024;
 
-// Оценка времени до первого расчёта: секунд на ячейку на одну итерацию SOR,
-// замер на 8 потоках. После первого завершённого расчёта backend заменяет её
+// Оценка времени до первого расчёта: секунд на ячейку на одну итерацию SOR
+// без живой карты, замер на 256², 180 шагов, холм: ~7.4e-9 на 8 потоках и
+// ~8.3e-9 на 16. После первого завершённого расчёта backend заменяет её
 // фактическим значением для этого ПК (см. onFinished).
-constexpr double kDefaultSecPerCellIter = 1.3e-7;
+constexpr double kDefaultSecPerCellIter = 8.0e-9;
 constexpr double kDefaultCalibThreads = 8.0;
+// Замер стоимости кадра живой карты на ячейку (FFT опорного поля + срез):
+// ~1.5e-7…2.4e-7 с/ячейку/кадр в зависимости от числа потоков.
+constexpr double kDefaultLiveSecPerCellFrame = 2.0e-7;
+// Ускорение SOR от потоков насыщается после ~8: дальше мешает память и
+// барьеры OpenMP, поэтому в оценке скорости потоки сверх порога не считаем.
+constexpr int kEffectiveThreadCap = 8;
+// Поправки предварительной оценки времени на опции, которые не входят в
+// замер стоимости итерации SOR. Те же множители используются при
+// нормировке фактического замера в onFinished, чтобы не учитывать их дважды.
+constexpr double kWideAngleTimeFactor = 1.08;
+constexpr double kSpectralSlopeTimeFactor = 1.08;
 
 // Сколько итераций SOR примерно нужно на шаг по X. Эмпирическое правило для
 // этой схемы: при мелком dz (сильная связь по Z, решается прогонкой) и крупном
@@ -732,10 +744,10 @@ QString paramString(const QVariantMap& p, const char* key, const QString& def)
 struct SliceParse {
     std::vector<double> inRange;
     std::vector<double> outOfRange; // первые значения для предупреждения
-    long long outOfRangeCount = 0;  // всего значений за концом трассы
+    long long outOfRangeCount = 0; // всего значений за концом трассы
     QStringList invalid;
     long long duplicates = 0; // повторяющиеся значения, учтённые один раз
-    long long truncated = 0;  // значения сверх предела maxSlices
+    long long truncated = 0; // значения сверх предела maxSlices
 };
 
 // Разбиение строки срезов по запятым верхнего уровня: запятые внутри
@@ -802,8 +814,7 @@ SliceParse parseSliceText(const QString& text, double xMax, int maxSlices)
         if (s.isEmpty())
             continue;
         if (s.contains(QLatin1Char('[')) || s.contains(QLatin1Char(']'))) {
-            if (!s.startsWith(QLatin1Char('[')) || !s.endsWith(QLatin1Char(']')) ||
-                s.size() < 2) {
+            if (!s.startsWith(QLatin1Char('[')) || !s.endsWith(QLatin1Char(']')) || s.size() < 2) {
                 res.invalid << s;
                 continue;
             }
@@ -817,9 +828,8 @@ SliceParse parseSliceText(const QString& text, double xMax, int maxSlices)
             double end = 0.0;
             double step = 0.0;
             if (fields.size() != 3 || !parseNumber(fields[0], start) ||
-                !parseNumber(fields[1], end) || !parseNumber(fields[2], step) ||
-                start < 0.0 || end < 0.0 || !(step > 0.0) || end < start ||
-                !(start + step > start)) {
+                !parseNumber(fields[1], end) || !parseNumber(fields[2], step) || start < 0.0 ||
+                end < 0.0 || !(step > 0.0) || end < start || !(start + step > start)) {
                 res.invalid << s;
                 continue;
             }
@@ -831,15 +841,13 @@ SliceParse parseSliceText(const QString& text, double xMax, int maxSlices)
             const long long count = static_cast<long long>(countD);
             auto valueAt = [&](long long i) {
                 double v = start + step * static_cast<double>(i);
-                if (i == count - 1 &&
-                    std::abs(v - end) <= 1.0e-9 * std::max(1.0, std::abs(end)))
+                if (i == count - 1 && std::abs(v - end) <= 1.0e-9 * std::max(1.0, std::abs(end)))
                     v = end;
                 return v;
             };
             long long nInRange = 0;
             if (start <= xMax + 1.0e-9) {
-                const double lastIdx =
-                    std::floor((xMax + 1.0e-9 - start) / step + 1.0e-9);
+                const double lastIdx = std::floor((xMax + 1.0e-9 - start) / step + 1.0e-9);
                 if (lastIdx >= static_cast<double>(count - 1))
                     nInRange = count;
                 else if (lastIdx >= 0.0)
@@ -1096,9 +1104,8 @@ bool FieldBackend::configFromParams(const QVariantMap& params, pwe::SolverConfig
     if (!pwe::isSmoothGridSize(cfg.grid.ny) || !pwe::isSmoothGridSize(cfg.grid.nz) ||
         cfg.grid.ny < 16 || cfg.grid.nz < 16) {
         if (error != nullptr)
-            *error = QStringLiteral(
-                "Сетка Ny и Nz должна иметь допустимый размер 2^k · 3^l "
-                "(l ≤ 3, минимум 16 × 16)");
+            *error = QStringLiteral("Сетка Ny и Nz должна иметь допустимый размер 2^k · 3^l "
+                                    "(l ≤ 3, минимум 16 × 16)");
         return false;
     }
     cfg.grid.dy = paramDouble(params, "dy", 0.10);
@@ -1306,12 +1313,10 @@ void FieldBackend::start(const QVariantMap& params)
     double objectBytes = 0.0;
     for (const pwe::ObjectConfig& oc : pwe::enabledObjectConfigs(cfg))
         objectBytes += static_cast<double>(cells) * (oc.opaque ? 4.0 : 16.0);
-    const double sliceBytes =
-        static_cast<double>(cells) * kBytesPerSliceCell +
-        static_cast<double>(std::max(cfg.grid.ny, 0)) * kBytesPerSliceColumn;
-    const double totalBytes =
-        static_cast<double>(cells) * kBytesPerCell +
-        static_cast<double>(sliceCount) * sliceBytes + objectBytes;
+    const double sliceBytes = static_cast<double>(cells) * kBytesPerSliceCell +
+                              static_cast<double>(std::max(cfg.grid.ny, 0)) * kBytesPerSliceColumn;
+    const double totalBytes = static_cast<double>(cells) * kBytesPerCell +
+                              static_cast<double>(sliceCount) * sliceBytes + objectBytes;
     if (cells > m_maxCells) {
         setStatus(QStringLiteral("Расчёт не запущен"));
         setErrorText(QStringLiteral("Сетка %1 × %2 = %3 ячеек превышает предел по памяти "
@@ -1460,6 +1465,7 @@ void FieldBackend::start(const QVariantMap& params)
     m_etaBaseSec = 0.0;
     m_etaBaseFraction = 0.0;
     m_etaLastFraction = 0.0;
+    m_etaAnchored = false;
     m_etaTimer.start();
     setEtaText(QString());
     setElapsedText(QStringLiteral("Прошло 0 с"));
@@ -1550,6 +1556,7 @@ void FieldBackend::start(const QVariantMap& params)
                             m_etaBaseFraction = fraction;
                             m_etaLastFraction = fraction;
                             m_etaSec = -1.0;
+                            m_etaAnchored = true;
                             setEtaText(QString());
                         }
                         setProgress(fraction);
@@ -2303,23 +2310,28 @@ QVariantMap FieldBackend::suggestGrid(const QVariantMap& params) const
     double secPerCellIter = kDefaultSecPerCellIter;
     int calibThreads = static_cast<int>(kDefaultCalibThreads);
     double estIterations = expectedSorIterations(dx, dz);
+    double liveSecPerCellFrame = kDefaultLiveSecPerCellFrame;
     if (nearLast) {
         secPerCellIter = m_calibSecPerCellIter;
         calibThreads = std::max(1, m_calibThreads);
         if (m_calibSorIter > 0.0)
             estIterations = m_calibSorIter;
+        if (m_calibLiveSecPerCellFrame > 0.0)
+            liveSecPerCellFrame = m_calibLiveSecPerCellFrame;
     }
-    // Скорость обратно пропорциональна числу потоков.
-    secPerCellIter *= static_cast<double>(calibThreads) / static_cast<double>(estThreads);
+    // Скорость растёт с числом потоков до ~8, дальше упирается в память.
+    const int estThreadsEff = std::clamp(estThreads, 1, kEffectiveThreadCap);
+    const int calibThreadsEff = std::clamp(calibThreads, 1, kEffectiveThreadCap);
+    secPerCellIter *= static_cast<double>(calibThreadsEff) / static_cast<double>(estThreadsEff);
 
     // Широкоугольная коррекция добавляет два БПФ на шаг — примерно 5-10 %
     // времени на типовой сетке (замер: 256², 180 шагов, +4–8 %).
     const bool wideAngle = paramInt(params, "wideAngle", 0) != 0;
-    const double wideFactor = wideAngle ? 1.08 : 1.0;
+    const double wideFactor = wideAngle ? kWideAngleTimeFactor : 1.0;
     // Спектральный наклон — одно одномерное БПФ вдоль Z на шаг; включён
     // всегда, поэтому в оценку времени входит постоянным множителем.
     const bool spectralSlope = paramInt(params, "spectralSlope", 1) != 0;
-    const double slopeFactor = spectralSlope ? 1.08 : 1.0;
+    const double slopeFactor = spectralSlope ? kSpectralSlopeTimeFactor : 1.0;
     // Отражения от крупного объекта: дополнительные проходы идут без
     // уточнённой сетки и только на участке от первого источника до границы
     // трассы, поэтому берём половинную стоимость прохода (см.
@@ -2408,8 +2420,19 @@ QVariantMap FieldBackend::suggestGrid(const QVariantMap& params) const
     }
     const double objectsWorkFactor = (objectPass1Work + reversePassWork) / std::max(xMax, 1.0e-9);
 
+    // Кадры живой карты идут по трассе равномерно и не умножаются на вес
+    // объекта, поэтому оцениваются отдельной добавкой по замеру времени кадра.
+    double liveEstSec = 0.0;
+    if (paramInt(params, "liveMap", 1) != 0 && xMax > 0.0 && cells > 0.0) {
+        const double liveStep = std::max(1.0, xMax / 600.0);
+        const long liveFrames =
+            static_cast<long>(std::floor(std::max(0.0, xMax - 1.0e-9) / liveStep));
+        if (liveFrames > 0)
+            liveEstSec = static_cast<double>(liveFrames) * cells * liveSecPerCellFrame;
+    }
     const double estSec = secPerCellIter * cells * steps * estIterations * wideFactor *
-                          slopeFactor * objectsWorkFactor;
+                              slopeFactor * objectsWorkFactor +
+                          liveEstSec;
 
     const QString timeText = formatEstimate(estSec);
 
@@ -2556,9 +2579,8 @@ QVariantMap FieldBackend::advise(const QVariantMap& params) const
                          "также подавляет высокоугловые сеточные моды (угол луча до %1°).")
                          .arg(numfmt::number(a.maxAngleDeg, 0));
         } else {
-            const QString phase = (a.phaseErrorDeg > 9999.0)
-                                      ? QStringLiteral(">10 000")
-                                      : numfmt::number(a.phaseErrorDeg, 0);
+            const QString phase = (a.phaseErrorDeg > 9999.0) ? QStringLiteral(">10 000")
+                                                             : numfmt::number(a.phaseErrorDeg, 0);
             QString text = QStringLiteral("Включите «Широкоугольную коррекцию»: угол до %1°, "
                                           "фазовая ошибка ≈ %2° за трассу.")
                                .arg(numfmt::number(a.maxAngleDeg, 0), phase);
@@ -2848,8 +2870,7 @@ QVariantMap FieldBackend::checkSlices(const QString& text, double xMax, int ny, 
         QStringList list;
         for (double v : p.outOfRange)
             list << numfmt::number(v, 1);
-        const long long extra =
-            p.outOfRangeCount - static_cast<long long>(p.outOfRange.size());
+        const long long extra = p.outOfRangeCount - static_cast<long long>(p.outOfRange.size());
         QString valuesText = list.join(QStringLiteral(", "));
         if (extra > 0)
             valuesText += QStringLiteral(" и ещё %1").arg(extra);
@@ -3129,35 +3150,51 @@ void FieldBackend::updateEta(double fraction)
         m_etaBaseFraction = fraction;
         m_etaLastFraction = fraction;
         m_etaSec = -1.0;
+        m_etaAnchored = true;
         setEtaText(QString());
         updateElapsed();
         return;
     }
+
+    // По первым процентам оценка слишком шумная: сказываются подготовка
+    // сетки/источника и первые кадры живой карты. После ~2 с фиксируем
+    // начало установившегося темпа и дальше считаем остаток только по
+    // приросту доли от этой точки. Раньше базой оставался t = 0, и
+    // постоянная накладная часть (подготовка, ПМЛ, первые кадры) навсегда
+    // завышала оценку — на короткой трассе до 10–25 %.
+    if (!m_etaAnchored) {
+        const double now = elapsedSeconds();
+        if (now < 2.0)
+            return;
+        m_etaBaseSec = now;
+        m_etaBaseFraction = fraction;
+        m_etaLastFraction = fraction;
+        m_etaAnchored = true;
+        return;
+    }
     m_etaLastFraction = fraction;
 
-    // По первым процентам оценка слишком шумная (сказывается подготовка
-    // сетки и источника), поэтому показываем её после ~2 с текущего прохода.
-    // Остаток считаем от прироста доли с момента последней смены темпа, а не
-    // от доли с начала прогона: после дробления шага она уже накоплена.
-    //
     // Не требуем «заметного» прироста доли: веса прогресса учитывают
     // стоимость объекта, и вне тяжёлого объекта доля может расти на сотые
-    // процента за минуты. С прежним порогом 1% оценка не появлялась вовсе,
-    // пока расчёт не доходил до объекта. Достаточно любого положительного
-    // прироста после стартовой паузы; сглаживание гасит шум первых шагов.
+    // процента за минуты. После стартовой привязки достаточно любого
+    // положительного прироста — формула усредняет темп по всему пройденному
+    // участку от m_etaBaseFraction, поэтому отдельные неравномерные шаги
+    // сами по себе не раскачивают оценку.
     const double deltaFrac = fraction - m_etaBaseFraction;
     const double passSec = std::max(0.0, elapsedSeconds() - m_etaBaseSec);
-    if (!(deltaFrac > 0.0) || fraction >= 1.0 || passSec < 2.0)
+    if (!(deltaFrac > 0.0) || fraction >= 1.0 || !(passSec > 0.0))
         return;
 
     const double eta = passSec * (1.0 - fraction) / deltaFrac;
     if (!std::isfinite(eta) || eta < 0.0)
         return;
 
-    // Сглаживание: шаги по X идут неравномерно (SOR на сложном рельефе
-    // требует больше итераций), и без него цифра дёргалась бы на каждом
-    // сообщении решателя.
-    m_etaSec = (m_etaSec < 0.0) ? eta : 0.8 * m_etaSec + 0.2 * eta;
+    // Лёгкое сглаживание (половина веса новому значению): шаги по X идут
+    // неравномерно (SOR на сложном рельефе требует разное число итераций),
+    // но прежний коэффициент 0.2 давал заметное отставание при уменьшении
+    // остатка — на редких вне объекта сообщениях прогрессе (раз в 1 м)
+    // задержка достигала 0.3 с и завышала «Осталось» ещё на 10 %.
+    m_etaSec = (m_etaSec < 0.0) ? eta : 0.5 * m_etaSec + 0.5 * eta;
     setEtaText(QStringLiteral("Осталось ~%1").arg(formatEta(m_etaSec)));
 }
 
@@ -3236,11 +3273,10 @@ void FieldBackend::onFinished(pwe::SolverResult&& result)
         // списке «Срез», профили по этому сечению и переключение величины /
         // оси. Иначе список пуст, пункты меню профилей заблокированы, и
         // показанный кадр нельзя ни осмотреть, ни профилировать.
-        const bool keepPreview =
-            result.canceled && m_previewSlice && !m_sliceData.isEmpty();
+        const bool keepPreview = result.canceled && m_previewSlice && !m_sliceData.isEmpty();
         if (keepPreview) {
-            const QString label = QStringLiteral("x = %1 м · кадр")
-                                      .arg(numfmt::number(m_previewSlice->x, 1));
+            const QString label =
+                QStringLiteral("x = %1 м · кадр").arg(numfmt::number(m_previewSlice->x, 1));
             QStringList labels;
             labels << label;
             if (m_sliceLabels != labels) {
@@ -3352,8 +3388,28 @@ void FieldBackend::onFinished(pwe::SolverResult&& result)
         const double cells =
             static_cast<double>(m_config.grid.ny) * static_cast<double>(m_config.grid.nz);
         const double denom = static_cast<double>(result.steps) * cells * result.avgSorIterations;
-        if (result.ok && denom > 0.0 && result.elapsedSec > 0.05 && m_config.grid.dz > 0.0) {
-            const double rate = result.elapsedSec / denom;
+        // Расчёты с объектами не годятся для замера стоимости итерации SOR:
+        // внутри диэлектрика шаг идёт BiCGSTAB+MG на уточнённой сетке, и
+        // result.steps/avgSorIterations смешивают сотни микрошагов MG с
+        // обычными шагами. Если записать такой «темп» в калибровку, следующая
+        // оценка для рельефа без объекта становится равна времени последнего
+        // объекта (завышение в разы). Калибруемся по прогонам без объектов.
+        const bool hasObjects = !pwe::enabledObjectConfigs(m_config).empty();
+        if (result.ok && !hasObjects && denom > 0.0 && result.elapsedSec > 0.05 &&
+            m_config.grid.dz > 0.0) {
+            // Нормируем замер на известные надбавки опций (широкоугольная
+            // коррекция, спектральный наклон): suggestGrid умножает на них
+            // при каждой оценке, и без нормировки они учитывались бы дважды
+            // и зависели бы от предыдущей конфигурации. Время кадров живой
+            // карты вычитаем отдельно — оно не масштабируется стоимостью шага.
+            const double optionFactor = (m_config.wideAngle ? kWideAngleTimeFactor : 1.0) *
+                                        (m_config.spectralSlope ? kSpectralSlopeTimeFactor : 1.0);
+            const double nonLiveSec = std::max(0.0, result.elapsedSec - result.liveSec);
+            const double rate = nonLiveSec / (denom * optionFactor);
+            const double liveRate =
+                (result.liveFrames > 0 && result.liveSec > 0.0)
+                    ? result.liveSec / (static_cast<double>(result.liveFrames) * cells)
+                    : 0.0;
             // Сглаживаем только замеры на сетке того же масштаба: у 256² и
             // 512² стоимость итерации различается из-за кэша, и смешивать
             // их нельзя. При смене масштаба начинаем заново.
@@ -3362,7 +3418,12 @@ void FieldBackend::onFinished(pwe::SolverResult&& result)
             m_calibSecPerCellIter = (m_calibSecPerCellIter > 0.0 && sameScale)
                                         ? 0.7 * m_calibSecPerCellIter + 0.3 * rate
                                         : rate;
-            m_calibThreads = std::max(1, result.threads);
+            if (liveRate > 0.0) {
+                m_calibLiveSecPerCellFrame = (m_calibLiveSecPerCellFrame > 0.0 && sameScale)
+                                                 ? 0.7 * m_calibLiveSecPerCellFrame + 0.3 * liveRate
+                                                 : liveRate;
+            }
+            m_calibThreads = std::clamp(std::max(1, result.threads), 1, kEffectiveThreadCap);
             m_calibSorIter = result.avgSorIterations;
             m_calibDxOverDz = m_config.dx / m_config.grid.dz;
             m_calibCells = cells;
@@ -4183,15 +4244,15 @@ QVariantMap FieldBackend::saveFieldCompressed(const QString& path)
 // кнопкой «Открыть поле…»; при отсутствии расширения дописывается .pwefieldz.
 static bool fieldCompressedForPath(const QString& path)
 {
-    return QFileInfo(path.trimmed()).suffix().compare(QStringLiteral("pwefield"),
-                                                      Qt::CaseInsensitive) != 0;
+    return QFileInfo(path.trimmed())
+               .suffix()
+               .compare(QStringLiteral("pwefield"), Qt::CaseInsensitive) != 0;
 }
 
 QVariantMap FieldBackend::fieldSaveTarget(const QString& path) const
 {
     const bool compressed = fieldCompressedForPath(path);
-    const QString suffix =
-        compressed ? QStringLiteral("pwefieldz") : QStringLiteral("pwefield");
+    const QString suffix = compressed ? QStringLiteral("pwefieldz") : QStringLiteral("pwefield");
     QVariantMap out = checkSaveTarget(path, suffix);
     out.insert(QStringLiteral("suffix"), suffix);
     out.insert(QStringLiteral("compressed"), compressed);
@@ -4421,9 +4482,8 @@ QVariantMap FieldBackend::loadField(const QString& path)
         return fail(QStringLiteral("версия файла %1 не поддерживается (программа понимает до %2)")
                         .arg(version)
                         .arg(kFieldVersion));
-    const bool compressed =
-        (version == static_cast<quint32>(kFieldVersionCompressedLegacy) ||
-         version == static_cast<quint32>(kFieldVersionCompressed));
+    const bool compressed = (version == static_cast<quint32>(kFieldVersionCompressedLegacy) ||
+                             version == static_cast<quint32>(kFieldVersionCompressed));
     const bool valuesAsFloat = (version >= static_cast<quint32>(kFieldVersionCompressed));
 
     quint32 headerSize = 0;
@@ -4454,8 +4514,8 @@ QVariantMap FieldBackend::loadField(const QString& path)
     if (sliceArray.isEmpty())
         return fail(QStringLiteral("в файле нет срезов"));
     if (sliceArray.size() > kHardMaxSlices)
-        return fail(QStringLiteral("срезов больше %1 — файл не от этой программы")
-                        .arg(kHardMaxSlices));
+        return fail(
+            QStringLiteral("срезов больше %1 — файл не от этой программы").arg(kHardMaxSlices));
 
     std::vector<pwe::FieldSlice> slices;
     slices.reserve(static_cast<size_t>(sliceArray.size()));

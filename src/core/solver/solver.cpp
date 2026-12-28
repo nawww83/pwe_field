@@ -422,11 +422,8 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
             }
             passWeight[1] = std::max(pass1WorkCum.back(), 1.0e-9);
         }
-        auto pass1WorkFraction = [&](double xPhys) {
+        auto pass1WorkDone = [&](double xPhys) {
             if (pass1WorkCuts.size() < 2)
-                return 0.0;
-            const double total = pass1WorkCum.back();
-            if (!(total > 0.0))
                 return 0.0;
             const double x = std::clamp(xPhys, cfg.x0, cfg.xMax);
             const auto it = std::upper_bound(pass1WorkCuts.begin(), pass1WorkCuts.end(), x);
@@ -434,13 +431,18 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
             if (hi == 0)
                 return 0.0;
             if (hi >= pass1WorkCuts.size())
-                return 1.0;
+                return pass1WorkCum.back();
             const size_t lo = hi - 1;
             const double a = pass1WorkCuts[lo];
             const double b = pass1WorkCuts[hi];
             const double inner = (b > a) ? std::clamp((x - a) / (b - a), 0.0, 1.0) : 0.0;
-            const double done = pass1WorkCum[lo] + inner * (pass1WorkCum[hi] - pass1WorkCum[lo]);
-            return std::clamp(done / total, 0.0, 1.0);
+            return pass1WorkCum[lo] + inner * (pass1WorkCum[hi] - pass1WorkCum[lo]);
+        };
+        auto pass1WorkFraction = [&](double xPhys) {
+            const double total = (pass1WorkCuts.size() >= 2) ? pass1WorkCum.back() : 0.0;
+            if (!(total > 0.0))
+                return 0.0;
+            return std::clamp(pass1WorkDone(xPhys) / total, 0.0, 1.0);
         };
         if (multiPass) {
             if (requestedPasses >= 2) {
@@ -814,6 +816,11 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
         // несимметричной, и мелкий шаг нужен только там, где этот наклон есть.
         // Уточнение с начала трассы остаётся крайней мерой (см. ниже).
         // Возвращает true, если не помогло и дробление.
+        // Для динамического учёта живой карты в прогрессе: начало прохода и
+        // число кадров, которые будут построены (заполняются в цикле проходов).
+        auto tPassWall = Clock::now();
+        bool passHasLive = false;
+        long passLiveFramesTotal = 0;
         auto march = [&](double dxStep) -> bool {
             // Крутой участок тянется несколько шагов, поэтому размер удачного
             // шага переходит в следующий: иначе каждый шаг сначала тратил бы
@@ -1013,8 +1020,7 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                 // живая карта, выход из объекта), сбрасываем накопленную
                 // широкоугольную коррекцию до SOR: тогда предыдущее поле un
                 // (basePrev) тоже окажется уже скорректированным.
-                if (cfg.wideAngle && wideAccum > 0.0 &&
-                    baseSyncNeededAt(x + step, stepOnFine))
+                if (cfg.wideAngle && wideAccum > 0.0 && baseSyncNeededAt(x + step, stepOnFine))
                     flushWideAngle();
                 double maxAbs = 0.0;
                 bool converged = false;
@@ -1228,7 +1234,8 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                                                     double bestBound = xRef;
                                                     double bestDist = 1.0e30;
                                                     for (int ri = 0; ri < refined.count; ++ri) {
-                                                        const ObjectXInterval& riv = refined.items[ri];
+                                                        const ObjectXInterval& riv =
+                                                            refined.items[ri];
                                                         const double bound =
                                                             passBackward ? riv.x1 : riv.x0;
                                                         const double d = std::abs(bound - xRef);
@@ -1270,10 +1277,9 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                                                                                        xHit)
                                                     : reflectionPhaseBackwardToForward(k0, cfg.xMax,
                                                                                        xHit);
-                                            const Complex coef =
-                                                wideReflectCorr
-                                                    ? (0.25 * refl * phaseFactor)
-                                                    : Complex(0.0, 0.0);
+                                            const Complex coef = wideReflectCorr
+                                                                     ? (0.25 * refl * phaseFactor)
+                                                                     : Complex(0.0, 0.0);
                                             const Complex val =
                                                 wideReflectCorr
                                                     ? coef * u[idx]
@@ -1336,9 +1342,9 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                             for (size_t i = 0; i < cells; ++i)
                                 srcField[i] = (*inc)[i] * srcSub[b][i];
                             if (stepOnFine) {
-                                downsampleSourceConservative(srcField, fineBlock.ny,
-                                                             fineBlock.nz, layer.field,
-                                                             baseBlock.ny, baseBlock.nz);
+                                downsampleSourceConservative(srcField, fineBlock.ny, fineBlock.nz,
+                                                             layer.field, baseBlock.ny,
+                                                             baseBlock.nz);
                             } else {
                                 layer.field = std::move(srcField);
                             }
@@ -1365,14 +1371,12 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                 const double xNew = x + step;
                 const bool targetOrLiveCross = targetOrLiveCrossAt(xNew);
                 const bool needBase =
-                    stepOnFine &&
-                    (targetOrLiveCross ||
-                     (passAdaptive && xNew < passSEnd - epsX && !insidePassObject(xNew)));
+                    stepOnFine && (targetOrLiveCross || (passAdaptive && xNew < passSEnd - epsX &&
+                                                         !insidePassObject(xNew)));
 
                 if (cfg.wideAngle) {
                     wideAccum += step;
-                    bool flushNow =
-                        wideAccum >= wideBatchMax - epsX || xNew >= passSEnd - epsX;
+                    bool flushNow = wideAccum >= wideBatchMax - epsX || xNew >= passSEnd - epsX;
                     if (!flushNow && (stepOnFine ? needBase : targetOrLiveCross))
                         flushNow = true;
                     if (!flushNow && subdiv > 0)
@@ -1454,13 +1458,12 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                             basePrev = baseCurr;
                         } else {
                             resampleGridField(un, fineBlock.ny, fineBlock.nz, basePrev,
-                                              baseBlock.ny, baseBlock.nz, workers, k0,
-                                              baseBlock.dy, baseBlock.dz);
+                                              baseBlock.ny, baseBlock.nz, workers, k0, baseBlock.dy,
+                                              baseBlock.dz);
                             zeroFieldEdges(basePrev, baseBlock.ny, baseBlock.nz);
                         }
-                        resampleGridField(u, fineBlock.ny, fineBlock.nz, baseCurr,
-                                          baseBlock.ny, baseBlock.nz, workers, k0, baseBlock.dy,
-                                          baseBlock.dz);
+                        resampleGridField(u, fineBlock.ny, fineBlock.nz, baseCurr, baseBlock.ny,
+                                          baseBlock.nz, workers, k0, baseBlock.dy, baseBlock.dz);
                         zeroFieldEdges(baseCurr, baseBlock.ny, baseBlock.nz);
                         baseCurrValid = true;
                     } else {
@@ -1553,16 +1556,54 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                 }
 
                 if (progress) {
+                    // Динамический вес кадров живой карты: измеряем темп
+                    // не-живых шагов на единицу статической работы и
+                    // переводим потраченное/оставшееся время кадров в те же
+                    // единицы. Так доля прогресса остаётся пропорциональна
+                    // реальному времени и при разном числе потоков (кадры
+                    // масштабируются хуже SOR), и при разных dx/сетке.
+                    double liveWorkNow = 0.0;
+                    double liveWorkTotal = 0.0;
+                    if (passHasLive && prof.liveFrames > 0 && prof.live > 0.0) {
+                        const double wDone1 = pass1WorkDone(x);
+                        const double wallSec =
+                            std::chrono::duration<double>(Clock::now() - tPassWall).count();
+                        const double nonLiveSec = wallSec - prof.live;
+                        if (wDone1 > 0.0 && nonLiveSec > 0.0) {
+                            const double secPerWork = nonLiveSec / wDone1;
+                            if (secPerWork > 0.0) {
+                                const long framesTotal =
+                                    std::max<long>(passLiveFramesTotal, prof.liveFrames);
+                                const double livePerFrame =
+                                    prof.live / static_cast<double>(prof.liveFrames);
+                                liveWorkNow = prof.live / secPerWork;
+                                liveWorkTotal = livePerFrame * framesTotal / secPerWork;
+                            }
+                        }
+                    }
                     char note[192];
                     if (!multiPass) {
-                        const double fraction = pass1WorkFraction(x);
+                        double fraction = pass1WorkFraction(x);
+                        if (liveWorkTotal > 0.0 || liveWorkNow > 0.0) {
+                            const double wDone1 = pass1WorkDone(x);
+                            const double total = passWeight[1] + liveWorkTotal;
+                            fraction = (wDone1 + liveWorkNow) / std::max(total, 1.0e-12);
+                        }
                         std::snprintf(note, sizeof(note), "Марш по X: %d м, поле %.1f дБ",
                                       static_cast<int>(std::lround(x)),
                                       20.0 * std::log10(std::max(maxAbs, 1.0e-30)));
                         progress(std::clamp(fraction, 0.0, 1.0), note);
                     } else {
-                        const double localFrac = passLocalFraction(passIndex, x);
-                        const double fraction = weightedFraction(passIndex, localFrac);
+                        double fraction;
+                        if (passIndex == 1 && (liveWorkTotal > 0.0 || liveWorkNow > 0.0)) {
+                            const double wDone1 = pass1WorkDone(x);
+                            const double total =
+                                passWeight[1] + liveWorkTotal + passWeight[2] + passWeight[3];
+                            fraction = (wDone1 + liveWorkNow) / std::max(total, 1.0e-12);
+                        } else {
+                            const double localFrac = passLocalFraction(passIndex, x);
+                            fraction = weightedFraction(passIndex, localFrac);
+                        }
                         const double xNote = passPhysX(x);
                         std::snprintf(note, sizeof(note), "Проход %d/%d: %d м, поле %.1f дБ",
                                       passIndex, requestedPasses,
@@ -1616,6 +1657,11 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
         double minDxAll = cfg.dx;
         double effectiveDxAll = cfg.dx;
         int totalSorFailures = 0;
+        // Работа кадров живой карты в тех же единицах, что и passWeight, по
+        // факту замера (кадры равномерны по трассе, но их стоимость меняется
+        // с числом потоков и сеткой). Добавляется к весу первого прохода после
+        // его окончания, чтобы отражённые проходы не «прыгали» по прогрессу.
+        double pass1LiveWork = 0.0;
         for (passIndex = 1; passIndex <= requestedPasses; ++passIndex) {
             passBackward = (passIndex == 2);
             passAdaptive = adaptive && (passIndex == 1);
@@ -1721,6 +1767,19 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
             if (passAdaptive && !fineActive && x <= passSStart + epsX && insidePassObject(x))
                 switchToFine();
 
+            // Живая карта строится только в прямом первом проходе. Считаем
+            // полное число кадров и время прохода, чтобы доля прогресса
+            // включала их реальную стоимость, а не только шаги SOR.
+            tPassWall = Clock::now();
+            passHasLive =
+                live && (!multiPass || (passIndex == 1 && !passBackward)) && passSEnd > passSStart;
+            passLiveFramesTotal = 0;
+            if (passHasLive) {
+                const double liveStep = std::max(1.0, (passSEnd - passSStart) / kMaxLiveFrames);
+                for (double nx = passSStart + liveStep; nx < passSEnd - epsX; nx += liveStep)
+                    ++passLiveFramesTotal;
+            }
+
             diverged = false;
             res.effectiveDx = cfg.dx;
             res.minDx = cfg.dx;
@@ -1777,6 +1836,26 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                 }
             }
 
+            // Замер работы живой карты за первый проход переносим в вес
+            // прохода для многопроходного расчёта: остаток после него будет
+            // считаться от уже накопленной доли без скачка.
+            if (passIndex == 1 && passHasLive && prof.liveFrames > 0 && prof.live > 0.0 &&
+                passWeight[1] > 0.0) {
+                const double wallSec =
+                    std::chrono::duration<double>(Clock::now() - tPassWall).count();
+                const double nonLiveSec = wallSec - prof.live;
+                if (nonLiveSec > 0.0) {
+                    const double secPerWork = nonLiveSec / passWeight[1];
+                    if (secPerWork > 0.0) {
+                        const long framesTotal =
+                            std::max<long>(passLiveFramesTotal, prof.liveFrames);
+                        const double livePerFrame =
+                            prof.live / static_cast<double>(prof.liveFrames);
+                        pass1LiveWork = livePerFrame * framesTotal / secPerWork;
+                    }
+                }
+            }
+
             totalStepsAll += steps;
             totalIterAll += totalIterations;
             minDxAll = std::min(minDxAll, res.minDx);
@@ -1810,6 +1889,10 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
                     break;
                 }
             }
+            if (passIndex == 1 && pass1LiveWork > 0.0) {
+                passWeight[1] += pass1LiveWork;
+                refreshTotalPassWeight();
+            }
             if (diverged || res.canceled)
                 break;
         }
@@ -1817,6 +1900,8 @@ SolverResult PweSolver::run(const SolverConfig& cfgIn, const std::atomic_bool* c
         res.steps = totalStepsAll;
         res.wideAngleCalls = prof.wideCalls;
         res.wideAngleSec = prof.wide;
+        res.liveSec = prof.live;
+        res.liveFrames = prof.liveFrames;
         res.objectRefineSteps = objectRefineSteps;
         res.avgSorIterations = (totalStepsAll > 0) ? totalIterAll / totalStepsAll : 0.0;
         res.sorFailures = totalSorFailures;

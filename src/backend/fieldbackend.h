@@ -351,6 +351,9 @@ private:
     double m_etaBaseFraction = 0.0;
     double m_etaLastFraction = 0.0;
     double m_etaSec = -1.0;
+    // true — начало установившегося темпа уже зафиксировано (после стартовой
+    // паузы ~2 с): оценка остатка не включает подготовку сетки и источника.
+    bool m_etaAnchored = false;
     QString m_etaText;
     // Счётчик прошедшего времени: тикает раз в секунду, пока идёт расчёт.
     QTimer m_clockTimer;
@@ -367,6 +370,8 @@ private:
     double m_calibSorIter = 0.0;
     double m_calibDxOverDz = 0.0;
     double m_calibCells = 0.0;
+    // Секунд на ячейку на один кадр живой карты (по замерам без объектов).
+    double m_calibLiveSecPerCellFrame = 0.0;
     // Оценка настроек последнего расчёта: по ней в предупреждениях видно,
     // не слаб ли PML, с которым реально считали.
     pwe::SolverAdvice m_advice;

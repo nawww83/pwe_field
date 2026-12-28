@@ -82,7 +82,7 @@ Headless smoke-тест QML (`pwe_qml`) запускается через CTest 
     *   Все тяжёлые циклы по сетке в `solver_step.cpp` и `solver_mg.cpp` (включая скалярные произведения и нормы в `BiCGSTAB`) должны распараллеливаться через OpenMP с учётом `liveWorkerCount`.
     *   Внутри итераций шага необходимо проверять флаги `pause` (`waitWhilePaused`) и `cancel`.
     *   При параллельном запуске CTest все параллельные тесты (включая `terrain_and_marching` и `wide_angle_and_slope`) ограничены `OMP_NUM_THREADS=2;OMP_WAIT_POLICY=PASSIVE` во избежание избыточной конкуренции потоков; `pwe_core.threading_and_perf` помечен `RUN_SERIAL TRUE`. Для запуска тяжёлых сеток в тестах ядра используется переменная окружения `PWE_FULL_TESTS=1`.
-    *   Оценка остатка времени (`FieldBackend::updateEta`) опирается на чистый прирост от `m_etaBaseFraction`, а веса прогресса в `solver.cpp` (`pass1WorkFraction`) учитывают `objectMarchWorkFactor`.
+    *   Оценка остатка времени (`FieldBackend::updateEta`) опирается на чистый прирост от `m_etaBaseFraction` (начало установившегося темпа фиксируется после ~2 с), а веса прогресса в `solver.cpp` (`pass1WorkFraction`) учитывают `objectMarchWorkFactor` и динамически измеренную стоимость кадров живой карты.
 
 3.  **Интерфейс, графика и локализация:**
     *   Весь пользовательский интерфейс, предупреждения (`advise`), сообщения об ошибках и записи журнала (`pwe::logging`) оформляются на **русском языке**.
