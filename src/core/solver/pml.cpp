@@ -1,5 +1,5 @@
+#include "internal.hpp"
 #include "solver.hpp"
-#include "solver_internal.hpp"
 #include "terrain.hpp"
 
 #include <algorithm>

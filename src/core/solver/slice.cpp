@@ -1,4 +1,4 @@
-#include "solver_slice.hpp"
+#include "slice.hpp"
 
 #include "fft2.hpp"
 

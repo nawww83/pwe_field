@@ -1,7 +1,7 @@
 #pragma once
 
-#include "solver_grid.hpp"
-#include "solver_internal.hpp"
+#include "grid.hpp"
+#include "internal.hpp"
 
 #include <string>
 #include <vector>

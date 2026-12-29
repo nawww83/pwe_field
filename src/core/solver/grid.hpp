@@ -1,6 +1,6 @@
 #pragma once
 
-#include "solver_internal.hpp"
+#include "internal.hpp"
 
 #include <memory>
 #include <vector>

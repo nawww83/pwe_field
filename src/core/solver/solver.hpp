@@ -159,7 +159,7 @@ struct SolverConfig {
     bool mixedSlope = true;
 
     // Гасить смешанный член ∂²/∂y∂z в PML (см. mixedSlopeWeight в
-    // solver_internal.hpp).
+    // internal.hpp).
     // В рабочей области он сохраняется полностью; в слое плавно выключается
     // по локальной величине растяжения. false — оставить как есть (для
     // диагностики: на пирамиде это даёт разгон поля в верхнем PML).
@@ -238,7 +238,7 @@ struct PmlAutoResult {
 };
 
 // Подбор параметров PML по текущим настройкам: частоте, сетке, ширине луча
-// и рельефу. См. src/core/solver/solver_pml.cpp.
+// и рельефу. См. src/core/solver/pml.cpp.
 PmlAutoResult tunePml(const SolverConfig& cfg);
 
 // Ожидаемое отражение от слоя, дБ. Считается по тому же профилю, что строит

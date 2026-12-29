@@ -1,5 +1,5 @@
-#include "solver_internal.hpp"
-#include "solver_mg.hpp"
+#include "internal.hpp"
+#include "multigrid.hpp"
 
 #include <algorithm>
 #include <cmath>

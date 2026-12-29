@@ -1,4 +1,4 @@
-#include "solver_grid.hpp"
+#include "grid.hpp"
 
 #include "fft2.hpp"
 
@@ -339,8 +339,7 @@ void GridBlock::applyWideAngle(std::vector<Complex>& field, double step, Profile
     prof.wide += since(tWide);
 }
 
-void GridBlock::applyWideAngleSourceShift(std::vector<Complex>& field, double distance,
-                                          int workers)
+void GridBlock::applyWideAngleSourceShift(std::vector<Complex>& field, double distance, int workers)
 {
     if (!(distance > 0.0) || ny <= 0 || nz <= 0 ||
         static_cast<size_t>(ny) * static_cast<size_t>(nz) != field.size())

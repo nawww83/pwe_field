@@ -95,12 +95,17 @@ add_library(pwe_core STATIC
     src/core/terrain.cpp
     src/core/object.cpp
     src/core/solver/solver.cpp
-    src/core/solver/solver_grid.cpp
-    src/core/solver/solver_mg.cpp
-    src/core/solver/solver_slice.cpp
-    src/core/solver/solver_step.cpp
-    src/core/solver/solver_threads.cpp
-    src/core/solver/solver_pml.cpp
+    src/core/solver/run_setup.cpp
+    src/core/solver/run_step.cpp
+    src/core/solver/run_reflect.cpp
+    src/core/solver/run_passes.cpp
+    src/core/solver/run_finalize.cpp
+    src/core/solver/grid.cpp
+    src/core/solver/multigrid.cpp
+    src/core/solver/slice.cpp
+    src/core/solver/step.cpp
+    src/core/solver/threads.cpp
+    src/core/solver/pml.cpp
     src/core/advice.cpp
 )
 target_include_directories(pwe_core PUBLIC

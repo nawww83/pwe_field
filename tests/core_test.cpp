@@ -1,9 +1,9 @@
 #include "antenna.hpp"
 #include "fft2.hpp"
 #include "logging.hpp"
+#include "solver/grid.hpp"
+#include "solver/internal.hpp"
 #include "solver/solver.hpp"
-#include "solver/solver_grid.hpp"
-#include "solver/solver_internal.hpp"
 
 #include <algorithm>
 #include <atomic>

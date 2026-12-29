@@ -1,4 +1,4 @@
-#include "solver_mg.hpp"
+#include "multigrid.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -557,8 +557,8 @@ void smoothLevel(MgLevel& L, std::vector<Complex>& x, const std::vector<Complex>
             dp[0] = Complex(0.0, 0.0);
             for (int m = 1; m <= nz - 2; ++m) {
                 const size_t idx = row + static_cast<size_t>(m);
-                Complex rhs = b[idx] - L.coefYsub[idx] * x[idx - nz] -
-                              L.coefYsup[idx] * x[idx + nz];
+                Complex rhs =
+                    b[idx] - L.coefYsub[idx] * x[idx - nz] - L.coefYsup[idx] * x[idx + nz];
                 if (L.hasMixed) {
                     const Complex diff =
                         x[idx + nz + 1] - x[idx + nz - 1] - x[idx - nz + 1] + x[idx - nz - 1];
@@ -600,11 +600,11 @@ void smoothLevel(MgLevel& L, std::vector<Complex>& x, const std::vector<Complex>
                         static_cast<size_t>(j) * static_cast<size_t>(nz) + static_cast<size_t>(m);
                     const double w = L.coefW[idx];
                     const Complex Asub = AySub[static_cast<size_t>(j)] * w;
-                    Complex rhs = b[idx] - L.coefZsub[idx] * x[idx - 1] -
-                                  L.coefZsup[idx] * x[idx + 1];
+                    Complex rhs =
+                        b[idx] - L.coefZsub[idx] * x[idx - 1] - L.coefZsup[idx] * x[idx + 1];
                     if (L.hasMixed) {
-                        const Complex diff = x[idx + nz + 1] - x[idx + nz - 1] -
-                                             x[idx - nz + 1] + x[idx - nz - 1];
+                        const Complex diff =
+                            x[idx + nz + 1] - x[idx + nz - 1] - x[idx - nz + 1] + x[idx - nz - 1];
                         rhs -= L.coefMix[idx] * diff;
                     }
                     dp[static_cast<size_t>(j)] =
@@ -612,16 +612,16 @@ void smoothLevel(MgLevel& L, std::vector<Complex>& x, const std::vector<Complex>
                 }
                 line[static_cast<size_t>(ny - 2)] = dp[static_cast<size_t>(ny - 2)];
                 for (int j = ny - 3; j >= 1; --j) {
-                    const size_t idx = static_cast<size_t>(j) * static_cast<size_t>(nz) +
-                                       static_cast<size_t>(m);
+                    const size_t idx =
+                        static_cast<size_t>(j) * static_cast<size_t>(nz) + static_cast<size_t>(m);
                     line[static_cast<size_t>(j)] =
                         dp[static_cast<size_t>(j)] - cpY[idx] * line[static_cast<size_t>(j + 1)];
                 }
                 line[0] = Complex(0.0, 0.0);
                 line[static_cast<size_t>(ny - 1)] = Complex(0.0, 0.0);
                 for (int j = 1; j < ny - 1; ++j) {
-                    const size_t idx = static_cast<size_t>(j) * static_cast<size_t>(nz) +
-                                       static_cast<size_t>(m);
+                    const size_t idx =
+                        static_cast<size_t>(j) * static_cast<size_t>(nz) + static_cast<size_t>(m);
                     x[idx] += kMgOmega * (line[static_cast<size_t>(j)] - x[idx]);
                 }
             }
@@ -668,8 +668,8 @@ Complex dotConj(const std::vector<Complex>& a, const std::vector<Complex>& b, in
     double re = 0.0;
     double im = 0.0;
     const size_t n = a.size();
-#pragma omp parallel for schedule(static) num_threads(workers) reduction(+ : re, im) \
-    if (workers > 1)
+#pragma omp parallel for schedule(static) num_threads(workers) \
+    reduction(+ : re, im) if (workers > 1)
     for (size_t i = 0; i < n; ++i) {
         const Complex prod = std::conj(a[i]) * b[i];
         re += prod.real();
@@ -1046,8 +1046,8 @@ bool MgWorkspace::solveDielectricStep(const SolverConfig& cfg, double k0, double
     }
 
     double maxNorm = 0.0;
-#pragma omp parallel for schedule(static) num_threads(workers) reduction(max : maxNorm) \
-    if (workers > 1)
+#pragma omp parallel for schedule(static) num_threads(workers) \
+    reduction(max : maxNorm) if (workers > 1)
     for (size_t i = 0; i < N; ++i) {
         const double v = std::norm(x[i]);
         if (std::isfinite(v) && v > maxNorm)
