@@ -260,7 +260,7 @@ ApplicationWindow {
         // Отключение ускоряет расчёт, но анимации не будет.
         property bool liveMap: true
 
-        property string slices: "40, 90, 180"
+        property string slices: "40, [50, 60, 2], 180"
         property string mode: "field"
     }
 

@@ -1447,7 +1447,7 @@ bool FieldBackend::configFromParams(const QVariantMap& params, pwe::SolverConfig
         estimateSolverBytes(cfg, gridCells, plannedScale, 0) + terrainBytes;
     const int maxSlices =
         sliceLimitForSolver(m_budgetBytes, solverBaseBytes, gridCells, cfg.grid.ny, extraPerSlice);
-    cfg.sliceRanges = parseSlices(paramString(params, "slices", QStringLiteral("40, 90, 180")),
+    cfg.sliceRanges = parseSlices(paramString(params, "slices", QStringLiteral("40, [50, 60, 2], 180")),
                                   cfg.xMax, maxSlices);
 
     const int sliceCount = static_cast<int>(cfg.sliceRanges.size());
