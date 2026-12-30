@@ -34,6 +34,146 @@ constexpr double kPi = 3.14159265358979323846;
 
 using Projected = terrainview::Projected;
 
+// Точка в плане (физические координаты x, y, м).
+struct PlanPoint {
+    double x = 0.0;
+    double y = 0.0;
+};
+
+// Попадает ли точка (x, y) в проекцию (пятно) объекта на горизонтальную
+// плоскость. Для параллелепипеда, МКД и тоннеля берегутся собственные оси
+// с учётом поворота; для сферы — круг радиуса radius.
+bool footprintContains(const pwe::ObjectGeometry& g, double x, double y)
+{
+    if (!g.enabled)
+        return false;
+    if (g.shape == pwe::ObjectShape::Sphere) {
+        const double dx = x - g.centerX;
+        const double dy = y - g.centerY;
+        return dx * dx + dy * dy <= g.radius * g.radius;
+    }
+    const double du = x - g.centerX;
+    const double dv = y - g.centerY;
+    const double u = g.cosYaw * du + g.sinYaw * dv;
+    const double v = -g.sinYaw * du + g.cosYaw * dv;
+    return std::abs(u) <= g.halfX && std::abs(v) <= g.halfY;
+}
+
+// Внешний контур пятна объекта в плане (против часовой стрелки). Для тоннеля
+// это габарит наружной оболочки, а не внутренний просвет.
+std::vector<PlanPoint> footprintPolygon(const pwe::ObjectGeometry& g)
+{
+    std::vector<PlanPoint> points;
+    if (!g.enabled)
+        return points;
+    if (g.shape == pwe::ObjectShape::Sphere) {
+        if (!(g.radius > 0.0))
+            return points;
+        constexpr int kSegments = 72;
+        points.reserve(kSegments);
+        for (int i = 0; i < kSegments; ++i) {
+            const double angle = 2.0 * kPi * static_cast<double>(i) / kSegments;
+            points.push_back(PlanPoint{g.centerX + g.radius * std::cos(angle),
+                                       g.centerY + g.radius * std::sin(angle)});
+        }
+        return points;
+    }
+    if (!(g.halfX > 0.0) && !(g.halfY > 0.0))
+        return points;
+    const double local[4][2] = {
+        {-g.halfX, -g.halfY}, {g.halfX, -g.halfY}, {g.halfX, g.halfY}, {-g.halfX, g.halfY}};
+    points.reserve(4);
+    for (const auto& corner : local) {
+        points.push_back(PlanPoint{g.centerX + g.cosYaw * corner[0] - g.sinYaw * corner[1],
+                                   g.centerY + g.sinYaw * corner[0] + g.cosYaw * corner[1]});
+    }
+    return points;
+}
+
+// Отсечение выпуклого многоугольника прямоугольником области рельефа
+// (алгоритм Сазерленда–Ходжмана). Без него объект у края трассы рисовал бы
+// проекцию за пределами показанной поверхности.
+std::vector<PlanPoint> clipPlanPolygon(const std::vector<PlanPoint>& polygon, double xMin,
+                                       double xMax, double yMin, double yMax)
+{
+    std::vector<PlanPoint> out = polygon;
+    auto clipEdge = [](const std::vector<PlanPoint>& in, auto inside, auto intersect) {
+        std::vector<PlanPoint> result;
+        if (in.empty())
+            return result;
+        result.reserve(in.size() + 1);
+        PlanPoint prev = in.back();
+        bool prevInside = inside(prev);
+        for (const PlanPoint& curr : in) {
+            const bool currInside = inside(curr);
+            if (currInside) {
+                if (!prevInside)
+                    result.push_back(intersect(prev, curr));
+                result.push_back(curr);
+            } else if (prevInside) {
+                result.push_back(intersect(prev, curr));
+            }
+            prev = curr;
+            prevInside = currInside;
+        }
+        return result;
+    };
+    auto atX = [](double x) {
+        return [x](const PlanPoint& a, const PlanPoint& b) {
+            const double t = (x - a.x) / (b.x - a.x);
+            return PlanPoint{x, a.y + (b.y - a.y) * t};
+        };
+    };
+    auto atY = [](double y) {
+        return [y](const PlanPoint& a, const PlanPoint& b) {
+            const double t = (y - a.y) / (b.y - a.y);
+            return PlanPoint{a.x + (b.x - a.x) * t, y};
+        };
+    };
+    out = clipEdge(
+        out, [xMin](const PlanPoint& p) { return p.x >= xMin; }, atX(xMin));
+    out = clipEdge(
+        out, [xMax](const PlanPoint& p) { return p.x <= xMax; }, atX(xMax));
+    out = clipEdge(
+        out, [yMin](const PlanPoint& p) { return p.y >= yMin; }, atY(yMin));
+    out = clipEdge(
+        out, [yMax](const PlanPoint& p) { return p.y <= yMax; }, atY(yMax));
+    return out;
+}
+
+// Разбиение замкнутой границы на короткие отрезки, чтобы линия на экране
+// повторяла рельеф h(x, y), а не была хордой между углами объекта.
+std::vector<PlanPoint> resampleClosedBoundary(const std::vector<PlanPoint>& polygon, double maxStep)
+{
+    std::vector<PlanPoint> out;
+    if (polygon.size() < 2)
+        return out;
+    const double step = std::max(maxStep, 1.0e-6);
+    for (size_t i = 0; i < polygon.size(); ++i) {
+        const PlanPoint& a = polygon[i];
+        const PlanPoint& b = polygon[(i + 1) % polygon.size()];
+        const double dx = b.x - a.x;
+        const double dy = b.y - a.y;
+        const double length = std::sqrt(dx * dx + dy * dy);
+        const int segments = std::clamp(static_cast<int>(std::ceil(length / step)), 1, 256);
+        for (int k = 0; k < segments; ++k) {
+            const double t = static_cast<double>(k) / segments;
+            out.push_back(PlanPoint{a.x + dx * t, a.y + dy * t});
+        }
+    }
+    return out;
+}
+
+QColor footprintTint(const pwe::ObjectGeometry& g)
+{
+    return g.opaque ? QColor(214, 221, 238) : QColor(94, 218, 242);
+}
+
+QColor footprintLineColor(const pwe::ObjectGeometry& g)
+{
+    return g.opaque ? QColor(232, 237, 248) : QColor(126, 238, 255);
+}
+
 } // namespace
 
 TerrainViewItem::TerrainViewItem(QQuickItem* parent)
@@ -348,6 +488,25 @@ void TerrainViewItem::paint(QPainter* painter)
             QColor col(qRed(rgb), qGreen(rgb), qBlue(rgb));
             col = QColor(static_cast<int>(col.red() * shade), static_cast<int>(col.green() * shade),
                          static_cast<int>(col.blue() * shade));
+
+            // Проекция объектов на рельеф: ячейка в пределах пятна объекта
+            // слегка подкрашивается его цветом. Граница пятна отдельно
+            // рисуется контуром по поверхности h(x, y).
+            const double xCell = xMax * (static_cast<double>(i) + 0.5) / static_cast<double>(kCols);
+            const double yCell =
+                yMin + ySpan * (static_cast<double>(j) + 0.5) / static_cast<double>(kRows);
+            const pwe::ObjectGeometry* footprintOwner = nullptr;
+            for (const pwe::ObjectGeometry& object : objects) {
+                if (footprintContains(object, xCell, yCell))
+                    footprintOwner = &object;
+            }
+            if (footprintOwner) {
+                const QColor tint = footprintTint(*footprintOwner);
+                constexpr double kMix = 0.34;
+                col = QColor(static_cast<int>(col.red() * (1.0 - kMix) + tint.red() * kMix),
+                             static_cast<int>(col.green() * (1.0 - kMix) + tint.green() * kMix),
+                             static_cast<int>(col.blue() * (1.0 - kMix) + tint.blue() * kMix));
+            }
 
             Cell cell;
             cell.depth =
@@ -673,6 +832,44 @@ void TerrainViewItem::paint(QPainter* painter)
          << toScreen(project(halfWorldX, halfWorldY, 0.0))
          << toScreen(project(-halfWorldX, halfWorldY, 0.0));
     painter->drawPolygon(base);
+
+    // Контур проекции объектов на рельеф: точки контура пятна опускаются
+    // вертикально на поверхность z = h(x, y), поэтому линия повторяет
+    // неровности под объектом (и его фундаментом) и остаётся видна, даже
+    // когда сам объём закрыт склоном или находится вне кадра по высоте.
+    {
+        const double cellStep = std::max(
+            std::min(xMax / static_cast<double>(kCols), ySpan / static_cast<double>(kRows)),
+            1.0e-6);
+        const double yHigh = yMin + ySpan;
+        for (const pwe::ObjectGeometry& object : objects) {
+            std::vector<PlanPoint> polygon = footprintPolygon(object);
+            polygon = clipPlanPolygon(polygon, 0.0, xMax, yMin, yHigh);
+            const std::vector<PlanPoint> boundary = resampleClosedBoundary(polygon, cellStep);
+            if (boundary.size() < 3)
+                continue;
+            QPolygonF line;
+            line.reserve(static_cast<qsizetype>(boundary.size()));
+            for (const PlanPoint& point : boundary) {
+                const double h = pwe::sampleTerrain(cfg, point.x, point.y).h;
+                const auto w = worldFromPhysical(point.x, point.y, h);
+                line << toScreen(project(w[0], w[1], w[2]));
+            }
+            painter->save();
+            painter->setBrush(Qt::NoBrush);
+            const QColor halo(12, 14, 18, 210);
+            const QColor color = footprintLineColor(object);
+            QPen haloPen(halo, 3.6, Qt::DashLine, Qt::RoundCap, Qt::RoundJoin);
+            haloPen.setDashPattern({5.0, 3.0});
+            painter->setPen(haloPen);
+            painter->drawPolygon(line);
+            QPen colorPen(color, 1.8, Qt::DashLine, Qt::RoundCap, Qt::RoundJoin);
+            colorPen.setDashPattern({5.0, 3.0});
+            painter->setPen(colorPen);
+            painter->drawPolygon(line);
+            painter->restore();
+        }
+    }
 
     // Индикатор прогресса расчёта: яркая поперечная линия на текущей
     // дальности марша x = progressMax, пересекающая трассу по всей ширине Y и
