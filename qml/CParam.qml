@@ -32,13 +32,10 @@ RowLayout {
         elide: Text.ElideRight
     }
 
-    ComboBox {
+    WheelComboBox {
         id: box
         Layout.preferredWidth: 164
         font.pixelSize: 12
-        // Колесо над списком меняет значение — при прокрутке панели это
-        // приводило к случайной смене типа рельефа.
-        wheelEnabled: false
         onActivated: (index) => cparam.activated(index)
     }
 }

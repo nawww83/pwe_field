@@ -309,6 +309,22 @@ void FieldMapItem::mousePressEvent(QMouseEvent* event)
     QQuickPaintedItem::mousePressEvent(event);
 }
 
+void FieldMapItem::setMarker(double y, double z)
+{
+    if (!std::isfinite(y) || !std::isfinite(z))
+        return;
+    if (m_yMax > m_yMin)
+        y = std::clamp(y, m_yMin, m_yMax);
+    if (m_zMax > m_zMin)
+        z = std::clamp(z, m_zMin, m_zMax);
+    if (m_hasMarker && m_markerY == y && m_markerZ == z)
+        return;
+    m_markerY = y;
+    m_markerZ = z;
+    m_hasMarker = true;
+    update();
+}
+
 void FieldMapItem::clearMarker()
 {
     if (!m_hasMarker)

@@ -57,6 +57,9 @@ public:
     bool equalAspect() const { return m_equalAspect; }
     void setEqualAspect(bool on);
 
+    // Передвигает перекрестие-маркер профиля: используется при ручной правке
+    // координат Y/Z в контекстном меню профилей.
+    Q_INVOKABLE void setMarker(double y, double z);
     // Убирает перекрестие-маркер профиля (после закрытия окна профиля).
     Q_INVOKABLE void clearMarker();
 

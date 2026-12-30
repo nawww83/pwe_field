@@ -1867,6 +1867,8 @@ ApplicationWindow {
 
         profileMenuWindow.pendingY = y
         profileMenuWindow.pendingZ = z
+        profileMenuYField.value = y
+        profileMenuZField.value = z
 
         const g = item.mapToGlobal(px, py)
         const w = profileMenuWindow.width
@@ -2586,14 +2588,13 @@ ApplicationWindow {
                                     }
                                 }
 
-                                ComboBox {
+                                WheelComboBox {
                                     id: autoGridQuality
                                     Layout.fillWidth: true
                                     font.pixelSize: 12
                                     model: ["Черновик (λ/4)", "Обычная (λ/6)", "Точная (λ/10)"]
                                     currentIndex: 0
                                     enabled: !backend.running && autoGrid.checked
-                                    wheelEnabled: false
                                     onActivated: window.applyAutoGrid()
                                 }
                             }
@@ -3001,12 +3002,11 @@ ApplicationWindow {
                                     Layout.alignment: Qt.AlignVCenter
                                 }
 
-                                ComboBox {
+                                WheelComboBox {
                                     id: objectSelector
                                     Layout.fillWidth: true
                                     Layout.minimumWidth: 180
                                     font.pixelSize: 12
-                                    wheelEnabled: false
                                     model: (p.objects || []).map(function(o, i) {
                                         return "Объект " + (i + 1)
                                                + (o && o.enabled === false ? " (выкл.)" : "")
@@ -3722,7 +3722,7 @@ ApplicationWindow {
                                 ToolTip.text: "Выбор дальности X для отображаемой 2D-карты поля."
                             }
 
-                            ComboBox {
+                            WheelComboBox {
                                 id: sliceCombo
                                 Layout.preferredWidth: 150
                                 font.pixelSize: 12
@@ -3740,7 +3740,6 @@ ApplicationWindow {
                                              : (backend.sliceData.x !== undefined
                                                 ? "x = " + backend.sliceData.x.toFixed(1) + " м"
                                                 : "идёт расчёт…")
-                                wheelEnabled: false
                                 onActivated: (index) => backend.selectSlice(index)
 
                                 HoverHandler {
@@ -4202,6 +4201,11 @@ ApplicationWindow {
                 width: 336
                 height: menuPanel.height
                 visible: false
+                // Отдельное окно не наследует тему главного: без этого
+                // элементы управления в нём рисуются светлым стилем.
+                Material.theme: Material.Dark
+                Material.accent: "#4da3ff"
+                Material.primary: "#1c1f24"
 
                 property real pendingY: 0
                 property real pendingZ: 0
@@ -4212,7 +4216,9 @@ ApplicationWindow {
                 function choose(orientation, replace) {
                     window.profileMenuChosen = true
                     window.showProfile(orientation,
-                                       orientation === "vertical" ? pendingY : pendingZ,
+                                       orientation === "vertical"
+                                       ? profileMenuYField.value
+                                       : profileMenuZField.value,
                                        replace)
                     close()
                 }
@@ -4254,6 +4260,24 @@ ApplicationWindow {
                         anchors.margins: 4
                         spacing: 0
 
+                        ProfileMenuField {
+                            id: profileMenuYField
+                            label: "Y профиля, м"
+                            from: backend.sliceData.yMin !== undefined
+                                  ? backend.sliceData.yMin : 0
+                            to: backend.sliceData.yMax !== undefined
+                                ? backend.sliceData.yMax : 1
+                            stepSize: backend.sliceData.dy !== undefined
+                                      && backend.sliceData.dy > 0
+                                      ? backend.sliceData.dy : 0.1
+                            decimals: 3
+                            onValueEdited: {
+                                profileMenuWindow.pendingY = value
+                                fieldMap.setMarker(profileMenuWindow.pendingY,
+                                                   profileMenuWindow.pendingZ)
+                            }
+                        }
+
                         ProfileMenuRow {
                             label: "Вертикальный профиль (" + (backend.zAbsolute ? "Z" : "Z′")
                                    + ") — открыть"
@@ -4269,6 +4293,24 @@ ApplicationWindow {
                         }
 
                         ProfileMenuSeparator {}
+
+                        ProfileMenuField {
+                            id: profileMenuZField
+                            label: (backend.zAbsolute ? "Z" : "Z′") + " профиля, м"
+                            from: backend.sliceData.zMin !== undefined
+                                  ? backend.sliceData.zMin : 0
+                            to: backend.sliceData.zMax !== undefined
+                                ? backend.sliceData.zMax : 1
+                            stepSize: backend.sliceData.dz !== undefined
+                                      && backend.sliceData.dz > 0
+                                      ? backend.sliceData.dz : 0.1
+                            decimals: 3
+                            onValueEdited: {
+                                profileMenuWindow.pendingZ = value
+                                fieldMap.setMarker(profileMenuWindow.pendingY,
+                                                   profileMenuWindow.pendingZ)
+                            }
+                        }
 
                         ProfileMenuRow {
                             label: "Горизонтальный профиль (Y) — открыть"

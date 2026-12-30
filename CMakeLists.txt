@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.25)
 
-project(pwe_field VERSION 1.6.0 LANGUAGES CXX)
+project(pwe_field VERSION 1.6.1 LANGUAGES CXX)
 
 # ---------------------------------------------------------------------------
 # Номер сборки
@@ -204,8 +204,10 @@ qt_add_qml_module(apppwe_field
         qml/DParam.qml
         qml/IParam.qml
         qml/CParam.qml
+        qml/WheelComboBox.qml
         qml/TerrainParams.qml
         qml/TerrainWindow.qml
+        qml/ProfileMenuField.qml
         qml/ProfileMenuRow.qml
         qml/ProfileMenuSeparator.qml
     # Типы C++ в QML регистрируются вручную в main.cpp (qmlRegisterType),

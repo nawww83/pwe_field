@@ -1904,7 +1904,9 @@ int main(int argc, char* argv[])
         p[QStringLiteral("slopeX")] = 0.0;
         p[QStringLiteral("slopeY")] = 0.0;
         p[QStringLiteral("pmlWidth")] = 8;
-        p[QStringLiteral("slices")] = QStringLiteral("10, 20");
+        // Дробный шаг: подписи должны различать 10.02 и 10.04, а не
+        // показывать подряд округлённое «10.0».
+        p[QStringLiteral("slices")] = QStringLiteral("10, [10.02, 10.04, 0.02], 20");
         p[QStringLiteral("mode")] = QStringLiteral("attenuation");
         p[QStringLiteral("sorMaxIter")] = 40;
         p[QStringLiteral("sorTol")] = 1.0e-4;
@@ -1919,10 +1921,14 @@ int main(int argc, char* argv[])
     QObject::connect(&backend, &FieldBackend::runningChanged, &app, [&]() {
         if (!backend.running())
             return;
-        const int expected = defaults ? 3 : 2;
-        if (backend.sliceLabels().size() != expected) {
-            std::cout << "slices:  FAIL во время счёта в списке " << backend.sliceLabels().size()
-                      << " записей вместо " << expected << '\n';
+        const int expected = defaults ? 3 : 4;
+        const QStringList labels = backend.sliceLabels();
+        if (labels.size() != expected ||
+            (!defaults && !(labels.value(1).contains(QStringLiteral("10.02")) &&
+                            labels.value(2).contains(QStringLiteral("10.04"))))) {
+            std::cout << "slices:  FAIL во время счёта в списке " << labels.size()
+                      << " записей вместо " << expected << " ("
+                      << labels.join(QStringLiteral(", ")).toStdString() << ")\n";
             ++failures;
         }
     });
@@ -1992,7 +1998,8 @@ int main(int argc, char* argv[])
             ++failures;
 
         if (!defaults) {
-            if (labels.size() != 2)
+            if (labels.size() != 4 || labels.value(1) != QStringLiteral("x = 10.02 м") ||
+                labels.value(2) != QStringLiteral("x = 10.04 м"))
                 ++failures;
             if (image.isNull() || image.width() != 48 || image.height() != 56)
                 ++failures;

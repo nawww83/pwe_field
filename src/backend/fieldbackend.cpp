@@ -1056,6 +1056,60 @@ std::vector<double> parseSlices(const QString& text, double xMax, int maxSlices)
     return out;
 }
 
+// Число знаков после запятой для подписей срезов. Одного знака мало для
+// дробного шага: [90, 95, 0.02] давал бы подряд «90.0, 90.0, 90.0…», и по
+// выпадающему списку нельзя было понять, какие дальности выбраны. Берём
+// минимум, который различает соседние срезы и не округляет саму дальность;
+// по умолчанию остаётся один знак, как и раньше.
+int sliceLabelDecimals(const std::vector<double>& values)
+{
+    constexpr int kMaxDecimals = 9;
+    int decimals = 1;
+
+    std::vector<double> sorted = values;
+    std::sort(sorted.begin(), sorted.end());
+    double minGap = std::numeric_limits<double>::infinity();
+    for (size_t i = 1; i < sorted.size(); ++i) {
+        const double gap = sorted[i] - sorted[i - 1];
+        const double tol = 1.0e-9 * std::max({1.0, std::abs(sorted[i]), std::abs(sorted[i - 1])});
+        if (gap > tol)
+            minGap = std::min(minGap, gap);
+    }
+    if (std::isfinite(minGap) && minGap > 0.0) {
+        while (decimals < kMaxDecimals && std::pow(10.0, -decimals) > minGap)
+            ++decimals;
+    }
+
+    for (double v : values) {
+        if (!std::isfinite(v))
+            continue;
+        const double tol = 1.0e-9 * std::max(1.0, std::abs(v));
+        while (decimals < kMaxDecimals) {
+            const double scale = std::pow(10.0, decimals);
+            const double rounded = std::round(v * scale) / scale;
+            if (std::abs(rounded - v) <= tol)
+                break;
+            ++decimals;
+        }
+    }
+    return decimals;
+}
+
+QString sliceLabel(double x, int decimals)
+{
+    return QStringLiteral("x = %1 м").arg(numfmt::number(x, decimals));
+}
+
+QStringList sliceLabelsForValues(const std::vector<double>& xs)
+{
+    const int decimals = sliceLabelDecimals(xs);
+    QStringList labels;
+    labels.reserve(static_cast<qsizetype>(xs.size()));
+    for (double x : xs)
+        labels << sliceLabel(x, decimals);
+    return labels;
+}
+
 // Подписи срезов по запрошенным дальностям. Дальности известны до расчёта,
 // поэтому список в панели можно заполнить сразу: иначе во время счёта он
 // пуст, хотя срезы уже запланированы. Отбор повторяет решатель (PweSolver:
@@ -1073,10 +1127,7 @@ QStringList sliceLabelsFor(const std::vector<double>& ranges, double x0, double 
     std::sort(targets.begin(), targets.end());
     targets.erase(std::unique(targets.begin(), targets.end()), targets.end());
 
-    QStringList labels;
-    for (double r : targets)
-        labels << QStringLiteral("x = %1 м").arg(numfmt::number(r, 1));
-    return labels;
+    return sliceLabelsForValues(targets);
 }
 
 // Текстовое имя величины на срезе для файла поля и обратное преобразование.
@@ -1447,8 +1498,8 @@ bool FieldBackend::configFromParams(const QVariantMap& params, pwe::SolverConfig
         estimateSolverBytes(cfg, gridCells, plannedScale, 0) + terrainBytes;
     const int maxSlices =
         sliceLimitForSolver(m_budgetBytes, solverBaseBytes, gridCells, cfg.grid.ny, extraPerSlice);
-    cfg.sliceRanges = parseSlices(paramString(params, "slices", QStringLiteral("40, [50, 60, 2], 180")),
-                                  cfg.xMax, maxSlices);
+    cfg.sliceRanges = parseSlices(
+        paramString(params, "slices", QStringLiteral("40, [50, 60, 2], 180")), cfg.xMax, maxSlices);
 
     const int sliceCount = static_cast<int>(cfg.sliceRanges.size());
     const double sliceBytes = static_cast<double>(gridCells) * kBytesPerSliceCell +
@@ -3600,9 +3651,8 @@ void FieldBackend::updateEta(double fraction, const pwe::SolverProgressInfo* inf
     // прогноз для будущих отражённых проходов.
     if (info->passIndex != m_etaPassIndex) {
         if (m_etaPassIndex > 0) {
-            const double dur = (m_etaPassElapsed > 0.5)
-                                   ? m_etaPassElapsed
-                                   : std::max(0.0, now - m_etaPassStartSec);
+            const double dur = (m_etaPassElapsed > 0.5) ? m_etaPassElapsed
+                                                        : std::max(0.0, now - m_etaPassStartSec);
             if (dur > 0.5) {
                 m_etaLastPassSec = dur;
                 if (m_etaPassIndex >= 2) {
@@ -3746,8 +3796,9 @@ void FieldBackend::onFinished(pwe::SolverResult&& result)
         // показанный кадр нельзя ни осмотреть, ни профилировать.
         const bool keepPreview = result.canceled && m_previewSlice && !m_sliceData.isEmpty();
         if (keepPreview) {
+            const int decimals = sliceLabelDecimals(std::vector<double>{m_previewSlice->x});
             const QString label =
-                QStringLiteral("x = %1 м · кадр").arg(numfmt::number(m_previewSlice->x, 1));
+                sliceLabel(m_previewSlice->x, decimals) + QStringLiteral(" · кадр");
             QStringList labels;
             labels << label;
             if (m_sliceLabels != labels) {
@@ -3901,9 +3952,11 @@ void FieldBackend::onFinished(pwe::SolverResult&& result)
         }
     }
 
-    m_sliceLabels.clear();
+    std::vector<double> sliceXs;
+    sliceXs.reserve(m_slices.size());
     for (const pwe::FieldSlice& slice : m_slices)
-        m_sliceLabels << QStringLiteral("x = %1 м").arg(numfmt::number(slice.x, 1));
+        sliceXs.push_back(slice.x);
+    m_sliceLabels = sliceLabelsForValues(sliceXs);
 
     m_runInfo = QStringLiteral("λ = %1 м · %2 шагов · SOR %3 итер./шаг · %4 с · потоков: %5")
                     .arg(numfmt::number(result.wavelength, 3))
@@ -5360,9 +5413,11 @@ QVariantMap FieldBackend::loadField(const QString& path)
     m_sliceObjects = std::move(sliceObjects);
     m_sliceIndex = std::clamp(root.value(QStringLiteral("sliceIndex")).toInt(0), 0,
                               static_cast<int>(m_slices.size()) - 1);
-    m_sliceLabels.clear();
+    std::vector<double> sliceXs;
+    sliceXs.reserve(m_slices.size());
     for (const pwe::FieldSlice& slice : m_slices)
-        m_sliceLabels << QStringLiteral("x = %1 м").arg(numfmt::number(slice.x, 1));
+        sliceXs.push_back(slice.x);
+    m_sliceLabels = sliceLabelsForValues(sliceXs);
 
     const QString savedRunInfo = root.value(QStringLiteral("runInfo")).toString();
     m_runInfo = savedRunInfo.isEmpty()
