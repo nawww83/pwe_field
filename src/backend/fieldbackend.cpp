@@ -2031,7 +2031,8 @@ QVariantMap FieldBackend::profile(const QString& orientation, double coordinate)
         out[QStringLiteral("fixed")] = y;
         out[QStringLiteral("fixedLabel")] = QStringLiteral("y");
         out[QStringLiteral("title")] =
-            QStringLiteral("Вертикальный профиль · y = %1 м").arg(numfmt::number(y, 1));
+            QStringLiteral("Вертикальный профиль · y = %1 м")
+                .arg(numfmt::number(y, numfmt::decimalsForValue(y, 1, 3)));
         if (j < static_cast<int>(s.terrain.size()))
             out[QStringLiteral("terrain")] = s.terrain[static_cast<size_t>(j)];
     } else {
@@ -2073,8 +2074,10 @@ QVariantMap FieldBackend::profile(const QString& orientation, double coordinate)
         out[QStringLiteral("axisLabel")] = QStringLiteral("Y, м");
         out[QStringLiteral("fixed")] = coordinate;
         out[QStringLiteral("fixedLabel")] = coordName;
-        out[QStringLiteral("title")] = QStringLiteral("Горизонтальный профиль · %1 = %2 м")
-                                           .arg(coordName, numfmt::number(coordinate, 1));
+        out[QStringLiteral("title")] =
+            QStringLiteral("Горизонтальный профиль · %1 = %2 м")
+                .arg(coordName,
+                     numfmt::number(coordinate, numfmt::decimalsForValue(coordinate, 1, 3)));
     }
 
     out[QStringLiteral("orientation")] = orientation;

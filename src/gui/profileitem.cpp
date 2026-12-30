@@ -65,8 +65,7 @@ double niceStep(double range, int targetTicks)
 
 QString formatTick(double value, double step)
 {
-    const int decimals = std::abs(step) >= 1.0 ? 0 : std::abs(step) >= 0.1 ? 1 : 2;
-    return numfmt::signedNumber(value, decimals);
+    return numfmt::signedNumber(value, numfmt::decimalsForStep(step));
 }
 
 // Табличные (одинаковой ширины) цифры: числа не «пляшут» при перерисовке.
@@ -230,6 +229,35 @@ void ProfileItem::paint(QPainter* painter)
 
     const QVariantMap first = curves.first().meta;
 
+    // Единая точность подписи закреплённой координаты (Y или Z/Z′): минимум
+    // один знак, но для узла сетки 12.375 или близких кривых добавляем знаки,
+    // чтобы подпись не округляла координату и различала соседние кривые.
+    // Больше трёх знаков (миллиметры) не показываем: координата из правого
+    // клика приходит сырой дробью, а поле меню профиля задаёт её с точностью
+    // до трёх знаков.
+    constexpr int kMaxFixedDecimals = 3;
+    constexpr int kMaxAxisDecimals = 9;
+    int fixedDecimals = 1;
+    QVector<double> fixedValues;
+    fixedValues.reserve(curves.size());
+    for (const Curve& c : curves) {
+        const double fixedValue = c.meta.value(QStringLiteral("fixed")).toDouble();
+        if (!std::isfinite(fixedValue))
+            continue;
+        fixedValues.append(fixedValue);
+        fixedDecimals = std::max(
+            fixedDecimals, numfmt::decimalsForValue(fixedValue, 1, kMaxFixedDecimals));
+    }
+    std::sort(fixedValues.begin(), fixedValues.end());
+    for (int i = 1; i < fixedValues.size(); ++i) {
+        const double gap = fixedValues[i] - fixedValues[i - 1];
+        if (!(gap > 0.0))
+            continue;
+        while (fixedDecimals < kMaxFixedDecimals &&
+               std::pow(10.0, -fixedDecimals) > gap)
+            ++fixedDecimals;
+    }
+
     // Вертикальный профиль (F от Z′) рисуем «лёжа»: высота — по вертикали,
     // множитель ослабления — по горизонтали, как на карте поля.
     const bool swapped =
@@ -362,6 +390,9 @@ void ProfileItem::paint(QPainter* painter)
 
     // Сетка и подписи по оси координаты.
     const double cStep = niceStep(cMax - cMin, swapped ? 7 : 8);
+    const int cDecimals = numfmt::decimalsForStep(cStep, kMaxAxisDecimals);
+    const int hoverDecimals =
+        std::clamp(std::max(2, cDecimals + 1), 2, kMaxAxisDecimals);
     for (double v = std::ceil(cMin / cStep) * cStep; v <= cMax + 1.0e-9; v += cStep) {
         const double p = mapC(v);
         painter->setPen(QPen(kGrid, 1.0, Qt::DotLine));
@@ -562,7 +593,7 @@ void ProfileItem::paint(QPainter* painter)
     if (single) {
         subtitle = QStringLiteral("%1 = %2 м · x = %3 м")
                        .arg(fixedLabel)
-                       .arg(numfmt::number(fixed, 1))
+                       .arg(numfmt::number(fixed, fixedDecimals))
                        .arg(numfmt::number(x, 1));
     } else {
         // У нескольких кривых закреплённая координата своя у каждой — она
@@ -617,7 +648,8 @@ void ProfileItem::paint(QPainter* painter)
             const QString label =
                 QStringLiteral("%1 = %2 м")
                     .arg(c.meta.value(QStringLiteral("fixedLabel")).toString())
-                    .arg(numfmt::number(c.meta.value(QStringLiteral("fixed")).toDouble(), 1));
+                    .arg(numfmt::number(c.meta.value(QStringLiteral("fixed")).toDouble(),
+                                        fixedDecimals));
 
             double curveMax = -1.0e300;
             bool valid = false;
@@ -776,7 +808,7 @@ void ProfileItem::paint(QPainter* painter)
         QVector<QString> tipLines;
         tipLines.append(QStringLiteral("%1 = %2 м")
                             .arg(axisName)
-                            .arg(numfmt::number(coord, 2)));
+                            .arg(numfmt::number(coord, hoverDecimals)));
         for (int ci = 0; ci < static_cast<int>(curves.size()); ++ci) {
             const double val = hoverValues[ci];
             const QString valueText = validValue(val)
@@ -789,7 +821,8 @@ void ProfileItem::paint(QPainter* painter)
                 tipLines.append(QStringLiteral("%1 = %2 м: %3")
                                     .arg(c.meta.value(QStringLiteral("fixedLabel")).toString())
                                     .arg(numfmt::number(
-                                        c.meta.value(QStringLiteral("fixed")).toDouble(), 1))
+                                        c.meta.value(QStringLiteral("fixed")).toDouble(),
+                                        fixedDecimals))
                                     .arg(valueText));
             }
         }

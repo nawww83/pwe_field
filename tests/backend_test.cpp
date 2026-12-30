@@ -11,6 +11,7 @@
 //   pwe_backend_test nolive     — расчёт без кадров живой карты.
 #include "fieldbackend.h"
 #include "fieldcodec.h"
+#include "numfmt.h"
 #include "terrainfile.h"
 #include "terrainparams.h"
 
@@ -151,6 +152,18 @@ int main(int argc, char* argv[])
     }
     if (!fieldCodecSelfCheck()) {
         std::cout << "fieldcodec: FAIL побитовое кодирование массивов\n";
+        ++failures;
+    }
+    // Подписи координат Y/Z в 1D-профилях: шаг сетки 0.125 м и координата
+    // 12.375 не должны округляться до одного знака, а деления мелкого шага
+    // должны получать нужное число знаков после запятой.
+    if (numfmt::number(12.375, numfmt::decimalsForValue(12.375)) !=
+            QStringLiteral("12.375") ||
+        numfmt::number(0.1, numfmt::decimalsForValue(0.1)) != QStringLiteral("0.1") ||
+        numfmt::number(3.12299804, numfmt::decimalsForValue(3.12299804, 1, 3)) !=
+            QStringLiteral("3.123") ||
+        numfmt::decimalsForStep(0.002) != 3 || numfmt::decimalsForStep(5.0) != 0) {
+        std::cout << "profile: FAIL точность подписи координат Y/Z\n";
         ++failures;
     }
 
@@ -2150,6 +2163,17 @@ int main(int argc, char* argv[])
             const QVariantMap zvp = backend.profile(QStringLiteral("vertical"), y);
             const double axis0 = zvp.value(QStringLiteral("axis")).toList().value(0).toDouble();
             const QVariantMap zhp = backend.profile(QStringLiteral("horizontal"), ground + 1.0);
+            const QVariantMap zhpPrecise =
+                backend.profile(QStringLiteral("horizontal"), ground + 0.123);
+            const double fixedZ = zhpPrecise.value(QStringLiteral("fixed")).toDouble();
+            const QString expectedZLabel =
+                numfmt::number(fixedZ, numfmt::decimalsForValue(fixedZ, 1, 3));
+            const int dotPos = expectedZLabel.indexOf(QLatin1Char('.'));
+            const bool titlePrecise =
+                dotPos >= 0 && expectedZLabel.size() - dotPos - 1 >= 3 &&
+                zhpPrecise.value(QStringLiteral("title"))
+                    .toString()
+                    .contains(QStringLiteral("= %1 м").arg(expectedZLabel));
 
             // Горизонтальный профиль в Z между строками сетки должен читать
             // линейную интерполяцию двух соседних строк, а не ближайшую —
@@ -2187,14 +2211,17 @@ int main(int argc, char* argv[])
                     .startsWith(QStringLiteral("Z,")) &&
                 zhp.value(QStringLiteral("fixedLabel")).toString() == QStringLiteral("Z") &&
                 zhp.value(QStringLiteral("axis")).toList().size() == ny && !std::isfinite(below) &&
-                interpOk && backend.summaryDetail().contains(QStringLiteral("Z ="));
+                interpOk && titlePrecise && backend.summaryDetail().contains(QStringLiteral("Z ="));
             if (!ok)
                 ++failures;
             std::cout << "z-axis: " << (ok ? " " : "FAIL ") << "h_min = " << datum
                       << " м, земля у y = " << y << ": Z = " << ground << " м, поле по Z "
                       << backend.valueAt(y, ground) << " дБ, ниже земли "
                       << (std::isfinite(below) ? "ЕСТЬ ЗНАЧЕНИЕ" : "нет данных")
-                      << ", интерполяция строк " << (interpOk ? "ok" : "FAIL") << '\n';
+                      << ", интерполяция строк " << (interpOk ? "ok" : "FAIL")
+                      << ", подпись Z "
+                      << (titlePrecise ? expectedZLabel : QStringLiteral("FAIL")).toStdString()
+                      << '\n';
             backend.setZAbsolute(false);
         }
 
