@@ -32,6 +32,30 @@ struct SourceLayer {
     std::vector<std::pair<size_t, Complex>> entries;
 };
 
+// Заранее посчитанное событие отражения от границы объекта для одного
+// прохода: точка xHit вдоль трассы, индекс ячейки активной сетки и
+// геометрический коэффициент 0.25·R·exp(i·φ) (без поля). Используется,
+// чтобы не пересчитывать пересечения луча с объектом и нормаль на каждом
+// дробном шаге марша внутри диэлектрика: события сортируются по xHit, и шаг
+// обрабатывает только узкую полосу [x, x+dx].
+struct ReflectionEvent {
+    double x = 0.0;
+    size_t idx = 0;
+    Complex coef;
+};
+
+struct ReflectionEventCache {
+    bool valid = false;
+    bool internal = false;
+    int passIndex = -1;
+    bool backward = false;
+    int ny = 0;
+    int nz = 0;
+    double dy = 0.0;
+    double dz = 0.0;
+    std::vector<ReflectionEvent> events;
+};
+
 struct SolverRun {
     SolverRun(const SolverConfig& cfgIn, const std::atomic_bool* cancel,
               const PweSolver::ProgressFn& progress, const PweSolver::LiveFn& live,
@@ -180,6 +204,10 @@ struct SolverRun {
     std::vector<ObjectGeometry> passObjects;
     std::vector<bool> passTargetDone;
     double pass1LiveWork = 0.0;
+    // Кэш событий отражения для плоского рельефа без фундамента по рельефу
+    // (геометрия пересечений тогда не зависит от x).
+    ReflectionEventCache reflectExternalCache;
+    ReflectionEventCache reflectInternalCache;
 
     // --- итоги по всем проходам ---
     bool diverged = false;
@@ -247,6 +275,10 @@ struct SolverRun {
     void collectReflectionSources(GridBlock& blk, double xMidPhys, double xStart, double step,
                                   bool stepOnFine);
     void emitInternalReflection(GridBlock& blk, double xMidPhys, double step, bool stepOnFine);
+    bool reflectionEventCacheUsable() const;
+    void ensureReflectionEvents(bool internal, GridBlock& blk);
+    void processCachedReflectionEvents(bool internal, GridBlock& blk, double xStart, double step,
+                                       bool stepOnFine);
     void applyPmlFiltersAndGuard(GridBlock& blk, double xNew);
     void syncBaseField(bool stepOnFine, bool needBase);
     void captureTargetSlices(double xPrev);

@@ -7,15 +7,341 @@
 #include <cmath>
 #include <cstddef>
 #include <limits>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
 namespace pwe {
 namespace detail {
+namespace {
+
+// Разложение точечного значения активной (уточнённой) сетки на базовую
+// сетку — то же консервативное усреднение, что и downsampleSourceConservative,
+// но без обхода всей сетки: ненулевых точек в слое источника обычно сотни,
+// а не ny·nz.
+void addSparseDownsample(size_t fineIdx, int sNy, int sNz, int dNy, int dNz, const Complex& value,
+                         std::unordered_map<size_t, Complex>& acc)
+{
+    if (sNy == dNy && sNz == dNz) {
+        acc[fineIdx] += value;
+        return;
+    }
+    if (dNy <= 0 || dNz <= 0 || sNy % dNy != 0 || sNz % dNz != 0)
+        return;
+    const int fy = sNy / dNy;
+    const int fz = sNz / dNz;
+    const int jf = static_cast<int>(fineIdx / static_cast<size_t>(sNz));
+    const int mf = static_cast<int>(fineIdx % static_cast<size_t>(sNz));
+    const bool evenY = (fy % 2 == 0);
+    const bool evenZ = (fz % 2 == 0);
+    const int halfY = fy / 2;
+    const int halfZ = fz / 2;
+    const double invNorm = 1.0 / (static_cast<double>(fy) * static_cast<double>(fz));
+
+    auto floorDiv = [](int a, int b) {
+        int q = a / b;
+        if ((a % b != 0) && ((a < 0) != (b < 0)))
+            --q;
+        return q;
+    };
+    const int jStart = std::max(0, floorDiv(jf - halfY, fy));
+    const int jEnd = std::min(dNy - 1, floorDiv(jf + halfY, fy));
+    const int mStart = std::max(0, floorDiv(mf - halfZ, fz));
+    const int mEnd = std::min(dNz - 1, floorDiv(mf + halfZ, fz));
+    for (int j = jStart; j <= jEnd; ++j) {
+        const int a = jf - j * fy;
+        if (std::abs(a) > halfY)
+            continue;
+        const double wy = (evenY && (a == -halfY || a == halfY)) ? 0.5 : 1.0;
+        for (int m = mStart; m <= mEnd; ++m) {
+            const int b = mf - m * fz;
+            if (std::abs(b) > halfZ)
+                continue;
+            const double wz = (evenZ && (b == -halfZ || b == halfZ)) ? 0.5 : 1.0;
+            acc[static_cast<size_t>(j) * static_cast<size_t>(dNz) + static_cast<size_t>(m)] +=
+                value * (wy * wz * invNorm);
+        }
+    }
+}
+
+} // namespace
+
+bool SolverRun::reflectionEventCacheUsable() const
+{
+    // На плоском рельефе физическая высота узлов z = h + m·dz = m·dz не
+    // зависит от x, поэтому пересечения луча с объектом и нормали к его
+    // поверхности можно посчитать один раз на проход. С фундаментом по
+    // рельефу или неровной землёй геометрия зависит от x — идём прежним
+    // путём.
+    if (cfg.terrain.kind != TerrainKind::Flat)
+        return false;
+    for (const ObjectGeometry& o : objects) {
+        if (o.terrainFoundation)
+            return false;
+    }
+    return true;
+}
+
+void SolverRun::ensureReflectionEvents(bool internal, GridBlock& blk)
+{
+    ReflectionEventCache& cache = internal ? reflectInternalCache : reflectExternalCache;
+    if (cache.valid && cache.internal == internal && cache.passIndex == passIndex &&
+        cache.backward == passBackward && cache.ny == blk.ny && cache.nz == blk.nz &&
+        cache.dy == blk.dy && cache.dz == blk.dz)
+        return;
+
+    cache.valid = false;
+    cache.internal = internal;
+    cache.passIndex = passIndex;
+    cache.backward = passBackward;
+    cache.ny = blk.ny;
+    cache.nz = blk.nz;
+    cache.dy = blk.dy;
+    cache.dz = blk.dz;
+    cache.events.clear();
+
+    const int ny = blk.ny;
+    const int nz = blk.nz;
+    const double dy = blk.dy;
+    const double dz = blk.dz;
+    const double oy = 0.25 * dy;
+    const double oz = 0.25 * dz;
+    const Vec3 incidentDir = passBackward ? Vec3{-1.0, 0.0, 0.0} : Vec3{1.0, 0.0, 0.0};
+    const double centerJ = static_cast<double>(ny / 2);
+    const int workers = std::max(1, liveWorkerCount(cfg, ny, nz));
+
+    for (const ObjectGeometry& obj : objects) {
+        if (internal) {
+            if (!obj.enabled || obj.opaque || std::norm(obj.n2minus1) == 0.0)
+                continue;
+        }
+        if (!objectNeedsPass(obj, passIndex))
+            continue;
+        const int jMin = std::max(1, static_cast<int>(std::ceil(centerJ + (obj.minY - oy) / dy)));
+        const int jMax =
+            std::min(ny - 2, static_cast<int>(std::floor(centerJ + (obj.maxY + oy) / dy)));
+        if (jMin > jMax)
+            continue;
+        const int mMin = std::max(0, static_cast<int>(std::ceil((obj.minZ - oz) / dz)));
+        const int mMax = std::min(nz - 2, static_cast<int>(std::floor((obj.maxZ + oz) / dz)));
+        if (mMin > mMax)
+            continue;
+
+        std::vector<std::vector<ReflectionEvent>> locals(static_cast<size_t>(workers));
+#pragma omp parallel num_threads(workers) if (workers > 1)
+        {
+            const int tid = (workers == 1) ? 0 : workerIndex();
+            std::vector<ReflectionEvent>& out = locals[static_cast<size_t>(tid)];
+#pragma omp for schedule(static)
+            for (int j = jMin; j <= jMax; ++j) {
+                const double y = (j - ny / 2) * dy;
+                const double ysSub[2] = {y - oy, y + oy};
+                const size_t row = static_cast<size_t>(j) * static_cast<size_t>(nz);
+                for (int m = mMin; m <= mMax; ++m) {
+                    const double z = m * dz;
+                    for (int iy = 0; iy < 2; ++iy) {
+                        const double ys = ysSub[iy];
+                        for (int iz = 0; iz < 2; ++iz) {
+                            const double zs = z + (iz == 0 ? -oz : oz);
+                            const ObjectXIntervals intervals = objectXIntervals(obj, ys, zs, 0.0);
+                            for (int ii = 0; ii < intervals.count; ++ii) {
+                                const ObjectXInterval& iv = intervals.items[ii];
+                                if (obj.shape == ObjectShape::Tower) {
+                                    if (internal) {
+                                        if (!passBackward && ii != intervals.count - 1)
+                                            continue;
+                                        if (passBackward && ii != 0)
+                                            continue;
+                                    } else {
+                                        if (!passBackward && ii != 0)
+                                            continue;
+                                        if (passBackward && ii != intervals.count - 1)
+                                            continue;
+                                    }
+                                }
+                                double xHit = 0.0;
+                                if (internal)
+                                    xHit = passBackward ? iv.x0 : iv.x1;
+                                else
+                                    xHit = passBackward ? iv.x1 : iv.x0;
+                                const Vec3 nrm = objectNormal(obj, xHit, ys, zs, 0.0);
+                                const Complex refl =
+                                    internal
+                                        ? objectInternalReflectionCoeffAt(
+                                              obj, xHit, ys, zs, 0.0, cfg.polarization, nrm,
+                                              incidentDir)
+                                        : objectReflectionCoeffAt(obj, xHit, ys, zs, 0.0,
+                                                                  cfg.polarization, nrm, incidentDir);
+                                if (std::norm(refl) == 0.0)
+                                    continue;
+                                const Complex phaseFactor =
+                                    !passBackward
+                                        ? reflectionPhaseForwardToBackward(k0, cfg.xMax, xHit)
+                                        : reflectionPhaseBackwardToForward(k0, cfg.xMax, xHit);
+                                const Complex coef = 0.25 * refl * phaseFactor;
+                                if (std::norm(coef) == 0.0)
+                                    continue;
+                                out.push_back(ReflectionEvent{xHit, row + static_cast<size_t>(m),
+                                                              coef});
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        size_t extra = 0;
+        for (const auto& v : locals)
+            extra += v.size();
+        if (extra > 0) {
+            cache.events.reserve(cache.events.size() + extra);
+            for (auto& v : locals)
+                cache.events.insert(cache.events.end(), v.begin(), v.end());
+        }
+    }
+    std::sort(cache.events.begin(), cache.events.end(),
+              [](const ReflectionEvent& a, const ReflectionEvent& b) { return a.x < b.x; });
+    cache.valid = true;
+}
+
+void SolverRun::processCachedReflectionEvents(bool internal, GridBlock& blk, double xStart,
+                                              double step, bool stepOnFine)
+{
+    ensureReflectionEvents(internal, blk);
+    const ReflectionEventCache& cache = internal ? reflectInternalCache : reflectExternalCache;
+    if (!passNextSources)
+        return;
+
+    const double xStartPhys = passPhysX(x);
+    const double xEndPhys = passPhysX(x + step);
+    const double stepLo = std::min(xStartPhys, xEndPhys);
+    const double stepHi = std::max(xStartPhys, xEndPhys);
+    const double stepWidth = std::max(stepHi - stepLo, 1.0e-12);
+    const int subCount =
+        std::clamp(static_cast<int>(std::ceil(stepWidth / (res.wavelength / 24.0))), 1, 8);
+
+    std::vector<std::unordered_map<size_t, Complex>> perBin(static_cast<size_t>(subCount));
+    std::vector<double> binWeight(static_cast<size_t>(subCount), 0.0);
+    std::vector<double> binXWeight(static_cast<size_t>(subCount), 0.0);
+    std::vector<char> binUsed(static_cast<size_t>(subCount), 0);
+
+    const std::vector<Complex>& field = internal ? un : u;
+    const double rangeLo = stepLo - 2.0 * epsX;
+    const double rangeHi = stepHi + 2.0 * epsX;
+    auto it = std::lower_bound(
+        cache.events.begin(), cache.events.end(), rangeLo,
+        [](const ReflectionEvent& e, double v) { return e.x < v; });
+    const auto itEnd = std::upper_bound(
+        it, cache.events.end(), rangeHi,
+        [](double v, const ReflectionEvent& e) { return v < e.x; });
+    for (; it != itEnd; ++it) {
+        const double bound = it->x;
+        bool include = false;
+        if (internal) {
+            if (!passBackward)
+                include = (bound > stepLo + epsX && bound <= stepHi + epsX);
+            else
+                include = (bound >= stepLo - epsX && bound < stepHi - epsX);
+        } else {
+            if (!passBackward)
+                include = (bound >= stepLo - epsX && bound < stepHi - epsX);
+            else
+                include = (bound > stepLo + epsX && bound <= stepHi + epsX);
+        }
+        if (!include)
+            continue;
+        const double xHit = std::clamp(bound, stepLo, stepHi);
+        const Complex val = it->coef * field[it->idx];
+        if (std::norm(val) == 0.0)
+            continue;
+        const int b =
+            std::clamp(static_cast<int>((xHit - stepLo) / stepWidth * subCount), 0, subCount - 1);
+        const size_t ub = static_cast<size_t>(b);
+        const Complex stored = wideReflectCorr ? it->coef : val;
+        perBin[ub][it->idx] += stored;
+        binUsed[ub] = 1;
+        const double w = std::abs(val);
+        binWeight[ub] += w;
+        binXWeight[ub] += w * xHit;
+    }
+
+    const int workers = std::max(1, liveWorkerCount(cfg, blk.ny, blk.nz));
+    std::vector<Complex> shiftedShared;
+    const std::vector<Complex>* sharedInc = &field;
+    if (internal && wideReflectCorr && wideAccum + step > 0.0) {
+        shiftedShared = field;
+        blk.applyWideAngleSourceShift(shiftedShared, wideAccum + step, workers);
+        sharedInc = &shiftedShared;
+    }
+
+    for (int b = 0; b < subCount; ++b) {
+        const size_t ub = static_cast<size_t>(b);
+        if (!binUsed[ub] || perBin[ub].empty())
+            continue;
+        const double middle = stepLo + (b + 0.5) * stepWidth / subCount;
+        const double xLayerPhys = binWeight[ub] > 0.0 ? binXWeight[ub] / binWeight[ub] : middle;
+        std::unordered_map<size_t, Complex> baseAcc;
+        if (wideReflectCorr) {
+            const std::vector<Complex>* inc = sharedInc;
+            std::vector<Complex> shifted;
+            if (!internal) {
+                const double sNode = xStart;
+                const double sLayer = passBackward ? (cfg.xMax - xLayerPhys) : xLayerPhys;
+                const double dist = sLayer - sNode;
+                const double shiftDist = dist + wideAccum;
+                if (shiftDist > 0.0) {
+                    shifted = field;
+                    blk.applyWideAngleSourceShift(shifted, shiftDist, workers);
+                    inc = &shifted;
+                } else {
+                    inc = &field;
+                }
+            }
+            for (const auto& kv : perBin[ub]) {
+                const Complex v = (*inc)[kv.first] * kv.second;
+                if (std::norm(v) == 0.0)
+                    continue;
+                if (stepOnFine)
+                    addSparseDownsample(kv.first, fineBlock.ny, fineBlock.nz, baseBlock.ny,
+                                        baseBlock.nz, v, baseAcc);
+                else
+                    baseAcc[kv.first] += v;
+            }
+        } else {
+            for (const auto& kv : perBin[ub]) {
+                if (std::norm(kv.second) == 0.0)
+                    continue;
+                if (stepOnFine)
+                    addSparseDownsample(kv.first, fineBlock.ny, fineBlock.nz, baseBlock.ny,
+                                        baseBlock.nz, kv.second, baseAcc);
+                else
+                    baseAcc[kv.first] += kv.second;
+            }
+        }
+        SourceLayer layer;
+        layer.injectS = passBackward ? xLayerPhys : (cfg.xMax - xLayerPhys);
+        layer.entries.reserve(baseAcc.size());
+        for (const auto& kv : baseAcc) {
+            if (std::norm(kv.second) > 0.0)
+                layer.entries.emplace_back(kv.first, kv.second);
+        }
+        if (!layer.entries.empty()) {
+            std::sort(layer.entries.begin(), layer.entries.end(),
+                      [](const auto& a, const auto& b) { return a.first < b.first; });
+            passNextSources->push_back(std::move(layer));
+        }
+    }
+}
 
 void SolverRun::collectReflectionSources(GridBlock& blk, double xMidPhys, double xStart,
                                          double step, bool stepOnFine)
 {
+    if (reflectionEventCacheUsable() &&
+        (!stepOnFine ||
+         (baseBlock.ny > 0 && baseBlock.nz > 0 && fineBlock.ny % baseBlock.ny == 0 &&
+          fineBlock.nz % baseBlock.nz == 0))) {
+        processCachedReflectionEvents(false, blk, xStart, step, stepOnFine);
+        return;
+    }
     const int bNy = blk.ny;
     const int bNz = blk.nz;
     const double dy = blk.dy;
@@ -248,6 +574,13 @@ void SolverRun::collectReflectionSources(GridBlock& blk, double xMidPhys, double
 void SolverRun::emitInternalReflection(GridBlock& blk, double xMidPhys, double step,
                                        bool stepOnFine)
 {
+    if (reflectionEventCacheUsable() &&
+        (!stepOnFine ||
+         (baseBlock.ny > 0 && baseBlock.nz > 0 && fineBlock.ny % baseBlock.ny == 0 &&
+          fineBlock.nz % baseBlock.nz == 0))) {
+        processCachedReflectionEvents(true, blk, x, step, stepOnFine);
+        return;
+    }
     const int bNy = blk.ny;
     const int bNz = blk.nz;
     const double dyLocal = blk.dy;
