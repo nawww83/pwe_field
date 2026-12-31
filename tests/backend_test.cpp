@@ -1227,6 +1227,31 @@ int main(int argc, char* argv[])
             ++failures;
         }
 
+        // Пирамида из списка объектов: короткие ключи усечения (в процентах)
+        // и скругления (в метрах) разбираются, backend принимает форму.
+        QVariantMap pyramidItem = objItem1;
+        pyramidItem[QStringLiteral("shape")] = QStringLiteral("pyramid");
+        pyramidItem[QStringLiteral("sizeX")] = 24.0;
+        pyramidItem[QStringLiteral("sizeY")] = 24.0;
+        pyramidItem[QStringLiteral("sizeZ")] = 6.0;
+        pyramidItem[QStringLiteral("pyramidTruncation")] = 20.0;
+        pyramidItem[QStringLiteral("roundRadius")] = 0.75;
+        const pwe::ObjectConfig pyrCfg =
+            terrainparams::objectConfigFromItem(pyramidItem, 1);
+        const bool pyrParseOk =
+            pyrCfg.shape == pwe::ObjectShape::Pyramid &&
+            std::abs(pyrCfg.pyramidTopFraction - 0.2) < 1.0e-12 &&
+            std::abs(pyrCfg.roundRadius - 0.75) < 1.0e-12 &&
+            std::abs(pyrCfg.sizeX - 24.0) < 1.0e-12;
+        QVariantMap pyramidParams = draft;
+        pyramidParams[QStringLiteral("objects")] = QVariantList{pyramidItem};
+        const QVariantMap pyrAdvice = backend.advise(pyramidParams);
+        if (!pyrParseOk || !pyrAdvice.value(QStringLiteral("ok")).toBool()) {
+            std::cout << "grid:    FAIL пирамида-объект: parse=" << pyrParseOk
+                      << ", ok=" << pyrAdvice.value(QStringLiteral("ok")).toBool() << '\n';
+            ++failures;
+        }
+
         // Высокий МКД не должен заходить в верхний PML: авто-сетка обязана
         // сама увеличить Z по габариту здания, а подсказка — не просить
         // вручную расширить область. Сценарий повторяет сеанс

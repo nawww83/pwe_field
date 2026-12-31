@@ -185,6 +185,14 @@ int main()
               text.find("p.objectWindowWalls = firstObject.windowWalls") != std::string::npos,
           "Сеанс сохраняет и восстанавливает параметры МКД «свечка»");
 
+    // Параметры пирамиды-объекта входят в запись объекта и восстановление.
+    check(text.find("\"pyramidTruncation\"") != std::string::npos &&
+              text.find("\"roundRadius\"") != std::string::npos &&
+              text.find("p.objectPyramidTruncation = firstObject.pyramidTruncation") !=
+                  std::string::npos &&
+              text.find("p.objectRoundRadius = firstObject.roundRadius") != std::string::npos,
+          "Сеанс сохраняет и восстанавливает параметры пирамиды-объекта");
+
     // Сглаживание профилей — настройка вида: состояние окон сохраняется в
     // сеансе и восстанавливается при открытии.
     check(text.find("\"verticalProfileSmooth\"") != std::string::npos &&

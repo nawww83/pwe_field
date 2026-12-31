@@ -89,4 +89,13 @@ struct TerrainSample {
 
 TerrainSample sampleTerrain(const TerrainConfig& cfg, double x, double y);
 
+// Высота C¹-пирамиды с прямоугольным основанием 2·bx × 2·by и вершиной в
+// центре (cx, cy) — та же поверхность, что у рельефа «Пирамида». Нужна и
+// объекту «Пирамида», чтобы форма объекта и рельефа совпадала. amplitude —
+// высота вершины/площадки, topFraction — доля полуразмеров основания на
+// плоской вершине (0…0.95), roundRadius — радиус скругления кромок, м
+// (0 — изломы).
+TerrainSample samplePyramidSurface(double amplitude, double x, double y, double cx, double cy,
+                                   double bx, double by, double topFraction, double roundRadius);
+
 } // namespace pwe

@@ -155,6 +155,8 @@ QString objectShapeTitle(pwe::ObjectShape shape)
         return QStringLiteral("тоннель");
     case pwe::ObjectShape::Tower:
         return QStringLiteral("МКД свечка");
+    case pwe::ObjectShape::Pyramid:
+        return QStringLiteral("пирамида");
     case pwe::ObjectShape::Box:
         break;
     }
@@ -485,6 +487,8 @@ QVariantList buildSliceObjectContours(const pwe::FieldSlice& slice, const pwe::S
             shapeKey = "tunnel";
         else if (g.shape == pwe::ObjectShape::Tower)
             shapeKey = "tower";
+        else if (g.shape == pwe::ObjectShape::Pyramid)
+            shapeKey = "pyramid";
         objMap.insert(QStringLiteral("shape"), QString::fromLatin1(shapeKey));
         objMap.insert(QStringLiteral("title"), objectShapeTitle(g.shape));
         objMap.insert(QStringLiteral("opaque"), g.opaque);
@@ -2803,7 +2807,9 @@ QVariantMap FieldBackend::suggestGrid(const QVariantMap& params) const
                     pass3Possible = true;
                 else if (ga.shape == pwe::ObjectShape::Tunnel)
                     pass3Possible = true;
-                else if (ga.shape == pwe::ObjectShape::Box && std::abs(ga.sinYaw) > 1.0e-6)
+                else if ((ga.shape == pwe::ObjectShape::Box ||
+                          ga.shape == pwe::ObjectShape::Pyramid) &&
+                         std::abs(ga.sinYaw) > 1.0e-6)
                     pass3Possible = true;
                 for (size_t b = 0; b < sgGeoms.size() && !pass3Possible; ++b) {
                     if (a != b && ga.maxX < sgGeoms[b].minX)

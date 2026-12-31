@@ -2246,6 +2246,71 @@ void runObject()
                   !std::isfinite(objectCurvatureRadiusAlongX(gr)),
               "Объект: радиус кривизны сферы; плоские грани его не задают");
 
+        // Пирамида: прямоугольное основание sizeX × sizeY, высота sizeZ,
+        // вершина в центре, усечение и скругление — как у одноимённого
+        // рельефа «Пирамида».
+        ObjectConfig pc;
+        pc.enabled = true;
+        pc.shape = ObjectShape::Pyramid;
+        pc.centerX = 50.0;
+        pc.centerY = 10.0;
+        pc.baseZ = 0.0;
+        pc.sizeX = 20.0;
+        pc.sizeY = 10.0;
+        pc.sizeZ = 6.0;
+        pc.pyramidTopFraction = 0.0;
+        pc.roundRadius = 0.0;
+        const ObjectGeometry gp = prepareObject(pc, flat, freq);
+        check(gp.enabled && std::abs(gp.minX - 40.0) < 1.0e-9 &&
+                  std::abs(gp.maxX - 60.0) < 1.0e-9 && std::abs(gp.minY - 5.0) < 1.0e-9 &&
+                  std::abs(gp.maxY - 15.0) < 1.0e-9 && std::abs(gp.minZ) < 1.0e-9 &&
+                  std::abs(gp.maxZ - 6.0) < 1.0e-9,
+              "Объект: габариты пирамиды");
+        check(objectContains(gp, 50.0, 10.0, 5.9) && !objectContains(gp, 50.0, 10.0, 6.05) &&
+                  objectContains(gp, 45.0, 10.0, 1.0) && !objectContains(gp, 45.0, 10.0, 3.2) &&
+                  !objectContains(gp, 40.0, 10.0, 0.1) && !objectContains(gp, 50.0, 16.0, 0.1),
+              "Объект: точка внутри/снаружи пирамиды");
+        const ObjectXIntervals pyXi = objectXIntervals(gp, 10.0, 3.0, 0.0);
+        check(pyXi.size() == 1 && std::abs(pyXi[0].x0 - 45.0) < 1.0e-9 &&
+                  std::abs(pyXi[0].x1 - 55.0) < 1.0e-9,
+              "Объект: сечение пирамиды на высоте — подобный основанию прямоугольник");
+        const Vec3 nPy = objectNormal(gp, 45.0, 10.0, 3.0, 0.0);
+        check(nPy.x < -0.4 && std::abs(nPy.y) < 1.0e-9 && nPy.z > 0.8,
+              "Объект: нормаль боковой грани пирамиды наклонена наружу");
+        const double fPyBase = objectFraction(gp, 50.0, 10.0, 0.0, 0.0, 0.2, 0.2);
+        check(std::abs(fPyBase - 0.5) < 1.0e-12,
+              "Объект: доля ячейки пирамиды на земле");
+
+        ObjectConfig pct = pc;
+        pct.pyramidTopFraction = 0.5;
+        pct.roundRadius = 0.5;
+        const ObjectGeometry gpt = prepareObject(pct, flat, freq);
+        check(std::abs(gpt.pyramidTopFraction - 0.5) < 1.0e-12 &&
+                  std::abs(gpt.roundRadius - 0.5) < 1.0e-12 && objectContains(gpt, 54.0, 10.0, 5.9) &&
+                  !objectContains(gpt, 54.0, 10.0, 6.2) && objectContains(gpt, 50.0, 10.0, 5.99),
+              "Объект: усечённая и скруглённая пирамида");
+        // Совпадение поверхности объекта со скруглением и рельефа «Пирамида»
+        // при одинаковых параметрах.
+        TerrainConfig pyTerr = flat;
+        pyTerr.kind = TerrainKind::Pyramid;
+        pyTerr.amplitude = 6.0;
+        pyTerr.hillCenterX = 50.0;
+        pyTerr.hillCenterY = 10.0;
+        pyTerr.hillWidthX = 10.0;
+        pyTerr.hillWidth = 5.0;
+        pyTerr.pyramidTopFraction = 0.5;
+        pyTerr.roundRadius = 0.5;
+        bool pyrMatches = true;
+        for (double px : {43.0, 47.5, 50.0, 53.0, 57.0}) {
+            for (double py : {7.0, 10.0, 12.0}) {
+                const double hTer = sampleTerrain(pyTerr, px, py).h;
+                const bool inObj = objectContains(gpt, px, py, hTer - 0.01);
+                const bool above = !objectContains(gpt, px, py, hTer + 0.01);
+                pyrMatches = pyrMatches && (hTer <= 0.0 ? !inObj : (inObj && above));
+            }
+        }
+        check(pyrMatches, "Объект: поверхность пирамиды совпадает с рельефом");
+
         // Тоннель: полая арочная оболочка постоянного сечения вдоль X.
         // a = 3, t = 0.5, H = 6, h_арки = 2.5 → пятa на 3.5, свод 6/6.5.
         ObjectConfig tc;
@@ -3171,6 +3236,22 @@ void runObject()
         badTowerGlazing.object.shape = ObjectShape::Tower;
         badTowerGlazing.object.glazing = 3;
         check(!badResult(badTowerGlazing).ok, "Объект: неизвестный тип остекления МКД отклоняется");
+
+        SolverConfig badPyramidSize = cfg;
+        badPyramidSize.object.shape = ObjectShape::Pyramid;
+        badPyramidSize.object.sizeZ = 0.0;
+        check(!badResult(badPyramidSize).ok, "Объект: нулевая высота пирамиды отклоняется");
+
+        SolverConfig badPyramidTop = cfg;
+        badPyramidTop.object.shape = ObjectShape::Pyramid;
+        badPyramidTop.object.pyramidTopFraction = 0.99;
+        check(!badResult(badPyramidTop).ok, "Объект: усечение пирамиды > 95 % отклоняется");
+
+        SolverConfig badPyramidRound = cfg;
+        badPyramidRound.object.shape = ObjectShape::Pyramid;
+        badPyramidRound.object.roundRadius = -0.5;
+        check(!badResult(badPyramidRound).ok,
+              "Объект: отрицательное скругление кромок пирамиды отклоняется");
 
         // Нормали и коэффициент отражения: непрозрачная передняя грань
         // даёт R = −1 при падении на неё и 0 для уходящей волны; диэлектрик

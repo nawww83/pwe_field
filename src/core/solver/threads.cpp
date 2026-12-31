@@ -214,6 +214,19 @@ void validate(const SolverConfig& cfg)
                 throw std::invalid_argument("Число стен МКД с окнами должно быть от 0 до 4");
             if (!std::isfinite(o.yawDeg))
                 throw std::invalid_argument("Угол поворота объекта должен быть конечным");
+        } else if (o.shape == ObjectShape::Pyramid) {
+            if (!(std::isfinite(o.sizeX) && o.sizeX > 0.0) ||
+                !(std::isfinite(o.sizeY) && o.sizeY > 0.0) ||
+                !(std::isfinite(o.sizeZ) && o.sizeZ > 0.0))
+                throw std::invalid_argument("Размеры пирамиды должны быть положительными");
+            if (!std::isfinite(o.yawDeg))
+                throw std::invalid_argument("Угол поворота объекта должен быть конечным");
+            if (!(std::isfinite(o.pyramidTopFraction) && o.pyramidTopFraction >= 0.0 &&
+                  o.pyramidTopFraction <= 0.95))
+                throw std::invalid_argument("Усечение вершины пирамиды должно быть от 0 до 95 %");
+            if (!(std::isfinite(o.roundRadius) && o.roundRadius >= 0.0))
+                throw std::invalid_argument(
+                    "Радиус скругления кромок пирамиды не может быть отрицательным");
         } else {
             if (!(std::isfinite(o.sizeX) && o.sizeX > 0.0) ||
                 !(std::isfinite(o.sizeY) && o.sizeY > 0.0) ||

@@ -161,8 +161,10 @@ void SolverRun::logStart()
                     ? "сфера"
                     : (object.shape == ObjectShape::Tunnel
                            ? "тоннель"
-                           : (object.shape == ObjectShape::Tower ? "МКД свечка"
-                                                                 : "параллелепипед"));
+                           : (object.shape == ObjectShape::Tower
+                                  ? "МКД свечка"
+                                  : (object.shape == ObjectShape::Pyramid ? "пирамида"
+                                                                          : "параллелепипед")));
             os << (oi == 0 ? ": " : "; ") << shapeName << (object.opaque ? " (непрозрачный)" : "")
                << ", центр=(" << object.centerX << ", " << object.centerY
                << "), zBase=" << object.zBase;
@@ -179,6 +181,11 @@ void SolverRun::logStart()
                    << ", толщина стен/перекрытий=" << object.wallThickness
                    << ", высота=" << (2.0 * object.halfZ) << ", оконных стен=" << object.windowWalls
                    << ", остекление=" << object.glazing;
+            else if (object.shape == ObjectShape::Pyramid)
+                os << ", основание=" << (2.0 * object.halfX) << "×" << (2.0 * object.halfY)
+                   << ", высота=" << (2.0 * object.halfZ)
+                   << ", усечение=" << object.pyramidTopFraction * 100.0
+                   << " %, скругление=" << object.roundRadius << " м";
             else
                 os << ", размеры=" << (2.0 * object.halfX) << "×" << (2.0 * object.halfY) << "×"
                    << (2.0 * object.halfZ);
@@ -534,7 +541,8 @@ bool SolverRun::objectPairAllowsPass3() const
             return true;
         if (ga.shape == ObjectShape::Tunnel)
             return true;
-        if (ga.shape == ObjectShape::Box && std::abs(ga.sinYaw) > 1.0e-6)
+        if ((ga.shape == ObjectShape::Box || ga.shape == ObjectShape::Pyramid) &&
+            std::abs(ga.sinYaw) > 1.0e-6)
             return true;
         for (size_t b = 0; b < objects.size(); ++b) {
             if (a == b)

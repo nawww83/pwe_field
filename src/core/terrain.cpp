@@ -480,6 +480,12 @@ TerrainSample heightFieldSample(const HeightField& f, double x, double y)
 
 } // namespace
 
+TerrainSample samplePyramidSurface(double amplitude, double x, double y, double cx, double cy,
+                                   double bx, double by, double topFraction, double roundRadius)
+{
+    return pyramid(amplitude, x, y, cx, cy, bx, by, topFraction, roundRadius);
+}
+
 TerrainSample sampleTerrain(const TerrainConfig& cfg, double x, double y)
 {
     switch (cfg.kind) {

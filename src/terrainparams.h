@@ -156,6 +156,8 @@ inline pwe::ObjectShape objectShapeFromKey(const QString& key)
         return pwe::ObjectShape::Tunnel;
     if (key == QLatin1String("tower"))
         return pwe::ObjectShape::Tower;
+    if (key == QLatin1String("pyramid"))
+        return pwe::ObjectShape::Pyramid;
     return pwe::ObjectShape::Box;
 }
 
@@ -184,6 +186,9 @@ inline pwe::ObjectConfig objectConfig(const QVariantMap& p, int defaultPasses = 
     c.sizeZ = number(p, "objectSizeZ", 15.0);
     c.yawDeg = number(p, "objectYawDeg", 0.0);
     c.radius = number(p, "objectRadius", 8.0);
+    c.pyramidTopFraction =
+        std::clamp(number(p, "objectPyramidTruncation", 0.0) / 100.0, 0.0, 0.95);
+    c.roundRadius = std::max(number(p, "objectRoundRadius", 0.0), 0.0);
     c.tunnelLength = number(p, "objectTunnelLength", 30.0);
     c.tunnelHeight = number(p, "objectTunnelHeight", 8.0);
     c.archWidth = number(p, "objectArchWidth", 6.0);
@@ -237,6 +242,9 @@ inline pwe::ObjectConfig objectConfigFromItem(const QVariantMap& item, int defau
     c.sizeZ = num("sizeZ", "objectSizeZ", 15.0);
     c.yawDeg = num("yawDeg", "objectYawDeg", 0.0);
     c.radius = num("radius", "objectRadius", 8.0);
+    c.pyramidTopFraction =
+        std::clamp(num("pyramidTruncation", "objectPyramidTruncation", 0.0) / 100.0, 0.0, 0.95);
+    c.roundRadius = std::max(num("roundRadius", "objectRoundRadius", 0.0), 0.0);
     c.tunnelLength = num("tunnelLength", "objectTunnelLength", 30.0);
     c.tunnelHeight = num("tunnelHeight", "objectTunnelHeight", 8.0);
     c.archWidth = num("archWidth", "objectArchWidth", 6.0);

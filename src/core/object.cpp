@@ -35,6 +35,46 @@ bool pointInsideSphere(const ObjectGeometry& g, double x, double y, double z)
     return dx * dx + dy * dy + dz * dz <= g.radius * g.radius;
 }
 
+void objectLocalXY(const ObjectGeometry& g, double x, double y, double& u, double& v)
+{
+    const double du = x - g.centerX;
+    const double dv = y - g.centerY;
+    u = g.cosYaw * du + g.sinYaw * dv;
+    v = -g.sinYaw * du + g.cosYaw * dv;
+}
+
+// Высота пирамиды над основанием в точке (x, y) и её градиент в собственных
+// осях (hu, hv). Возвращает false вне пятна основания. Форма поверхности —
+// та же, что у рельефа «Пирамида» (samplePyramidSurface).
+bool pyramidHeightLocal(const ObjectGeometry& g, double x, double y, double& height, double& hu,
+                        double& hv)
+{
+    double u = 0.0;
+    double v = 0.0;
+    objectLocalXY(g, x, y, u, v);
+    if (std::abs(u) > g.halfX + 1.0e-9 || std::abs(v) > g.halfY + 1.0e-9)
+        return false;
+    const double amplitude = g.maxZ - g.minZ;
+    const TerrainSample s = samplePyramidSurface(amplitude, u, v, 0.0, 0.0, g.halfX, g.halfY,
+                                                  g.pyramidTopFraction, g.roundRadius);
+    height = s.h;
+    hu = s.hx;
+    hv = s.hy;
+    return true;
+}
+
+bool pointInsidePyramid(const ObjectGeometry& g, double x, double y, double z)
+{
+    if (z < g.zBase - 1.0e-12 || z > g.maxZ + 1.0e-12)
+        return false;
+    double height = 0.0;
+    double hu = 0.0;
+    double hv = 0.0;
+    if (!pyramidHeightLocal(g, x, y, height, hu, hv))
+        return false;
+    return z <= g.zBase + height + 1.0e-12;
+}
+
 void tunnelLocal(const ObjectGeometry& g, double x, double y, double& u, double& v)
 {
     const double du = x - g.centerX;
@@ -395,6 +435,34 @@ ObjectGeometry prepareObject(const ObjectConfig& obj, const TerrainConfig& terra
 
     const double hCenter = sampleTerrain(terrain, obj.centerX, obj.centerY).h;
 
+    if (obj.shape == ObjectShape::Pyramid) {
+        const double height = std::max(obj.sizeZ, 0.0);
+        g.halfX = 0.5 * std::max(obj.sizeX, 0.0);
+        g.halfY = 0.5 * std::max(obj.sizeY, 0.0);
+        g.halfZ = 0.5 * height;
+        g.pyramidTopFraction = std::clamp(obj.pyramidTopFraction, 0.0, 0.95);
+        g.roundRadius = std::max(obj.roundRadius, 0.0);
+        const double yaw = obj.yawDeg * kPi / 180.0;
+        g.yawDeg = obj.yawDeg;
+        g.cosYaw = std::cos(yaw);
+        g.sinYaw = std::sin(yaw);
+        g.zBase = hCenter + obj.baseZ;
+        g.zTop = g.zBase + height;
+        g.maxZ = g.zTop;
+        g.minZ = g.zBase;
+        // Проекция повёрнутого прямоугольника основания на оси X и Y.
+        const double ex = std::abs(g.cosYaw) * g.halfX + std::abs(g.sinYaw) * g.halfY;
+        const double ey = std::abs(g.sinYaw) * g.halfX + std::abs(g.cosYaw) * g.halfY;
+        g.minX = g.centerX - ex;
+        g.maxX = g.centerX + ex;
+        g.minY = g.centerY - ey;
+        g.maxY = g.centerY + ey;
+        // Фундамент по рельефу к пирамиде не применяется: её основание
+        // горизонтальное и привязано к рельефу в точке центра.
+        g.terrainFoundation = false;
+        return g;
+    }
+
     if (obj.shape == ObjectShape::Tunnel) {
         g.tunnelLength = std::max(obj.tunnelLength, 0.0);
         g.tunnelHeight = std::max(obj.tunnelHeight, 0.0);
@@ -535,6 +603,8 @@ bool objectContains(const ObjectGeometry& g, double x, double y, double z)
         return false;
     if (g.shape == ObjectShape::Sphere)
         return pointInsideSphere(g, x, y, z);
+    if (g.shape == ObjectShape::Pyramid)
+        return pointInsidePyramid(g, x, y, z);
     if (g.shape == ObjectShape::Tunnel)
         return pointInsideTunnel(g, x, y, z, g.zBase - g.terrainGapM);
     return pointInsideBox(g, x, y, z);
@@ -917,6 +987,43 @@ ObjectXIntervals objectXIntervals(const ObjectGeometry& g, double y, double z, d
         return out;
     }
 
+    if (g.shape == ObjectShape::Pyramid && g.roundRadius <= 1.0e-9) {
+        if (z < g.zBase - eps || z > g.zTop + eps)
+            return out;
+        const double amplitude = g.zTop - g.zBase;
+        if (!(amplitude > 0.0))
+            return out;
+        const double zRel = std::clamp(z - g.zBase, 0.0, amplitude);
+        // Сечение пирамиды без скругления на высоте zRel — прямоугольник,
+        // подобный основанию: полуразмеры умножаются на
+        // uMax = 1 − (zRel/A)·(1 − t). Скруглённые кромки уходят в численную
+        // страховку ниже.
+        const double uMax =
+            std::max(0.0, 1.0 - (zRel / amplitude) * (1.0 - g.pyramidTopFraction));
+        const double hx = g.halfX * uMax;
+        const double hy = g.halfY * uMax;
+        if (!(hx > 0.0) && !(hy > 0.0))
+            return out;
+        double tLo = -std::numeric_limits<double>::infinity();
+        double tHi = std::numeric_limits<double>::infinity();
+        const double dv = y - g.centerY;
+        if (!clipAbs(tLo, tHi, g.cosYaw, g.sinYaw * dv, hx))
+            return out;
+        if (!clipAbs(tLo, tHi, -g.sinYaw, g.cosYaw * dv, hy))
+            return out;
+        if (!(tLo <= tHi + eps) || !std::isfinite(tLo) || !std::isfinite(tHi))
+            return out;
+        double x0 = g.centerX + tLo;
+        double x1 = g.centerX + tHi;
+        if (x1 < g.minX - eps || x0 > g.maxX + eps)
+            return out;
+        x0 = std::max(x0, g.minX);
+        x1 = std::min(x1, g.maxX);
+        if (x1 >= x0 - eps)
+            out.push(ObjectXInterval{std::min(x0, x1), std::max(x0, x1)});
+        return out;
+    }
+
     // Форма без аналитической ветки: численная страховка по objectContains.
     // Для сложных объектов желательно добавить точную ветку выше.
     constexpr int kSamples = 128;
@@ -976,6 +1083,12 @@ double objectCurvatureRadiusAlongX(const ObjectGeometry& g)
 
     if (g.shape == ObjectShape::Box)
         return std::numeric_limits<double>::infinity();
+
+    if (g.shape == ObjectShape::Pyramid) {
+        // Грани пирамиды плоские; только скругление кромок задаёт конечный
+        // радиус кривизны (порядка roundRadius).
+        return (g.roundRadius > 0.0) ? g.roundRadius : std::numeric_limits<double>::infinity();
+    }
 
     if (g.shape == ObjectShape::Tunnel) {
         const double sinYaw = std::abs(g.sinYaw);
@@ -1224,6 +1337,19 @@ Vec3 objectNormal(const ObjectGeometry& g, double x, double y, double z, double 
     }
     if (g.shape == ObjectShape::Tunnel)
         return tunnelNormal(g, x, y, z, terrainH, terrainHx, terrainHy);
+    if (g.shape == ObjectShape::Pyramid) {
+        double height = 0.0;
+        double hu = 0.0;
+        double hv = 0.0;
+        if (!pyramidHeightLocal(g, x, y, height, hu, hv))
+            return Vec3{0.0, 0.0, 1.0};
+        // Нормаль поверхности z = zBase + h(u, v) наружу (вверх):
+        // (−h_u, −h_v, 1) в собственных осях (u, v, z).
+        const double len = std::sqrt(hu * hu + hv * hv + 1.0);
+        const double lu = -hu / len;
+        const double lv = -hv / len;
+        return Vec3{g.cosYaw * lu - g.sinYaw * lv, g.sinYaw * lu + g.cosYaw * lv, 1.0 / len};
+    }
 
     const double du = x - g.centerX;
     const double dv = y - g.centerY;

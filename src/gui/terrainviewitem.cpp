@@ -676,6 +676,34 @@ void TerrainViewItem::paint(QPainter* painter)
                                        windowColor);
                 }
             }
+        } else if (object.shape == pwe::ObjectShape::Pyramid && object.halfX > 0.0 &&
+                   object.halfY > 0.0 && object.zTop > object.zBase) {
+            const double hx = object.halfX;
+            const double hy = object.halfY;
+            const double height = object.zTop - object.zBase;
+            auto pyramidPoint = [&](double u, double v) {
+                const double x = object.centerX + object.cosYaw * u - object.sinYaw * v;
+                const double y = object.centerY + object.sinYaw * u + object.cosYaw * v;
+                const double hRel =
+                    pwe::samplePyramidSurface(height, u, v, 0.0, 0.0, hx, hy,
+                                              object.pyramidTopFraction, object.roundRadius).h;
+                return std::array<double, 3>{x, y, object.zBase + hRel};
+            };
+            // Поверхность пирамиды (со скруглением кромок) — квады по сетке
+            // основания; у границы основания высота нулевая, поэтому боковые
+            // грани замыкаются на землю.
+            constexpr int kNU = 24;
+            constexpr int kNV = 24;
+            for (int i = 0; i < kNU; ++i) {
+                const double u0 = -hx + 2.0 * hx * static_cast<double>(i) / kNU;
+                const double u1 = -hx + 2.0 * hx * static_cast<double>(i + 1) / kNU;
+                for (int j = 0; j < kNV; ++j) {
+                    const double v0 = -hy + 2.0 * hy * static_cast<double>(j) / kNV;
+                    const double v1 = -hy + 2.0 * hy * static_cast<double>(j + 1) / kNV;
+                    addObjectQuad(pyramidPoint(u0, v0), pyramidPoint(u1, v0), pyramidPoint(u1, v1),
+                                  pyramidPoint(u0, v1));
+                }
+            }
         } else if (object.shape == pwe::ObjectShape::Sphere && object.radius > 0.0) {
             constexpr int kLon = 28;
             constexpr int kLat = 14;
@@ -1090,6 +1118,17 @@ void TerrainViewItem::paint(QPainter* painter)
                                      QString::fromUtf8(glazingText))
                                 .arg(object.windowWalls)
                                 .arg(QString::number(object.centerX, 'g', 5),
+                                     QString::number(object.centerY, 'g', 5),
+                                     QString::number(object.yawDeg, 'g', 4), material, foundation);
+        } else if (object.shape == pwe::ObjectShape::Pyramid) {
+            info = prefix + QStringLiteral("пирамида %1×%2×%3 м (усечение %4 %, скругление %5 м), "
+                                           "центр (x = %6, y = %7), поворот %8°, %9%10")
+                                .arg(QString::number(2.0 * object.halfX, 'g', 4),
+                                     QString::number(2.0 * object.halfY, 'g', 4),
+                                     QString::number(2.0 * object.halfZ, 'g', 4),
+                                     QString::number(object.pyramidTopFraction * 100.0, 'g', 4),
+                                     QString::number(object.roundRadius, 'g', 4),
+                                     QString::number(object.centerX, 'g', 5),
                                      QString::number(object.centerY, 'g', 5),
                                      QString::number(object.yawDeg, 'g', 4), material, foundation);
         } else {

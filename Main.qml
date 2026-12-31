@@ -207,6 +207,10 @@ ApplicationWindow {
         property real objectSizeZ: 15.0
         property real objectYawDeg: 0.0
         property real objectRadius: 8.0
+        // Пирамида: усечение вершины (%, от полуразмеров основания) и радиус
+        // C¹-скругления кромок, м. Геометрия — как у одноимённого рельефа.
+        property real objectPyramidTruncation: 0.0
+        property real objectRoundRadius: 0.0
         // Тоннель: внутренний арочный просвет, длина и толщина оболочки.
         property real objectTunnelLength: 30.0
         property real objectTunnelHeight: 8.0
@@ -296,7 +300,8 @@ ApplicationWindow {
     property string objectFieldsKey: [
         p.objectEnabled, p.objectShape, p.objectCenterX, p.objectCenterY, p.objectBaseZ,
         p.objectFoundation, p.objectSizeX, p.objectSizeY, p.objectSizeZ, p.objectYawDeg,
-        p.objectRadius, p.objectTunnelLength, p.objectTunnelHeight, p.objectArchWidth,
+        p.objectRadius, p.objectPyramidTruncation, p.objectRoundRadius,
+        p.objectTunnelLength, p.objectTunnelHeight, p.objectArchWidth,
         p.objectArchHeight, p.objectWallThickness, p.objectFloors, p.objectCeilingHeight,
         p.objectGlazing, p.objectWindowWalls, p.objectEpsR, p.objectSigma, p.objectOpaque,
         p.objectReflectionPasses
@@ -329,6 +334,7 @@ ApplicationWindow {
         p.objectEnabled, p.objectShape, p.objectCenterX, p.objectCenterY, p.objectBaseZ,
         p.objectFoundation,
         p.objectSizeX, p.objectSizeY, p.objectSizeZ, p.objectYawDeg, p.objectRadius,
+        p.objectPyramidTruncation, p.objectRoundRadius,
         p.objectTunnelLength, p.objectTunnelHeight, p.objectArchWidth, p.objectArchHeight,
         p.objectWallThickness, p.objectFloors, p.objectCeilingHeight, p.objectGlazing,
         p.objectWindowWalls, p.objectEpsR, p.objectSigma, p.objectOpaque,
@@ -686,6 +692,8 @@ ApplicationWindow {
             "objectSizeZ": p.objectSizeZ,
             "objectYawDeg": p.objectYawDeg,
             "objectRadius": p.objectRadius,
+            "objectPyramidTruncation": p.objectPyramidTruncation,
+            "objectRoundRadius": p.objectRoundRadius,
             "objectTunnelLength": p.objectTunnelLength,
             "objectTunnelHeight": p.objectTunnelHeight,
             "objectArchWidth": p.objectArchWidth,
@@ -828,6 +836,8 @@ ApplicationWindow {
             "objectSizeZ": p.objectSizeZ,
             "objectYawDeg": p.objectYawDeg,
             "objectRadius": p.objectRadius,
+            "objectPyramidTruncation": p.objectPyramidTruncation,
+            "objectRoundRadius": p.objectRoundRadius,
             "objectTunnelLength": p.objectTunnelLength,
             "objectTunnelHeight": p.objectTunnelHeight,
             "objectArchWidth": p.objectArchWidth,
@@ -992,6 +1002,8 @@ ApplicationWindow {
                 "objectSizeZ": p.objectSizeZ,
                 "objectYawDeg": p.objectYawDeg,
                 "objectRadius": p.objectRadius,
+                "objectPyramidTruncation": p.objectPyramidTruncation,
+                "objectRoundRadius": p.objectRoundRadius,
                 "objectTunnelLength": p.objectTunnelLength,
                 "objectTunnelHeight": p.objectTunnelHeight,
                 "objectArchWidth": p.objectArchWidth,
@@ -1277,6 +1289,8 @@ ApplicationWindow {
         p.objectSizeZ = firstObject.sizeZ
         p.objectYawDeg = firstObject.yawDeg
         p.objectRadius = firstObject.radius
+        p.objectPyramidTruncation = firstObject.pyramidTruncation
+        p.objectRoundRadius = firstObject.roundRadius
         p.objectTunnelLength = firstObject.tunnelLength
         p.objectTunnelHeight = firstObject.tunnelHeight
         p.objectArchWidth = firstObject.archWidth
@@ -1384,6 +1398,8 @@ ApplicationWindow {
             "sizeZ": p.objectSizeZ,
             "yawDeg": p.objectYawDeg,
             "radius": p.objectRadius,
+            "pyramidTruncation": p.objectPyramidTruncation,
+            "roundRadius": p.objectRoundRadius,
             "tunnelLength": p.objectTunnelLength,
             "tunnelHeight": p.objectTunnelHeight,
             "archWidth": p.objectArchWidth,
@@ -1406,7 +1422,8 @@ ApplicationWindow {
         window.loadingObject = true
         try {
             p.objectEnabled = o.enabled === true
-            p.objectShape = (o.shape === "sphere" || o.shape === "tunnel" || o.shape === "tower")
+            p.objectShape = (o.shape === "sphere" || o.shape === "tunnel"
+                             || o.shape === "tower" || o.shape === "pyramid")
                             ? o.shape : "box"
             p.objectCenterX = Number(o.centerX)
             p.objectCenterY = Number(o.centerY)
@@ -1417,6 +1434,8 @@ ApplicationWindow {
             p.objectSizeZ = Number(o.sizeZ)
             p.objectYawDeg = Number(o.yawDeg)
             p.objectRadius = Number(o.radius)
+            p.objectPyramidTruncation = Number(o.pyramidTruncation)
+            p.objectRoundRadius = Number(o.roundRadius)
             p.objectTunnelLength = Number(o.tunnelLength)
             p.objectTunnelHeight = Number(o.tunnelHeight)
             p.objectArchWidth = Number(o.archWidth)
@@ -1486,6 +1505,8 @@ ApplicationWindow {
             "sizeZ": 15.0,
             "yawDeg": 0.0,
             "radius": 8.0,
+            "pyramidTruncation": 0.0,
+            "roundRadius": 0.0,
             "tunnelLength": 30.0,
             "tunnelHeight": 8.0,
             "archWidth": 6.0,
@@ -1539,7 +1560,7 @@ ApplicationWindow {
         return {
             "enabled": pick("enabled", "objectEnabled") === true,
             "shape": sessionChoice(pick("shape", "objectShape"),
-                                   ["box", "sphere", "tunnel", "tower"], "box"),
+                                   ["box", "sphere", "tunnel", "tower", "pyramid"], "box"),
             "centerX": sessionNumber(pick("centerX", "objectCenterX"), 90.0, -100000, 100000),
             "centerY": sessionNumber(pick("centerY", "objectCenterY"), 0.0, -1000, 1000),
             "baseZ": sessionNumber(pick("baseZ", "objectBaseZ"), 0.0, 0, 5000),
@@ -1549,6 +1570,9 @@ ApplicationWindow {
             "sizeZ": sessionNumber(pick("sizeZ", "objectSizeZ"), 15.0, 0.1, 5000),
             "yawDeg": sessionNumber(pick("yawDeg", "objectYawDeg"), 0.0, -180, 180),
             "radius": sessionNumber(pick("radius", "objectRadius"), 8.0, 0.1, 2500),
+            "pyramidTruncation": sessionNumber(
+                pick("pyramidTruncation", "objectPyramidTruncation"), 0.0, 0, 95),
+            "roundRadius": sessionNumber(pick("roundRadius", "objectRoundRadius"), 0.0, 0, 1000),
             "tunnelLength": sessionNumber(pick("tunnelLength", "objectTunnelLength"),
                                           30.0, 0.1, 5000),
             "tunnelHeight": sessionNumber(pick("tunnelHeight", "objectTunnelHeight"),
@@ -1600,7 +1624,8 @@ ApplicationWindow {
         objectEnabledBox.checked = p.objectEnabled
         objectShapeCombo.currentIndex = p.objectShape === "sphere" ? 1
                                          : (p.objectShape === "tunnel" ? 2
-                                         : (p.objectShape === "tower" ? 3 : 0))
+                                         : (p.objectShape === "tower" ? 3
+                                         : (p.objectShape === "pyramid" ? 4 : 0)))
         objectCenterXParam.value = p.objectCenterX
         objectCenterYParam.value = p.objectCenterY
         objectBaseZParam.value = p.objectBaseZ
@@ -1610,6 +1635,8 @@ ApplicationWindow {
         objectSizeZParam.value = p.objectSizeZ
         objectYawParam.value = p.objectYawDeg
         objectRadiusParam.value = p.objectRadius
+        objectPyramidTruncationParam.value = p.objectPyramidTruncation
+        objectRoundRadiusParam.value = p.objectRoundRadius
         objectTunnelLengthParam.value = p.objectTunnelLength
         objectTunnelHeightParam.value = p.objectTunnelHeight
         objectArchWidthParam.value = p.objectArchWidth
@@ -1669,6 +1696,10 @@ ApplicationWindow {
         function onObjectSizeZChanged() { objectSizeZParam.value = p.objectSizeZ }
         function onObjectYawDegChanged() { objectYawParam.value = p.objectYawDeg }
         function onObjectRadiusChanged() { objectRadiusParam.value = p.objectRadius }
+        function onObjectPyramidTruncationChanged() {
+            objectPyramidTruncationParam.value = p.objectPyramidTruncation
+        }
+        function onObjectRoundRadiusChanged() { objectRoundRadiusParam.value = p.objectRoundRadius }
         function onObjectTunnelLengthChanged() { objectTunnelLengthParam.value = p.objectTunnelLength }
         function onObjectTunnelHeightChanged() { objectTunnelHeightParam.value = p.objectTunnelHeight }
         function onObjectArchWidthChanged() { objectArchWidthParam.value = p.objectArchWidth }
@@ -3066,15 +3097,18 @@ ApplicationWindow {
                                 id: objectShapeCombo
                                 enabled: p.objectEnabled
                                 title: "Форма"
-                                hint: "Форма объекта: параллелепипед (здание) с размерами вдоль собственных осей, сфера заданного радиуса, арочный тоннель — полая оболочка с прямыми стенками и эллиптическим сводом — или МКД «свечка»: полый многоэтажный дом с автоматическими окнами и перекрытиями.\nБез фундамента объект привязан к рельефу в точке своего центра: при подъёме рельефа он поднимается вместе с ним. Для параллелепипеда, тоннеля и МКД можно включить «Фундамент по рельефу»."
-                                model: ["Параллелепипед (здание)", "Сфера", "Тоннель", "МКД свечка"]
+                                hint: "Форма объекта: параллелепипед (здание) с размерами вдоль собственных осей, сфера заданного радиуса, арочный тоннель — полая оболочка с прямыми стенками и эллиптическим сводом, — МКД «свечка»: полый многоэтажный дом с автоматическими окнами и перекрытиями, — или пирамида с прямоугольным основанием (как одноимённый рельеф «Пирамида», с усечением вершины и скруглением кромок).\nБез фундамента объект привязан к рельефу в точке своего центра: при подъёме рельефа он поднимается вместе с ним. Для параллелепипеда, тоннеля и МКД можно включить «Фундамент по рельефу»."
+                                model: ["Параллелепипед (здание)", "Сфера", "Тоннель", "МКД свечка",
+                                        "Пирамида"]
                                 currentIndex: p.objectShape === "sphere" ? 1
                                               : (p.objectShape === "tunnel" ? 2
-                                              : (p.objectShape === "tower" ? 3 : 0))
+                                              : (p.objectShape === "tower" ? 3
+                                              : (p.objectShape === "pyramid" ? 4 : 0)))
                                 onActivated: (index) => p.objectShape =
                                     index === 1 ? "sphere"
                                     : (index === 2 ? "tunnel"
-                                    : (index === 3 ? "tower" : "box"))
+                                    : (index === 3 ? "tower"
+                                    : (index === 4 ? "pyramid" : "box")))
                             }
 
                             CParam {
@@ -3188,8 +3222,9 @@ ApplicationWindow {
                             DParam {
                                 id: objectSizeXParam
                                 visible: p.objectEnabled &&
-                                         (p.objectShape === "box" || p.objectShape === "tower")
-                                title: "Размер X, м"
+                                         (p.objectShape === "box" || p.objectShape === "tower" ||
+                                          p.objectShape === "pyramid")
+                                title: p.objectShape === "pyramid" ? "Основание X, м" : "Размер X, м"
                                 hint: "Полный размер основания вдоль собственной оси X, м (до поворота на угол Yaw)."
                                 from: 0.1
                                 to: 5000
@@ -3201,8 +3236,9 @@ ApplicationWindow {
                             DParam {
                                 id: objectSizeYParam
                                 visible: p.objectEnabled &&
-                                         (p.objectShape === "box" || p.objectShape === "tower")
-                                title: "Размер Y, м"
+                                         (p.objectShape === "box" || p.objectShape === "tower" ||
+                                          p.objectShape === "pyramid")
+                                title: p.objectShape === "pyramid" ? "Основание Y, м" : "Размер Y, м"
                                 hint: "Полный размер основания вдоль собственной оси Y, м (до поворота на угол Yaw)."
                                 from: 0.1
                                 to: 5000
@@ -3213,9 +3249,13 @@ ApplicationWindow {
 
                             DParam {
                                 id: objectSizeZParam
-                                visible: p.objectEnabled && p.objectShape === "box"
-                                title: "Высота Z, м"
-                                hint: "Полный вертикальный размер параллелепипеда (высота здания), м."
+                                visible: p.objectEnabled &&
+                                         (p.objectShape === "box" || p.objectShape === "pyramid")
+                                title: p.objectShape === "pyramid" ? "Высота пирамиды, м"
+                                                                   : "Высота Z, м"
+                                hint: p.objectShape === "pyramid"
+                                      ? "Высота пирамиды от основания до вершины (плоской площади), м."
+                                      : "Полный вертикальный размер параллелепипеда (высота здания), м."
                                 from: 0.1
                                 to: 5000
                                 stepSize: 0.5
@@ -3227,7 +3267,7 @@ ApplicationWindow {
                                 id: objectYawParam
                                 visible: p.objectEnabled &&
                                          (p.objectShape === "box" || p.objectShape === "tunnel" ||
-                                          p.objectShape === "tower")
+                                          p.objectShape === "tower" || p.objectShape === "pyramid")
                                 title: "Поворот, °"
                                 hint: "Поворот объекта вокруг вертикальной оси, °.\n0 — оси совпадают с осями X и Y трассы; у тоннеля длина направлена вдоль собственной оси X."
                                 from: -180
@@ -3247,6 +3287,30 @@ ApplicationWindow {
                                 stepSize: 0.5
                                 decimals: 2
                                 onValueModified: p.objectRadius = value
+                            }
+
+                            DParam {
+                                id: objectPyramidTruncationParam
+                                visible: p.objectEnabled && p.objectShape === "pyramid"
+                                title: "Усечение вершины, %"
+                                hint: "Плоская вершина пирамиды в процентах от полуразмеров основания: 0 — острая пирамида, 50 — площадка вдвое меньше основания, до 95 — почти усечённая. Высота площадки равна «Высоте пирамиды», наклон граней растёт как H / (b·(1 − t))."
+                                from: 0
+                                to: 95
+                                stepSize: 1
+                                decimals: 1
+                                onValueModified: p.objectPyramidTruncation = value
+                            }
+
+                            DParam {
+                                id: objectRoundRadiusParam
+                                visible: p.objectEnabled && p.objectShape === "pyramid"
+                                title: "Скругление кромок, м"
+                                hint: "Радиус C¹-гладкого скругления кромок пирамиды (вершины, рёбер и подошвы), м: 0 — геометрия с изломами наклона. Скругление не усекает фигуру, а заменяет изломы плавными переходами — как у одноимённого рельефа «Пирамида»."
+                                from: 0
+                                to: 1000
+                                stepSize: 0.1
+                                decimals: 2
+                                onValueModified: p.objectRoundRadius = value
                             }
 
                             DParam {
