@@ -2595,6 +2595,9 @@ ApplicationWindow {
                                     model: ["Черновик (λ/4)", "Обычная (λ/6)", "Точная (λ/10)"]
                                     currentIndex: 0
                                     enabled: !backend.running && autoGrid.checked
+                                    // В аккордеоне обычное колесо листает
+                                    // панель; значение меняется с Ctrl.
+                                    wheelModifier: Qt.ControlModifier
                                     onActivated: window.applyAutoGrid()
                                 }
                             }
@@ -3013,6 +3016,9 @@ ApplicationWindow {
                                     })
                                     currentIndex: Math.min(window.activeObjectIndex,
                                                            Math.max(0, p.objects.length - 1))
+                                    // В аккордеоне обычное колесо листает
+                                    // панель; значение меняется с Ctrl.
+                                    wheelModifier: Qt.ControlModifier
                                     onActivated: (index) => window.loadObjectAt(index)
                                 }
                             }

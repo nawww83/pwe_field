@@ -10,6 +10,9 @@ RowLayout {
     property string hint
     property alias model: box.model
     property alias currentIndex: box.currentIndex
+    // Внутри прокручиваемых панелей обычное колесо листает панель, а не
+    // переключает список; для смены значения колесом нужен Ctrl.
+    property int wheelModifier: Qt.ControlModifier
     signal activated(int index)
 
     Layout.fillWidth: true
@@ -36,6 +39,7 @@ RowLayout {
         id: box
         Layout.preferredWidth: 164
         font.pixelSize: 12
+        wheelModifier: cparam.wheelModifier
         onActivated: (index) => cparam.activated(index)
     }
 }
